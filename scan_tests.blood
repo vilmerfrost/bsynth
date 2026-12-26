@@ -402,3 +402,335 @@ test "scan_parallel_pool_tasks_and_minified_blob_skip" {
         assert rep.findings[1].hazard == "TOCTOU_CHECK_THEN_ACT"
     }
 }
+
+test "scan_sqlite_wal_durability_catches_bugs_and_zero_fps_on_hardened_across_langs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-sqlite-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Buggy Python sqlite3: synchronous=OFF left on, WAL missing busy_timeout, deferred BEGIN on write tx.
+        let py_buggy = "import sqlite3\n\n"
+        py_buggy.push("def open_unsafe_sync(db_path: str):\n")
+        py_buggy.push("    conn = sqlite3.connect(db_path)\n")
+        py_buggy.push("    conn.execute('PRAGMA synchronous = OFF')\n")
+        py_buggy.push("    return conn\n\n")
+        py_buggy.push("def open_wal_no_timeout(db_path: str):\n")
+        py_buggy.push("    conn = sqlite3.connect(db_path)\n")
+        py_buggy.push("    conn.execute('PRAGMA journal_mode = WAL')\n")
+        py_buggy.push("    conn.execute('PRAGMA synchronous = NORMAL')\n")
+        py_buggy.push("    return conn\n\n")
+        py_buggy.push("def write_deferred_tx(conn, key: str, val: str):\n")
+        py_buggy.push("    conn.execute('BEGIN')\n")
+        py_buggy.push("    conn.execute('INSERT INTO kv(k, v) VALUES (?, ?)', (key, val))\n")
+        py_buggy.push("    conn.commit()\n")
+
+        // Hardened Python sqlite3: WAL + synchronous=NORMAL + busy_timeout=5000 + BEGIN IMMEDIATE + bulk restore -> 0 FPs!
+        let py_clean = "import sqlite3\n\n"
+        py_clean.push("def open_safe_wal(db_path: str):\n")
+        py_clean.push("    conn = sqlite3.connect(db_path, isolation_level=None)\n")
+        py_clean.push("    conn.execute('PRAGMA journal_mode = WAL')\n")
+        py_clean.push("    conn.execute('PRAGMA synchronous = NORMAL')\n")
+        py_clean.push("    conn.execute('PRAGMA busy_timeout = 5000')\n")
+        py_clean.push("    return conn\n\n")
+        py_clean.push("def write_immediate_tx(conn, key: str, val: str):\n")
+        py_clean.push("    conn.execute('BEGIN IMMEDIATE')\n")
+        py_clean.push("    conn.execute('INSERT INTO kv(k, v) VALUES (?, ?)', (key, val))\n")
+        py_clean.push("    conn.commit()\n\n")
+        py_clean.push("def bulk_load_restored(conn, rows):\n")
+        py_clean.push("    conn.execute('PRAGMA synchronous = OFF')\n")
+        py_clean.push("    conn.executemany('INSERT INTO kv VALUES (?, ?)', rows)\n")
+        py_clean.push("    conn.execute('PRAGMA synchronous = NORMAL')\n")
+
+        // Buggy TS/Node + Hardened TS/Node
+        let ts_buggy = "import Database from 'better-sqlite3'\n"
+        ts_buggy.push("export function openUnsafe(p: string) {\n")
+        ts_buggy.push("  const db = new Database(p)\n")
+        ts_buggy.push("  db.pragma('PRAGMA synchronous = OFF')\n")
+        ts_buggy.push("  return db\n")
+        ts_buggy.push("}\n")
+
+        let ts_clean = "import Database from 'better-sqlite3'\n"
+        ts_clean.push("export function openSafe(p: string) {\n")
+        ts_clean.push("  const db = new Database(p)\n")
+        ts_clean.push("  db.exec('PRAGMA journal_mode = WAL')\n")
+        ts_clean.push("  db.exec('PRAGMA synchronous = NORMAL')\n")
+        ts_clean.push("  db.exec('PRAGMA busy_timeout = 5000')\n")
+        ts_clean.push("  return db\n")
+        ts_clean.push("}\n")
+        ts_clean.push("export function saveRow(db: any, id: string) {\n")
+        ts_clean.push("  db.exec('BEGIN IMMEDIATE')\n")
+        ts_clean.push("  db.exec('INSERT INTO items VALUES (1)')\n")
+        ts_clean.push("  db.exec('COMMIT')\n")
+        ts_clean.push("}\n")
+
+        std.sys.write_text(dir.join("db_buggy.py")?, py_buggy)?
+        std.sys.write_text(dir.join("db_clean.py")?, py_clean)?
+        std.sys.write_text(dir.join("db_buggy.ts")?, ts_buggy)?
+        std.sys.write_text(dir.join("db_clean.ts")?, ts_clean)?
+
+        // Buggy + Hardened Rust (rusqlite) and Blood SQLite helpers
+        let rs_sql_buggy = "use rusqlite::Connection;\n"
+        rs_sql_buggy.push("pub fn write_deferred_rs(conn: &mut Connection) {\n")
+        rs_sql_buggy.push("    let tx = conn.transaction().unwrap();\n")
+        rs_sql_buggy.push("    tx.execute(\"INSERT INTO items VALUES (1)\", []).unwrap();\n")
+        rs_sql_buggy.push("    tx.commit().unwrap();\n")
+        rs_sql_buggy.push("}\n")
+        let rs_sql_clean = "use rusqlite::{Connection, TransactionBehavior};\n"
+        rs_sql_clean.push("pub fn open_safe_rs(conn: &mut Connection) {\n")
+        rs_sql_clean.push("    conn.execute_batch(\"PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;\").unwrap();\n")
+        rs_sql_clean.push("    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();\n")
+        rs_sql_clean.push("    tx.execute(\"INSERT INTO items VALUES (1)\", []).unwrap();\n")
+        rs_sql_clean.push("    tx.commit().unwrap();\n")
+        rs_sql_clean.push("}\n")
+        let blood_sql_buggy = "namespace dbdemo\n"
+        blood_sql_buggy.push("pub fn configure_bad_sqlite() -> str {\n")
+        blood_sql_buggy.push("    \"PRAGMA synchronous = OFF\"\n")
+        blood_sql_buggy.push("}\n")
+        let blood_sql_clean = "namespace dbdemo\n"
+        blood_sql_clean.push("pub fn configure_safe_sqlite() -> str {\n")
+        blood_sql_clean.push("    let a = \"PRAGMA journal_mode = WAL\"\n")
+        blood_sql_clean.push("    let b = \"PRAGMA synchronous = NORMAL\"\n")
+        blood_sql_clean.push("    let c = \"PRAGMA busy_timeout = 5000\"\n")
+        blood_sql_clean.push("    a\n")
+        blood_sql_clean.push("}\n")
+
+        std.sys.write_text(dir.join("db_buggy.rs")?, rs_sql_buggy)?
+        std.sys.write_text(dir.join("db_clean.rs")?, rs_sql_clean)?
+        std.sys.write_text(dir.join("db_buggy.blood")?, blood_sql_buggy)?
+        std.sys.write_text(dir.join("db_clean.blood")?, blood_sql_clean)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 8u64
+        assert rep.total_hazards == 6u64
+        let saw_sync_py = false
+        let saw_wal_py = false
+        let saw_begin_py = false
+        let saw_sync_ts = false
+        let saw_tx_rs = false
+        let saw_sync_blood = false
+        for f in rep.findings {
+            assert f.hazard == "SQLITE_UNSAFE_TX"
+            assert f.file != "db_clean.py"
+            assert f.file != "db_clean.ts"
+            assert f.file != "db_clean.rs"
+            assert f.file != "db_clean.blood"
+            let .Some(p) = f.proof else {
+                assert false
+                return
+            }
+            assert p.model == "sqlite-wal-buggy"
+            assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
+            if f.file == "db_buggy.py" && f.function == "open_unsafe_sync" { saw_sync_py = true }
+            if f.file == "db_buggy.py" && f.function == "open_wal_no_timeout" { saw_wal_py = true }
+            if f.file == "db_buggy.py" && f.function == "write_deferred_tx" { saw_begin_py = true }
+            if f.file == "db_buggy.ts" && f.function == "openUnsafe" { saw_sync_ts = true }
+            if f.file == "db_buggy.rs" && f.function == "write_deferred_rs" { saw_tx_rs = true }
+            if f.file == "db_buggy.blood" && f.function == "configure_bad_sqlite" { saw_sync_blood = true }
+        }
+        assert saw_sync_py && saw_wal_py && saw_begin_py && saw_sync_ts && saw_tx_rs && saw_sync_blood
+    }
+}
+
+test "scan_go_and_rust_detectors_catch_bugs_skip_tests_vendor_target_and_zero_fps_on_hardened" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-go-rs-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.Fs.make_dir_all(dir.join("vendor/dep")?)?
+        std.sys.Fs.make_dir_all(dir.join("target/debug")?)?
+        std.sys.Fs.make_dir_all(dir.join("tests")?)?
+
+        // Go buggy: os.WriteFile on state, os.Rename without Sync, os.Stat TOCTOU, SQLite synchronous=OFF
+        let go_buggy = "package store\nimport (\"database/sql\"; \"os\")\n"
+        go_buggy.push("func SaveConfig(configPath string, data []byte) error {\n")
+        go_buggy.push("    return os.WriteFile(configPath, data, 0644)\n")
+        go_buggy.push("}\n")
+        go_buggy.push("func RenameNoSync(statePath string, data []byte) error {\n")
+        go_buggy.push("    tmp := statePath + \".tmp\"\n")
+        go_buggy.push("    if err := os.WriteFile(tmp, data, 0644); err != nil { return err }\n")
+        go_buggy.push("    return os.Rename(tmp, statePath)\n")
+        go_buggy.push("}\n")
+        go_buggy.push("func RemoveRacy(p string) error {\n")
+        go_buggy.push("    if _, err := os.Stat(p); err == nil {\n")
+        go_buggy.push("        return os.Remove(p)\n")
+        go_buggy.push("    }\n")
+        go_buggy.push("    return nil\n")
+        go_buggy.push("}\n")
+        go_buggy.push("func UnsafeSqlite(db *sql.DB) error {\n")
+        go_buggy.push("    _, err := db.Exec(\"PRAGMA synchronous = OFF\")\n")
+        go_buggy.push("    return err\n")
+        go_buggy.push("}\n")
+
+        // Go hardened -> 0 FPs!
+        let go_clean = "package store\nimport (\"database/sql\"; \"os\")\n"
+        go_clean.push("func SaveConfigAtomic(dir string, configPath string, data []byte) error {\n")
+        go_clean.push("    f, err := os.CreateTemp(dir, \".cfg-*.tmp\")\n")
+        go_clean.push("    if err != nil { return err }\n")
+        go_clean.push("    if _, err := f.Write(data); err != nil { return err }\n")
+        go_clean.push("    if err := f.Sync(); err != nil { return err }\n")
+        go_clean.push("    if err := f.Close(); err != nil { return err }\n")
+        go_clean.push("    return os.Rename(f.Name(), configPath)\n")
+        go_clean.push("}\n")
+        go_clean.push("func RemoveSafe(p string) error {\n")
+        go_clean.push("    err := os.Remove(p)\n")
+        go_clean.push("    if os.IsNotExist(err) { return nil }\n")
+        go_clean.push("    return err\n")
+        go_clean.push("}\n")
+        go_clean.push("func SafeSqlite(db *sql.DB) error {\n")
+        go_clean.push("    _, _ = db.Exec(\"PRAGMA journal_mode = WAL\")\n")
+        go_clean.push("    _, _ = db.Exec(\"PRAGMA synchronous = NORMAL\")\n")
+        go_clean.push("    _, err := db.Exec(\"PRAGMA busy_timeout = 5000\")\n")
+        go_clean.push("    return err\n")
+        go_clean.push("}\n")
+
+        // Rust buggy: fs::write on state, fs::rename without sync_all, path.exists() TOCTOU, rusqlite deferred tx
+        let rs_buggy = "use std::fs;\nuse std::path::Path;\n"
+        rs_buggy.push("pub fn save_state(state_path: &Path, body: &str) -> std::io::Result<()> {\n")
+        rs_buggy.push("    std::fs::write(state_path, body)\n")
+        rs_buggy.push("}\n")
+        rs_buggy.push("pub fn swap_without_sync(tmp_path: &Path, dst: &Path, body: &[u8]) -> std::io::Result<()> {\n")
+        rs_buggy.push("    fs::write(tmp_path, body)?;\n")
+        rs_buggy.push("    fs::rename(tmp_path, dst)\n")
+        rs_buggy.push("}\n")
+        rs_buggy.push("pub fn remove_racy(lock_path: &Path) -> std::io::Result<()> {\n")
+        rs_buggy.push("    if lock_path.exists() {\n")
+        rs_buggy.push("        fs::remove_file(lock_path)?;\n")
+        rs_buggy.push("    }\n")
+        rs_buggy.push("    Ok(())\n")
+        rs_buggy.push("}\n")
+
+        // Rust hardened -> 0 FPs!
+        let rs_clean = "use std::fs::{self, File};\nuse std::io::{self, Write};\nuse std::path::Path;\n"
+        rs_clean.push("pub fn save_state_atomic(tmp_path: &Path, state_path: &Path, body: &[u8]) -> io::Result<()> {\n")
+        rs_clean.push("    let mut f = File::create(tmp_path)?;\n")
+        rs_clean.push("    f.write_all(body)?;\n")
+        rs_clean.push("    f.sync_all()?;\n")
+        rs_clean.push("    fs::rename(tmp_path, state_path)\n")
+        rs_clean.push("}\n")
+        rs_clean.push("pub fn remove_safe(lock_path: &Path) -> io::Result<()> {\n")
+        rs_clean.push("    match fs::remove_file(lock_path) {\n")
+        rs_clean.push("        Ok(()) => Ok(()),\n")
+        rs_clean.push("        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),\n")
+        rs_clean.push("        Err(e) => Err(e),\n")
+        rs_clean.push("    }\n")
+        rs_clean.push("}\n")
+
+        std.sys.write_text(dir.join("store_buggy.go")?, go_buggy)?
+        std.sys.write_text(dir.join("store_clean.go")?, go_clean)?
+        std.sys.write_text(dir.join("store_buggy_test.go")?, go_buggy)?
+        std.sys.write_text(dir.join("vendor/dep/dep.go")?, go_buggy)?
+        std.sys.write_text(dir.join("store_buggy.rs")?, rs_buggy)?
+        std.sys.write_text(dir.join("store_clean.rs")?, rs_clean)?
+        std.sys.write_text(dir.join("tests/integration.rs")?, rs_buggy)?
+        std.sys.write_text(dir.join("target/debug/gen.rs")?, rs_buggy)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        // Only the 4 production files scanned (skipped *_test.go, vendor/, tests/, target/).
+        assert rep.files_scanned == 4u64
+        assert rep.total_hazards == 7u64
+
+        let saw_go_write = false
+        let saw_go_rename = false
+        let saw_go_toctou = false
+        let saw_go_sqlite = false
+        let saw_rs_write = false
+        let saw_rs_rename = false
+        let saw_rs_toctou = false
+
+        for f in rep.findings {
+            assert f.file != "store_clean.go"
+            assert f.file != "store_clean.rs"
+            assert f.file != "store_buggy_test.go"
+            if f.file == "store_buggy.go" && f.hazard == "NON_ATOMIC_STATE_WRITE" && f.function == "SaveConfig" { saw_go_write = true }
+            if f.file == "store_buggy.go" && f.hazard == "RENAME_WITHOUT_FSYNC" && f.function == "RenameNoSync" { saw_go_rename = true }
+            if f.file == "store_buggy.go" && f.hazard == "TOCTOU_CHECK_THEN_ACT" && f.function == "RemoveRacy" { saw_go_toctou = true }
+            if f.file == "store_buggy.go" && f.hazard == "SQLITE_UNSAFE_TX" && f.function == "UnsafeSqlite" { saw_go_sqlite = true }
+            if f.file == "store_buggy.rs" && f.hazard == "NON_ATOMIC_STATE_WRITE" && f.function == "save_state" { saw_rs_write = true }
+            if f.file == "store_buggy.rs" && f.hazard == "RENAME_WITHOUT_FSYNC" && f.function == "swap_without_sync" { saw_rs_rename = true }
+            if f.file == "store_buggy.rs" && f.hazard == "TOCTOU_CHECK_THEN_ACT" && f.function == "remove_racy" { saw_rs_toctou = true }
+        }
+        assert saw_go_write && saw_go_rename && saw_go_toctou && saw_go_sqlite
+        assert saw_rs_write && saw_rs_rename && saw_rs_toctou
+    }
+}
+
+test "sarif_2_1_0_output_on_scan_and_pr_check_includes_schema_rules_locations_and_proofs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-sarif-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let repo = dir.path()
+        init_temp_git_repo(repo)?
+        std.sys.write_text(dir.join("base.py")?, "def clean():\n    return 0\n")?
+        commit_all_temp_git(repo, "base")?
+
+        let _ = test_git(repo, ["checkout", "-q", "-b", "feat/sarif-check"])?
+        let py = "import json, time\nfrom pathlib import Path\n\ndef steal_lock(lock_path: Path):\n    if time.time() - lock_path.stat().st_mtime > 30:\n        lock_path.unlink()\n\ndef save_state(state_path: Path, d: dict):\n    state_path.write_text(json.dumps(d))\n"
+        std.sys.write_text(dir.join("hazard_pr.py")?, py)?
+        commit_all_temp_git(repo, "add hazards")?
+
+        // 1. scan --sarif
+        let scan_rep = scan_repo(ScanConfig {
+            repo_path: repo.clone(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let sarif_scan = format_scan_sarif(scan_rep)
+        let sc_cur = std.json.Cursor.new(std.bytes.of_str(sarif_scan))
+        assert sc_cur.field("$$schema")?.as_str()? == "https://json.schemastore.org/sarif-2.1.0.json"
+        assert sc_cur.field("version")?.as_str()? == "2.1.0"
+        let sc_run = sc_cur.field("runs")?.index(0u64)?
+        let sc_driver = sc_run.field("tool")?.field("driver")?
+        assert sc_driver.field("name")?.as_str()? == "bsynth"
+        let sc_rules = sc_driver.field("rules")?
+        assert sc_rules.index(5u64)?.field("id")?.as_str()? == "SQLITE_UNSAFE_TX"
+
+        let sc_res0 = sc_run.field("results")?.index(0u64)?
+        assert sc_res0.field("ruleId")?.as_str()? == "LEASE_WITHOUT_FENCING"
+        assert sc_res0.field("level")?.as_str()? == "error"
+        let sc_loc0 = sc_res0.field("locations")?.index(0u64)?.field("physicalLocation")?
+        assert sc_loc0.field("artifactLocation")?.field("uri")?.as_str()? == "hazard_pr.py"
+        assert sc_loc0.field("region")?.field("startLine")?.as_u64()? == 6u64
+        let sc_msg0 = sc_res0.field("message")?.field("text")?.as_str()?
+        assert sc_msg0.contains("Shrunk Chaos Proof")
+        assert sc_msg0.contains("Replay: bsynth replay")
+
+        // 2. pr-check --sarif
+        let pr_rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        let sarif_pr = format_pr_check_sarif(pr_rep)
+        let pr_cur = std.json.Cursor.new(std.bytes.of_str(sarif_pr))
+        assert pr_cur.field("version")?.as_str()? == "2.1.0"
+        let pr_res1 = pr_cur.field("runs")?.index(0u64)?.field("results")?.index(1u64)?
+        assert pr_res1.field("ruleId")?.as_str()? == "NON_ATOMIC_STATE_WRITE"
+        assert pr_res1.field("level")?.as_str()? == "warning"
+        assert pr_res1.field("locations")?.index(0u64)?.field("physicalLocation")?.field("artifactLocation")?.field("uri")?.as_str()? == "hazard_pr.py"
+        assert pr_res1.field("locations")?.index(0u64)?.field("physicalLocation")?.field("region")?.field("startLine")?.as_u64()? == 9u64
+        assert pr_res1.field("message")?.field("text")?.as_str()?.contains("Shrunk Chaos Proof")
+
+        // CLI flag mutual exclusion check
+        assert run_cli(["scan", "--repo", repo.clone(), "--json", "--sarif"]) == 2u8
+        assert run_cli(["pr-check", "--repo", repo, "--json", "--sarif"]) == 2u8
+    }
+}

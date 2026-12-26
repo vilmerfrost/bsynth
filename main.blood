@@ -6,7 +6,7 @@ pub fn version() -> str {
 
 priv fn usage_text() -> str {
     let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json | --sarif]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json | --sarif]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth mcp\n  bsynth models     [--json]\n  bsynth --version | --help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -545,6 +545,7 @@ priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
     let max_findings: u64 = 50u64
     let include_tests = false
     let as_json = false
+    let as_sarif = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -576,10 +577,18 @@ priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
         } else if a == "--json" {
             as_json = true
             i = i + 1u64
+        } else if a == "--sarif" {
+            as_sarif = true
+            i = i + 1u64
         } else {
             std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth scan`")
             return 2u8
         }
+    }
+
+    if as_json && as_sarif {
+        std.sys.Stdio.eprintln("error: pass either --json or --sarif, not both")
+        return 2u8
     }
 
     let .Some(repo_path) = repo_opt else {
@@ -600,7 +609,7 @@ priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
     let report = try {
         scan_repo(ScanConfig {
             repo_path,
-            prove,
+            prove: prove || as_sarif,
             max_findings,
             include_tests,
         })?
@@ -611,7 +620,9 @@ priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
         },
     }
 
-    let out = if as_json {
+    let out = if as_sarif {
+        format_scan_sarif(report)
+    } else if as_json {
         format_scan_json(report)
     } else {
         format_scan_text(report)
@@ -639,6 +650,7 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
     let fail_on = FailOnPolicy.High
     let include_tests = false
     let as_json = false
+    let as_sarif = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -698,10 +710,18 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
         } else if a == "--json" {
             as_json = true
             i = i + 1u64
+        } else if a == "--sarif" {
+            as_sarif = true
+            i = i + 1u64
         } else {
             std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth pr-check`")
             return 2u8
         }
+    }
+
+    if as_json && as_sarif {
+        std.sys.Stdio.eprintln("error: pass either --json or --sarif, not both")
+        return 2u8
     }
 
     // Honor BSYNTH_OFF=1 as an instant zero-I/O exit 0 no-op.
@@ -712,7 +732,7 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
                 base_ref,
                 head_ref,
                 include_dirty,
-                prove,
+                prove: prove || as_sarif,
                 max_findings,
                 fail_on,
                 include_tests,
@@ -722,7 +742,9 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
                 return 0u8
             },
         }
-        let out = if as_json {
+        let out = if as_sarif {
+            format_pr_check_sarif(rep)
+        } else if as_json {
             format_pr_check_json(rep)
         } else {
             format_pr_check_text(rep)
@@ -751,7 +773,7 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
             base_ref,
             head_ref,
             include_dirty,
-            prove,
+            prove: prove || as_sarif,
             max_findings,
             fail_on,
             include_tests,
@@ -763,7 +785,9 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
         },
     }
 
-    let out = if as_json {
+    let out = if as_sarif {
+        format_pr_check_sarif(report)
+    } else if as_json {
         format_pr_check_json(report)
     } else {
         format_pr_check_text(report)
@@ -972,6 +996,17 @@ pub fn run_cli(args: Vec<str>) -> u8
     }
     if sub == "nightwatch" {
         return cmd_nightwatch(args)
+    }
+    if sub == "mcp" {
+        if args.len() > 1u64 {
+            let flag = args[1]
+            if flag == "--help" || flag == "-h" {
+                return write_line("bsynth mcp — Offline stdio JSON-RPC 2.0 MCP server (NDJSON + Content-Length framing; BSYNTH_OFF=1 fail-open)\n")
+            }
+            std.sys.Stdio.eprintln("error: unknown flag '${flag}' for `bsynth mcp`")
+            return 2u8
+        }
+        return run_mcp_server()
     }
     std.sys.Stdio.eprintln("error: unknown subcommand '${sub}' (run `bsynth --help`)")
     2u8

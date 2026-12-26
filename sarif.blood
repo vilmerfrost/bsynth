@@ -1,0 +1,131 @@
+namespace bsynth
+
+// SARIF 2.1.0 GitHub Code Scanning formatter for `bsynth scan --sarif` and `bsynth pr-check --sarif`.
+
+priv fn sarif_rule_name(h: HazardKind) -> str {
+    match h {
+        .LeaseWithoutFencing => "LeaseWithoutFencing",
+        .NonAtomicStateWrite => "NonAtomicStateWrite",
+        .UnlockedRmw => "UnlockedRmw",
+        .RenameWithoutFsync => "RenameWithoutFsync",
+        .ToctouCheckThenAct => "ToctouCheckThenAct",
+        .SqliteUnsafeTx => "SqliteUnsafeTx",
+    }
+}
+
+priv fn sarif_level_for_severity(sev: str) -> str {
+    if sev == "CRITICAL" {
+        return "error"
+    }
+    "warning"
+}
+
+priv fn sarif_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+priv fn build_sarif_result_message(f: ScanFinding) -> str {
+    let msg = "${f.detail} (function `${f.function}`)"
+    let proof_opt: Option<HazardProof> = match f.proof {
+        .Some(p) => .Some(p.clone()),
+        .None => {
+            if HazardKind.parse(f.hazard) is .Some(kind) {
+                let tpl = prove_hazard_template(kind)
+                .Some(HazardProof {
+                    model: tpl.model.clone(),
+                    invariant: tpl.invariant.clone(),
+                    seed: tpl.seed.clone(),
+                    original_steps: tpl.original_steps,
+                    shrunk_steps: tpl.shrunk_steps,
+                    replay_command: tpl.replay_command.clone(),
+                    recommended_worker: tpl.recommended_worker.clone(),
+                    fix_recommendation: kind.fix_recommendation(f.file, f.line, f.function),
+                    trace: tpl.trace.clone(),
+                })
+            } else {
+                .None
+            }
+        },
+    }
+    if proof_opt is .Some(p) {
+        msg.push("\n\nShrunk Chaos Proof (${p.original_steps} -> ${p.shrunk_steps} steps, model=${p.model}, invariant=${p.invariant}, seed=${p.seed}):\n")
+        for st in p.trace {
+            msg.push("  ${st.step}. [t=${st.clock_ms}ms] ${st.op}  // ${st.note}\n")
+        }
+        msg.push("Replay: ${p.replay_command}\n")
+        msg.push("Fix: ${p.fix_recommendation}")
+    }
+    msg
+}
+
+priv fn format_findings_sarif(findings: Vec<ScanFinding>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bsynth\",\"version\":")
+    sarif_push_json_str(mut out, version())
+    out.push_str(",\"informationUri\":\"https://blood-lang.org\",\"rules\":[")
+
+    let all_rules = HazardKind.all()
+    for ri in 0..all_rules.len() {
+        if ri > 0u64 {
+            out.push_byte(44u8)
+        }
+        let h = all_rules[ri]
+        let lvl = sarif_level_for_severity(h.severity())
+        out.push_str("{\"id\":")
+        sarif_push_json_str(mut out, h.code())
+        out.push_str(",\"name\":")
+        sarif_push_json_str(mut out, sarif_rule_name(h))
+        out.push_str(",\"shortDescription\":{\"text\":")
+        sarif_push_json_str(mut out, h.summary())
+        out.push_str("},\"fullDescription\":{\"text\":")
+        sarif_push_json_str(mut out, h.summary())
+        out.push_str("},\"defaultConfiguration\":{\"level\":")
+        sarif_push_json_str(mut out, lvl)
+        out.push_str("},\"properties\":{\"tags\":[\"concurrency\",\"crash-consistency\",\"bsynth\"],\"precision\":\"high\"}}")
+    }
+
+    out.push_str("]}},\"results\":[")
+
+    for fi in 0..findings.len() {
+        if fi > 0u64 {
+            out.push_byte(44u8)
+        }
+        let f = findings[fi]
+        let lvl = sarif_level_for_severity(f.severity)
+        let line_no = if f.line == 0u64 { 1u64 } else { f.line }
+        let msg_text = build_sarif_result_message(f)
+
+        out.push_str("{\"ruleId\":")
+        sarif_push_json_str(mut out, f.hazard)
+        out.push_str(",\"level\":")
+        sarif_push_json_str(mut out, lvl)
+        out.push_str(",\"message\":{\"text\":")
+        sarif_push_json_str(mut out, msg_text)
+        out.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+        sarif_push_json_str(mut out, f.file)
+        out.push_str("},\"region\":{\"startLine\":")
+        out.push_u64(line_no)
+        out.push_str("}}}]}")
+    }
+
+    out.push_str("]}]}")
+
+    let compact = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"version\":\"2.1.0\",\"runs\":[]}",
+    }
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_scan_sarif(r: ScanReport) -> str {
+    format_findings_sarif(r.findings)
+}
+
+pub fn format_pr_check_sarif(r: PrCheckReport) -> str {
+    format_findings_sarif(r.findings)
+}

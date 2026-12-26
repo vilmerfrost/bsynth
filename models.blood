@@ -1,6 +1,6 @@
 namespace bsynth
 
-/// Built-in chaos models: 4 realistic buggy vs. hardened reference pairs.
+/// Built-in chaos models: 5 realistic buggy vs. hardened reference pairs.
 @derive(Copy, Eq, Show)
 pub enum ModelId {
     LockLeaseBuggy,
@@ -11,6 +11,8 @@ pub enum ModelId {
     QueueWorkerFixed,
     ToctouRaceBuggy,
     ToctouRaceFixed,
+    SqliteWalBuggy,
+    SqliteWalFixed,
 }
 
 pub fn ModelId.name(m: ModelId) -> str {
@@ -23,6 +25,8 @@ pub fn ModelId.name(m: ModelId) -> str {
         .QueueWorkerFixed => "queue-worker-fixed",
         .ToctouRaceBuggy => "toctou-race-buggy",
         .ToctouRaceFixed => "toctou-race-fixed",
+        .SqliteWalBuggy => "sqlite-wal-buggy",
+        .SqliteWalFixed => "sqlite-wal-fixed",
     }
 }
 
@@ -35,6 +39,8 @@ pub fn ModelId.parse(s: str) -> Option<ModelId> {
     if s == "queue-worker-fixed" { return .Some(.QueueWorkerFixed) }
     if s == "toctou-race-buggy" { return .Some(.ToctouRaceBuggy) }
     if s == "toctou-race-fixed" { return .Some(.ToctouRaceFixed) }
+    if s == "sqlite-wal-buggy" { return .Some(.SqliteWalBuggy) }
+    if s == "sqlite-wal-fixed" { return .Some(.SqliteWalFixed) }
     .None
 }
 
@@ -48,6 +54,8 @@ pub fn ModelId.all() -> Vec<ModelId> {
         .QueueWorkerFixed,
         .ToctouRaceBuggy,
         .ToctouRaceFixed,
+        .SqliteWalBuggy,
+        .SqliteWalFixed,
     ]
     out
 }
@@ -62,6 +70,8 @@ pub fn ModelId.description(m: ModelId) -> str {
         .QueueWorkerFixed => "Hardened queue worker with atomic durable dedup key and transactional commit",
         .ToctouRaceBuggy => "Check-then-act filesystem race (exists() followed by unprotected open/unlink/create without ENOENT/O_EXCL)",
         .ToctouRaceFixed => "Hardened atomic filesystem action handling ENOENT/EEXIST directly with O_EXCL or try/except",
+        .SqliteWalBuggy => "SQLite WAL with synchronous=OFF and deferred BEGIN without IMMEDIATE/busy_timeout (vulnerable to crash corruption & write deadlocks)",
+        .SqliteWalFixed => "Hardened SQLite WAL with synchronous=NORMAL, busy_timeout, and BEGIN IMMEDIATE serialized writes",
     }
 }
 
@@ -71,6 +81,7 @@ pub fn ModelId.target_hint(m: ModelId) -> str {
         .LaneHandoffBuggy | .LaneHandoffFixed => "lane coordinator (two-phase handoff adoption & epoch recovery)",
         .QueueWorkerBuggy | .QueueWorkerFixed => "queue worker (at-least-once delivery dedup & side-effect commit)",
         .ToctouRaceBuggy | .ToctouRaceFixed => "filesystem check-then-act path (atomic open/unlink with ENOENT/O_EXCL handling)",
+        .SqliteWalBuggy | .SqliteWalFixed => "SQLite WAL connection & transaction helper (synchronous=NORMAL, busy_timeout, BEGIN IMMEDIATE)",
     }
 }
 
@@ -84,6 +95,8 @@ pub fn ModelId.fix_guidance(m: ModelId) -> str {
         .QueueWorkerFixed => "Hardened reference model (no fix required).",
         .ToctouRaceBuggy => "Remove the racy exists() pre-check; perform the open/unlink/create directly and catch FileNotFoundError/ENOENT (or use missing_ok=True / O_EXCL / exclusive file lock).",
         .ToctouRaceFixed => "Hardened reference model (no fix required).",
+        .SqliteWalBuggy => "Remove PRAGMA synchronous=OFF (use PRAGMA synchronous=NORMAL in WAL mode or FULL), configure PRAGMA busy_timeout=5000 on every connection, and acquire write locks up front with BEGIN IMMEDIATE.",
+        .SqliteWalFixed => "Hardened reference model (no fix required).",
     }
 }
 
@@ -98,6 +111,8 @@ pub enum ViolationKind {
     DoubleAppliedSideEffect,
     CorruptedLedgerState,
     ToctouRace,
+    SqliteWalCorruption,
+    SqliteWriteDeadlock,
 }
 
 pub fn ViolationKind.code(k: ViolationKind) -> str {
@@ -110,6 +125,8 @@ pub fn ViolationKind.code(k: ViolationKind) -> str {
         .DoubleAppliedSideEffect => "DOUBLE_APPLIED_SIDE_EFFECT",
         .CorruptedLedgerState => "CORRUPTED_LEDGER_STATE",
         .ToctouRace => "TOCTOU_RACE",
+        .SqliteWalCorruption => "SQLITE_WAL_CORRUPTION",
+        .SqliteWriteDeadlock => "SQLITE_WRITE_DEADLOCK",
     }
 }
 
@@ -142,6 +159,10 @@ pub enum Op {
     ToctouAct { worker: u8 },
     ToctouExternalUnlink,
     ToctouExternalCreate,
+    SqliteBeginWrite { worker: u8 },
+    SqliteUpgradeWrite { worker: u8 },
+    SqliteCommit { worker: u8 },
+    SqliteCheckpoint,
 }
 
 pub fn describe_op(op: Op) -> str {
@@ -165,6 +186,10 @@ pub fn describe_op(op: Op) -> str {
         .ToctouAct { worker } => "ToctouAct(worker=${worker})",
         .ToctouExternalUnlink => "ToctouExternalUnlink",
         .ToctouExternalCreate => "ToctouExternalCreate",
+        .SqliteBeginWrite { worker } => "SqliteBeginWrite(worker=${worker})",
+        .SqliteUpgradeWrite { worker } => "SqliteUpgradeWrite(worker=${worker})",
+        .SqliteCommit { worker } => "SqliteCommit(worker=${worker})",
+        .SqliteCheckpoint => "SqliteCheckpoint",
     }
 }
 
@@ -275,6 +300,22 @@ pub fn generate_schedule(model: ModelId, seed: u64, max_steps: u64) -> Vec<Op> {
                 } else if roll < 88u64 {
                     Op.ToctouExternalCreate
                 } else if roll < 94u64 {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                } else {
+                    Op.Crash { mode: pick_crash_mode(mut rng) }
+                }
+            },
+            .SqliteWalBuggy | .SqliteWalFixed => {
+                let w = (rng.next_u64() % 3u64).to_u8()
+                if roll < 28u64 {
+                    Op.SqliteBeginWrite { worker: w }
+                } else if roll < 54u64 {
+                    Op.SqliteUpgradeWrite { worker: w }
+                } else if roll < 76u64 {
+                    Op.SqliteCommit { worker: w }
+                } else if roll < 86u64 {
+                    Op.SqliteCheckpoint
+                } else if roll < 92u64 {
                     Op.Tick { delta_ms: pick_tick_ms(mut rng) }
                 } else {
                     Op.Crash { mode: pick_crash_mode(mut rng) }
@@ -1440,6 +1481,258 @@ priv fn exec_toctou_race(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecR
     }
 }
 
+// ============================================================================
+// Model 5: SQLite WAL Concurrency & Durability (synchronous=OFF + deferred BEGIN)
+// Files: "db.main" ("M:<seq>:E"), "db.wal" ("W:<worker>:<seq>:E")
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ParsedDbSeq {
+    Absent,
+    Corrupted,
+    Valid { seq: u64 },
+}
+
+priv fn parse_sqlite_main(raw: Option<str>) -> ParsedDbSeq {
+    let .Some(s) = raw else { return .Absent }
+    let parts = s.split(":")
+    if parts.len() != 3u64 { return .Corrupted }
+    if parts[0] != "M" || parts[2] != "E" { return .Corrupted }
+    let .Some(seq) = parse_u64_strict(parts[1]) else { return .Corrupted }
+    .Valid { seq }
+}
+
+priv fn parse_sqlite_wal(raw: Option<str>) -> ParsedDbSeq {
+    let .Some(s) = raw else { return .Absent }
+    let parts = s.split(":")
+    if parts.len() != 4u64 { return .Corrupted }
+    if parts[0] != "W" || parts[3] != "E" { return .Corrupted }
+    let .Some(_) = parse_agent(parts[1]) else { return .Corrupted }
+    let .Some(seq) = parse_u64_strict(parts[2]) else { return .Corrupted }
+    .Valid { seq }
+}
+
+priv fn exec_sqlite_wal(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    fs.write_atomic("db.main", "M:0:E")
+    let committed_seq: u64 = 0u64
+    let wal_seq: u64 = 0u64
+    let active_tx = [false, false, false]
+    let tx_upgraded = [false, false, false]
+    let exclusive_writer: Option<u8> = .None
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                active_tx = [false, false, false]
+                tx_upgraded = [false, false, false]
+                exclusive_writer = .None
+
+                let pm = parse_sqlite_main(fs.read_durable("db.main"))
+                let pw = parse_sqlite_wal(fs.read_durable("db.wal"))
+                if pm is .Corrupted {
+                    let raw = fs.read("db.main") ?? ""
+                    found = .Some(Violation {
+                        kind: .SqliteWalCorruption,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "db.main corrupted after ${mode.label()} crash under PRAGMA synchronous=OFF: '${raw}'",
+                    })
+                    if record_trace { note = "VIOLATION: SQLITE_WAL_CORRUPTION (db.main corrupted '${raw}')" }
+                } else if pw is .Corrupted {
+                    let raw = fs.read("db.wal") ?? ""
+                    found = .Some(Violation {
+                        kind: .SqliteWalCorruption,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "db.wal frame truncated/corrupted after ${mode.label()} crash under PRAGMA synchronous=OFF: '${raw}'",
+                    })
+                    if record_trace { note = "VIOLATION: SQLITE_WAL_CORRUPTION (db.wal corrupted '${raw}')" }
+                } else {
+                    let m_seq = match pm {
+                        .Valid { seq } => seq,
+                        _ => 0u64,
+                    }
+                    let w_seq = match pw {
+                        .Valid { seq } => seq,
+                        _ => 0u64,
+                    }
+                    let durable_seq = if w_seq > m_seq { w_seq } else { m_seq }
+                    if durable_seq < committed_seq {
+                        found = .Some(Violation {
+                            kind: .SqliteWalCorruption,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "committed SQLite tx seq=${committed_seq} lost after ${mode.label()} crash (durable seq=${durable_seq}, synchronous=OFF)",
+                        })
+                        if record_trace { note = "VIOLATION: SQLITE_WAL_CORRUPTION (committed seq=${committed_seq} lost; durable=${durable_seq})" }
+                    } else {
+                        if record_trace { note = "crash (${mode.label()}); WAL/main durable seq=${durable_seq} intact" }
+                    }
+                }
+            },
+            .SqliteBeginWrite { worker } => {
+                let wi = worker.to_u64()
+                if fixed {
+                    // Hardened: BEGIN IMMEDIATE + PRAGMA busy_timeout=5000 serializes writers cleanly.
+                    match exclusive_writer {
+                        .None => {
+                            exclusive_writer = .Some(worker)
+                            active_tx[wi] = true
+                            tx_upgraded[wi] = false
+                            if record_trace { note = "worker ${worker} acquired BEGIN IMMEDIATE write lock (busy_timeout=5000)" }
+                        },
+                        .Some(holder) => {
+                            if record_trace { note = "worker ${worker} waited on busy_timeout (writer=${holder} active)" }
+                        },
+                    }
+                } else {
+                    // Buggy: deferred BEGIN acquires shared snapshot without reserving write lock!
+                    if !active_tx[wi] {
+                        active_tx[wi] = true
+                        tx_upgraded[wi] = false
+                        if record_trace { note = "worker ${worker} started deferred BEGIN (no IMMEDIATE, no busy_timeout)" }
+                    } else {
+                        if record_trace { note = "no-op (worker ${worker} already in deferred tx)" }
+                    }
+                }
+            },
+            .SqliteUpgradeWrite { worker } => {
+                let wi = worker.to_u64()
+                if fixed {
+                    if exclusive_writer == .Some(worker) && active_tx[wi] {
+                        tx_upgraded[wi] = true
+                        if record_trace { note = "worker ${worker} staged WAL write under IMMEDIATE lock" }
+                    } else {
+                        if record_trace { note = "no-op (worker ${worker} does not hold IMMEDIATE lock)" }
+                    }
+                } else {
+                    if active_tx[wi] && !tx_upgraded[wi] {
+                        // Two concurrent deferred transactions upgrading to write lock -> immediate SQLITE_BUSY deadlock!
+                        let conflict: Option<u8> = .None
+                        for k in 0..3u64 {
+                            if k != wi && active_tx[k] {
+                                conflict = .Some(k.to_u8())
+                                break
+                            }
+                        }
+                        if conflict is .Some(other) {
+                            found = .Some(Violation {
+                                kind: .SqliteWriteDeadlock,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "SQLITE_BUSY deadlock: worker ${worker} upgraded deferred BEGIN while worker ${other} holds concurrent snapshot without BEGIN IMMEDIATE / busy_timeout",
+                            })
+                            if record_trace { note = "VIOLATION: SQLITE_WRITE_DEADLOCK (deferred upgrade conflict with worker ${other})" }
+                        } else {
+                            tx_upgraded[wi] = true
+                            fs.write_direct("db.wal", "W:${worker}:${wal_seq + 1u64}:E")
+                            if record_trace { note = "worker ${worker} wrote unfsync'd WAL frame (PRAGMA synchronous=OFF)" }
+                        }
+                    } else {
+                        if record_trace { note = "no-op (worker ${worker} has no pending deferred tx)" }
+                    }
+                }
+            },
+            .SqliteCommit { worker } => {
+                let wi = worker.to_u64()
+                if fixed {
+                    if exclusive_writer == .Some(worker) && active_tx[wi] && tx_upgraded[wi] {
+                        wal_seq = wal_seq + 1u64
+                        fs.write_atomic("db.wal", "W:${worker}:${wal_seq}:E")
+                        committed_seq = wal_seq
+                        work_done = work_done + 1u64
+                        active_tx[wi] = false
+                        tx_upgraded[wi] = false
+                        exclusive_writer = .None
+                        if record_trace { note = "worker ${worker} committed WAL seq=${committed_seq} durably (synchronous=NORMAL)" }
+                    } else {
+                        if record_trace { note = "no-op (worker ${worker} has no staged IMMEDIATE write)" }
+                    }
+                } else {
+                    if active_tx[wi] && tx_upgraded[wi] {
+                        wal_seq = wal_seq + 1u64
+                        fs.write_direct("db.wal", "W:${worker}:${wal_seq}:E")
+                        committed_seq = wal_seq
+                        work_done = work_done + 1u64
+                        active_tx[wi] = false
+                        tx_upgraded[wi] = false
+                        if record_trace { note = "worker ${worker} committed seq=${committed_seq} WITHOUT fsync (synchronous=OFF)" }
+                    } else {
+                        if record_trace { note = "no-op (worker ${worker} has no staged write)" }
+                    }
+                }
+            },
+            .SqliteCheckpoint => {
+                if fixed {
+                    if (exclusive_writer is .None) && committed_seq > 0u64 {
+                        fs.write_atomic("db.main", "M:${committed_seq}:E")
+                        work_done = work_done + 1u64
+                        if record_trace { note = "WAL checkpoint synced db.main to seq=${committed_seq} (synchronous=NORMAL)" }
+                    } else {
+                        if record_trace { note = "checkpoint deferred (writer active or clean)" }
+                    }
+                } else {
+                    if committed_seq > 0u64 {
+                        fs.write_direct("db.main", "M:${committed_seq}:E")
+                        if record_trace { note = "unfsync'd checkpoint to db.main seq=${committed_seq} (synchronous=OFF)" }
+                    } else {
+                        if record_trace { note = "no-op (nothing to checkpoint)" }
+                    }
+                }
+            },
+            _ => {},
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
 /// Execute an operation trace on a model. Set `record_trace = false` in hot chaos sweeps.
 pub fn exec_trace(model: ModelId, ops: Vec<Op>, record_trace: bool) -> ExecResult {
     match model {
@@ -1451,5 +1744,7 @@ pub fn exec_trace(model: ModelId, ops: Vec<Op>, record_trace: bool) -> ExecResul
         .QueueWorkerFixed => exec_queue_worker(ops, true, record_trace),
         .ToctouRaceBuggy => exec_toctou_race(ops, false, record_trace),
         .ToctouRaceFixed => exec_toctou_race(ops, true, record_trace),
+        .SqliteWalBuggy => exec_sqlite_wal(ops, false, record_trace),
+        .SqliteWalFixed => exec_sqlite_wal(ops, true, record_trace),
     }
 }

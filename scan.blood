@@ -8,6 +8,18 @@ pub enum HazardKind {
     RenameWithoutFsync,
     LeaseWithoutFencing,
     ToctouCheckThenAct,
+    SqliteUnsafeTx,
+}
+
+pub fn HazardKind.all() -> Vec<HazardKind> {
+    [
+        .LeaseWithoutFencing,
+        .NonAtomicStateWrite,
+        .UnlockedRmw,
+        .RenameWithoutFsync,
+        .ToctouCheckThenAct,
+        .SqliteUnsafeTx,
+    ]
 }
 
 pub fn HazardKind.code(h: HazardKind) -> str {
@@ -17,6 +29,7 @@ pub fn HazardKind.code(h: HazardKind) -> str {
         .RenameWithoutFsync => "RENAME_WITHOUT_FSYNC",
         .LeaseWithoutFencing => "LEASE_WITHOUT_FENCING",
         .ToctouCheckThenAct => "TOCTOU_CHECK_THEN_ACT",
+        .SqliteUnsafeTx => "SQLITE_UNSAFE_TX",
     }
 }
 
@@ -26,6 +39,7 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     if code == "RENAME_WITHOUT_FSYNC" { return .Some(.RenameWithoutFsync) }
     if code == "LEASE_WITHOUT_FENCING" { return .Some(.LeaseWithoutFencing) }
     if code == "TOCTOU_CHECK_THEN_ACT" { return .Some(.ToctouCheckThenAct) }
+    if code == "SQLITE_UNSAFE_TX" { return .Some(.SqliteUnsafeTx) }
     .None
 }
 
@@ -37,13 +51,14 @@ pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
         .RenameWithoutFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
         .LeaseWithoutFencing => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
         .ToctouCheckThenAct => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
+        .SqliteUnsafeTx => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
     }
 }
 
 pub fn HazardKind.severity(h: HazardKind) -> str {
     match h {
         .LeaseWithoutFencing => "CRITICAL",
-        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync | .ToctouCheckThenAct => "HIGH",
+        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync | .ToctouCheckThenAct | .SqliteUnsafeTx => "HIGH",
     }
 }
 
@@ -54,6 +69,7 @@ pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
         .UnlockedRmw => 2u64,
         .RenameWithoutFsync => 3u64,
         .ToctouCheckThenAct => 4u64,
+        .SqliteUnsafeTx => 5u64,
     }
 }
 
@@ -64,16 +80,18 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .RenameWithoutFsync => "Temp-file write + atomic rename without fsync/fdatasync before rename (vulnerable to zero-byte or reverted file after power loss)",
         .LeaseWithoutFencing => "TTL/stale-lease takeover without monotonic fencing token or epoch check (vulnerable to split-brain dual owners)",
         .ToctouCheckThenAct => "Check-then-act filesystem race (exists() followed by unprotected open/unlink/create without FileNotFoundError/ENOENT, O_EXCL, or lock)",
+        .SqliteUnsafeTx => "Unsafe SQLite durability or WAL write transaction (PRAGMA synchronous=OFF left enabled, or deferred BEGIN / missing busy_timeout under WAL)",
     }
 }
 
 pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: str) -> str {
     match h {
-        .NonAtomicStateWrite => "In ${file}:${line} (${func}), replace the direct write with a sibling temp file in the same directory, flush + os.fsync(fd), and atomically swap via os.replace(tmp, target) (or Blood std.sys.Fs.write_durable).",
+        .NonAtomicStateWrite => "In ${file}:${line} (${func}), replace the direct write with a sibling temp file in the same directory, flush + fsync/Sync/sync_all, and atomically swap via os.replace/os.Rename/fs::rename (or Blood std.sys.Fs.write_durable).",
         .UnlockedRmw => "In ${file}:${line} (${func}), wrap the read-modify-write critical section in an exclusive file lock (fcntl.flock / Fs.with_lock / O_EXCL) acquired before reading and held until the atomic rename commits.",
-        .RenameWithoutFsync => "In ${file}:${line} (${func}), call f.flush() and os.fsync(f.fileno()) on the temporary file descriptor before os.replace/rename (and fsync the parent directory for full durability).",
+        .RenameWithoutFsync => "In ${file}:${line} (${func}), call flush + os.fsync / Sync() / sync_all() on the temporary file descriptor before rename/replace (and fsync the parent directory for full durability).",
         .LeaseWithoutFencing => "In ${file}:${line} (${func}), persist a strictly monotonic fencing token/epoch in the lease file, increment it on every reclaim, and reject any protected write or release whose token does not match the durable lease.",
-        .ToctouCheckThenAct => "In ${file}:${line} (${func}), eliminate the racy exists() pre-check; perform the operation directly and handle FileNotFoundError/ENOENT (or use missing_ok=True / exist_ok=True / O_EXCL / exclusive lock).",
+        .ToctouCheckThenAct => "In ${file}:${line} (${func}), eliminate the racy exists()/Stat() pre-check; perform the operation directly and handle FileNotFoundError/ENOENT/ErrNotExist (or use missing_ok=True / exist_ok=True / O_EXCL / create_new(true) / exclusive lock).",
+        .SqliteUnsafeTx => "In ${file}:${line} (${func}), remove PRAGMA synchronous=OFF (use PRAGMA synchronous=NORMAL in WAL mode or FULL), set PRAGMA busy_timeout=5000 on connection setup, and start write transactions with BEGIN IMMEDIATE.",
     }
 }
 
@@ -137,6 +155,8 @@ priv enum SourceLang {
     Python,
     JsTs,
     Blood,
+    Go,
+    Rust,
 }
 
 priv struct RawFinding {
@@ -239,6 +259,7 @@ priv fn is_always_skipped_dir(name: str) -> bool {
         || name == "dist"
         || name == "build"
         || name == "target"
+        || name == "vendor"
         || name == ".pytest_cache"
         || name == ".mypy_cache"
         || name == ".ruff_cache"
@@ -356,6 +377,8 @@ priv fn detect_lang(name: str) -> Option<SourceLang> {
     if name.ends_with(".d.ts") { return .None }
     if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".js") { return .Some(.JsTs) }
     if name.ends_with(".blood") { return .Some(.Blood) }
+    if name.ends_with(".go") { return .Some(.Go) }
+    if name.ends_with(".rs") { return .Some(.Rust) }
     .None
 }
 
@@ -553,7 +576,7 @@ priv fn strip_line_comment(line: str, lang: SourceLang) -> str {
                         return line[0..i].clone()
                     }
                 },
-                .JsTs | .Blood => {
+                .JsTs | .Blood | .Go | .Rust => {
                     if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
                         return line[0..i].clone()
                     }
@@ -672,6 +695,39 @@ priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
             }
             if pos_opt is .Some(pos) {
                 let nm = extract_ident_after(trimmed, pos)
+                if !nm.is_empty() { return .Some(nm) }
+            }
+            .None
+        },
+        .Go => {
+            if trimmed.starts_with("func ") {
+                let rest = trimmed[5..trimmed.len()].trim()
+                if rest.starts_with("(") {
+                    if find_substr(rest, ")") is .Some(rp) {
+                        let nm = extract_ident_after(rest, rp + 1u64)
+                        if !nm.is_empty() { return .Some(nm) }
+                    }
+                } else {
+                    let nm = extract_ident_after(rest, 0u64)
+                    if !nm.is_empty() { return .Some(nm) }
+                }
+            }
+            .None
+        },
+        .Rust => {
+            let rest = trimmed.clone()
+            let changed = true
+            while changed {
+                changed = false
+                if rest.starts_with("pub(crate) ") { rest = rest[11..rest.len()].trim(); changed = true }
+                else if rest.starts_with("pub(super) ") { rest = rest[11..rest.len()].trim(); changed = true }
+                else if rest.starts_with("pub ") { rest = rest[4..rest.len()].trim(); changed = true }
+                else if rest.starts_with("async ") { rest = rest[6..rest.len()].trim(); changed = true }
+                else if rest.starts_with("unsafe ") { rest = rest[7..rest.len()].trim(); changed = true }
+                else if rest.starts_with("const ") { rest = rest[6..rest.len()].trim(); changed = true }
+            }
+            if rest.starts_with("fn ") {
+                let nm = extract_ident_after(rest, 3u64)
                 if !nm.is_empty() { return .Some(nm) }
             }
             .None
@@ -879,7 +935,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
         }
 
         let no_block = match lang {
-            .JsTs | .Blood => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .JsTs | .Blood | .Go | .Rust => strip_block_comments_line(raw_ln, mut in_block_comment),
             .Python => raw_ln.clone(),
         }
         let code_raw = strip_line_comment(no_block, lang)
@@ -1015,6 +1071,9 @@ priv fn is_temp_target(line_lower: str) -> bool {
         "namedtemporaryfile",
         "mkstemp",
         "tempfile.",
+        "tempfile::",
+        "os.createtemp",
+        "ioutil.tempfile",
         ".tmp",
         "tmp_",
         "_tmp",
@@ -1022,8 +1081,11 @@ priv fn is_temp_target(line_lower: str) -> bool {
         "tmp,",
         "tmp)",
         "tmp_path",
+        "tmppath",
         "tmp_file",
+        "tmpfile",
         "temp_path",
+        "temppath",
         "temp_file",
         ".temp /",
         ".temp/",
@@ -1254,6 +1316,23 @@ priv fn is_direct_write_line(code: str, lang: SourceLang) -> bool {
             stripped.contains("write_direct(")
                 || stripped.contains("OpenHow.Truncate")
         },
+        .Go => {
+            let stripped = strip_string_literals(code)
+            if code.contains("O_EXCL") {
+                return false
+            }
+            stripped.contains("os.WriteFile(")
+                || stripped.contains("ioutil.WriteFile(")
+        },
+        .Rust => {
+            let stripped = strip_string_literals(code)
+            if code.contains("create_new(true)") {
+                return false
+            }
+            stripped.contains("fs::write(")
+                || stripped.contains("std::fs::write(")
+                || stripped.contains("tokio::fs::write(")
+        },
     }
 }
 
@@ -1265,6 +1344,9 @@ priv fn is_any_write_line(code: str, lang: SourceLang) -> bool {
     has_any_marker(lower, [
         "os.replace(",
         "os.rename(",
+        "fs::rename(",
+        "std::fs::rename(",
+        "tokio::fs::rename(",
         "atomic_write(",
         "write_atomic(",
         "save_atomic(",
@@ -1350,6 +1432,16 @@ priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
             stripped.contains("Fs.rename(")
                 || stripped.contains("std.sys.Fs.rename(")
         },
+        .Go => {
+            let stripped = strip_string_literals(code)
+            stripped.contains("os.Rename(")
+        },
+        .Rust => {
+            let stripped = strip_string_literals(code)
+            stripped.contains("fs::rename(")
+                || stripped.contains("std::fs::rename(")
+                || stripped.contains("tokio::fs::rename(")
+        },
     }
 }
 
@@ -1396,6 +1488,30 @@ priv fn extract_read_target(code: str, lang: SourceLang) -> Option<str> {
             }
             .None
         },
+        .Go => {
+            if find_substr(code, "os.ReadFile(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 11u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            if find_substr(code, "ioutil.ReadFile(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 15u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            .None
+        },
+        .Rust => {
+            if find_substr(code, "fs::read_to_string(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 18u64)
+                let clean = if arg.starts_with("&") { arg[1..arg.len()].clone() } else { arg }
+                if clean.len() >= 2u64 { return .Some(clean) }
+            }
+            if find_substr(code, "fs::read(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 8u64)
+                let clean = if arg.starts_with("&") { arg[1..arg.len()].clone() } else { arg }
+                if clean.len() >= 2u64 { return .Some(clean) }
+            }
+            .None
+        },
     }
 }
 
@@ -1406,6 +1522,10 @@ priv fn fn_has_lock_guard(body_lower: str) -> bool {
         ".flock(",
         " flock(",
         "\tflock(",
+        "syscall.flock(",
+        "unix.flock(",
+        "lock_exclusive(",
+        "try_lock_exclusive(",
         "lockf(",
         "msvcrt.locking",
         "portalocker.",
@@ -1421,6 +1541,7 @@ priv fn fn_has_lock_guard(body_lower: str) -> bool {
         "lock_path(",
         "try_lock_path(",
         "o_excl",
+        "create_new(true)",
         "with_mutex",
         "threading.lock",
         "asyncio.lock",
@@ -1428,6 +1549,8 @@ priv fn fn_has_lock_guard(body_lower: str) -> bool {
         "with lock",
         "with self._lock",
         "with _lock",
+        "mu.lock(",
+        "mutex.lock(",
     ])
 }
 
@@ -1442,6 +1565,7 @@ priv fn fn_has_explicit_fsync(body_lower: str) -> bool {
         "fsyncsync(",
         "sync_all(",
         "sync_data(",
+        ".sync()",
         "fs.sync(",
         "fs.sync_dir",
     ])
@@ -1592,6 +1716,12 @@ priv fn fn_has_toctou_error_guard(body_lower: str) -> bool {
         "suppress(fileexistserror",
         "contextlib.suppress",
         "std.sys.ioerror",
+        "errorkind::notfound",
+        "errorkind::alreadyexists",
+        "create_new(true)",
+        "os.o_excl",
+        "os.errexist",
+        "fs.errexist",
     ])
 }
 
@@ -1680,6 +1810,46 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
                 let tok = extract_first_arg_token(code, pos + 9u64)
                 if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            .None
+        },
+        .Go => {
+            if !trim.starts_with("if ") {
+                return .None
+            }
+            if find_substr(stripped, "os.Stat(") is .Some(pos) {
+                let tok = extract_first_arg_token(code, pos + 7u64)
+                if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    let negated = stripped.contains("IsNotExist")
+                        || stripped.contains("ErrNotExist")
+                        || stripped.contains("!= nil")
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            .None
+        },
+        .Rust => {
+            if !(trim.starts_with("if ") || trim.starts_with("else if ")) {
+                return .None
+            }
+            if find_substr(stripped, ".exists()") is .Some(pos) {
+                let negated = pos > 0u64 && stripped[0..pos].contains("!")
+                let tok = if find_substr(code[0..pos], "Path::new(") is .Some(ppos) {
+                    let arg = extract_first_arg_token(code, ppos + 9u64)
+                    if arg.starts_with("&") { arg[1..arg.len()].clone() } else { arg }
+                } else {
+                    extract_ident_before(code, pos)
+                }
+                if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            if find_substr(stripped, ".is_file()") is .Some(pos) {
+                let negated = pos > 0u64 && stripped[0..pos].contains("!")
+                let tok = extract_ident_before(code, pos)
+                if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
@@ -1780,6 +1950,26 @@ priv fn act_is_wrapped_in_try_catch(lines: Vec<SourceLine>, act_idx: u64, lang: 
             }
             false
         },
+        .Go => {
+            // In Go, an act is guarded if lines after act_idx explicitly handle ErrNotExist/IsNotExist/ErrExist.
+            for i in (act_idx + 1u64)..n {
+                let low = to_ascii_lower(strip_string_literals(lines[i].code))
+                if has_any_marker(low, ["os.isnotexist", "os.errnotexist", "fs.errnotexist", "os.isexist", "os.errexist"]) {
+                    return true
+                }
+            }
+            false
+        },
+        .Rust => {
+            // In Rust, an act is guarded if it handles ErrorKind::NotFound / AlreadyExists.
+            for i in act_idx..n {
+                let low = to_ascii_lower(strip_string_literals(lines[i].code))
+                if has_any_marker(low, ["errorkind::notfound", "errorkind::alreadyexists", "create_new(true)"]) {
+                    return true
+                }
+            }
+            false
+        },
     }
 }
 
@@ -1797,6 +1987,9 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
         "exist_ok = true",
         "ignore_errors=true",
         "o_excl",
+        "create_new(true)",
+        "os.mkdirall(",
+        "create_dir_all(",
         "force: true",
         "recursive: true",
         "'x'",
@@ -1855,7 +2048,290 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
                     || stripped.contains("Fs.remove(")
             }
         },
+        .Go => {
+            if negated {
+                stripped.contains("os.WriteFile(")
+                    || stripped.contains("ioutil.WriteFile(")
+                    || stripped.contains("os.Create(")
+                    || stripped.contains("os.Mkdir(")
+                    || stripped.contains("os.OpenFile(")
+            } else {
+                stripped.contains("os.Open(")
+                    || stripped.contains("os.ReadFile(")
+                    || stripped.contains("ioutil.ReadFile(")
+                    || stripped.contains("os.Remove(")
+                    || stripped.contains("os.WriteFile(")
+                    || stripped.contains("ioutil.WriteFile(")
+                    || stripped.contains("os.Rename(")
+                    || stripped.contains("os.Chmod(")
+                    || stripped.contains("os.OpenFile(")
+            }
+        },
+        .Rust => {
+            if negated {
+                stripped.contains("fs::write(")
+                    || stripped.contains("File::create(")
+                    || stripped.contains("fs::create_dir(")
+            } else {
+                stripped.contains("fs::read_to_string(")
+                    || stripped.contains("fs::read(")
+                    || stripped.contains("File::open(")
+                    || stripped.contains("fs::remove_file(")
+                    || stripped.contains("fs::write(")
+                    || stripped.contains("fs::rename(")
+            }
+        },
     }
+}
+
+// ============================================================================
+// SQLite WAL / Durability Hazard Helpers (SQLITE_UNSAFE_TX)
+// ============================================================================
+
+priv fn has_quote_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn skip_pragma_sep(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 61u8 || b == 40u8 || b == 39u8 || b == 34u8 {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn starts_word_at(s: str, pos: u64, word: str) -> bool {
+    let wlen = word.len()
+    if pos + wlen > s.len() {
+        return false
+    }
+    for j in 0..wlen {
+        if s.byte(pos + j) != word.byte(j) {
+            return false
+        }
+    }
+    let after = pos + wlen
+    if after < s.len() && is_ident_byte(s.byte(after)) {
+        return false
+    }
+    true
+}
+
+priv fn is_sql_pragma_boundary(s: str, pragma_pos: u64) -> bool {
+    if pragma_pos == 0u64 {
+        return false
+    }
+    let i = pragma_pos
+    while i > 0u64 && (s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+        i = i - 1u64
+    }
+    if i == 0u64 {
+        return false
+    }
+    let prev = s.byte(i - 1u64)
+    // Preceded by quote (", ', `), SQL statement separator (;), or method call `.pragma(`
+    if prev == 34u8 || prev == 39u8 || prev == 96u8 || prev == 59u8 {
+        return true
+    }
+    if prev == 46u8 {
+        let after = pragma_pos + 6u64
+        if after < s.len() && s.byte(after) == 40u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_sql_pragma_value_end(s: str, after_val: u64) -> bool {
+    let n = s.len()
+    let i = after_val
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    if i >= n {
+        return true
+    }
+    let b = s.byte(i)
+    // End of SQL pragma value: quote (", ', `), semicolon (;), closing paren ()), or query param (&)
+    b == 34u8 || b == 39u8 || b == 96u8 || b == 59u8 || b == 41u8 || b == 38u8
+}
+
+priv fn is_sqlite_sync_off_line(code_lower: str) -> bool {
+    if !has_quote_byte(code_lower) {
+        return false
+    }
+    let .Some(ppos) = find_substr(code_lower, "pragma") else {
+        return false
+    }
+    if !is_sql_pragma_boundary(code_lower, ppos) {
+        return false
+    }
+    let .Some(spos) = find_substr(code_lower, "synchronous") else {
+        return false
+    }
+    if spos < ppos {
+        return false
+    }
+    let vpos = skip_pragma_sep(code_lower, spos + 11u64)
+    if starts_word_at(code_lower, vpos, "off") {
+        return is_sql_pragma_value_end(code_lower, vpos + 3u64)
+    }
+    if starts_word_at(code_lower, vpos, "0") {
+        return is_sql_pragma_value_end(code_lower, vpos + 1u64)
+    }
+    false
+}
+
+priv fn is_sqlite_sync_restore_line(code_lower: str) -> bool {
+    if !has_quote_byte(code_lower) {
+        return false
+    }
+    let .Some(ppos) = find_substr(code_lower, "pragma") else {
+        return false
+    }
+    if !is_sql_pragma_boundary(code_lower, ppos) {
+        return false
+    }
+    let .Some(spos) = find_substr(code_lower, "synchronous") else {
+        return false
+    }
+    if spos < ppos {
+        return false
+    }
+    let vpos = skip_pragma_sep(code_lower, spos + 11u64)
+    starts_word_at(code_lower, vpos, "normal")
+        || starts_word_at(code_lower, vpos, "full")
+        || starts_word_at(code_lower, vpos, "extra")
+        || starts_word_at(code_lower, vpos, "1")
+        || starts_word_at(code_lower, vpos, "2")
+        || starts_word_at(code_lower, vpos, "3")
+}
+
+priv fn is_sqlite_wal_enable_line(code_lower: str) -> bool {
+    if !has_quote_byte(code_lower) {
+        return false
+    }
+    let .Some(jpos) = find_substr(code_lower, "journal_mode") else {
+        return false
+    }
+    // Accept `PRAGMA journal_mode = WAL`, `.pragma('journal_mode = WAL')`, or DSN `_journal_mode=WAL` / `journal_mode=WAL`.
+    let vpos = skip_pragma_sep(code_lower, jpos + 12u64)
+    if !starts_word_at(code_lower, vpos, "wal") {
+        return false
+    }
+    if find_substr(code_lower, "pragma") is .Some(ppos) {
+        if is_sql_pragma_boundary(code_lower, ppos) {
+            return true
+        }
+    }
+    code_lower.contains("_journal_mode") || code_lower.contains("?journal_mode") || code_lower.contains("&journal_mode")
+}
+
+priv fn has_sqlite_busy_timeout(lower_text: str) -> bool {
+    has_any_marker(lower_text, [
+        "busy_timeout",
+        "busytimeout",
+        "busy_handler",
+        "set_busy_timeout",
+        "sqlite_busy_timeout",
+    ])
+}
+
+priv fn file_has_sqlite_context(file_lower: str) -> bool {
+    if file_lower.contains("sqlite") || file_lower.contains("rusqlite") {
+        return true
+    }
+    if file_lower.contains("pragma ")
+        && (file_lower.contains("journal_mode")
+            || file_lower.contains("synchronous")
+            || file_lower.contains("busy_timeout"))
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_sqlite_deferred_begin_line(code_lower: str, lang: SourceLang) -> bool {
+    if has_any_marker(code_lower, [
+        "begin immediate",
+        "begin exclusive",
+        "transactionbehavior::immediate",
+        "transactionbehavior::exclusive",
+    ]) {
+        return false
+    }
+    if has_quote_byte(code_lower) {
+        if has_any_marker(code_lower, [
+            "\"begin\"",
+            "'begin'",
+            "`begin`",
+            "\"begin;\"",
+            "'begin;'",
+            "`begin;`",
+            "\"begin;",
+            "'begin;",
+            "`begin;",
+            "\"begin transaction",
+            "'begin transaction",
+            "`begin transaction",
+            "\"begin deferred",
+            "'begin deferred",
+            "`begin deferred",
+        ]) {
+            return true
+        }
+    }
+    match lang {
+        .Go => {
+            let stripped_low = to_ascii_lower(strip_string_literals(code_lower))
+            stripped_low.contains(".begin()") || stripped_low.contains(".begintx(")
+        },
+        .Rust => {
+            let stripped_low = to_ascii_lower(strip_string_literals(code_lower))
+            stripped_low.contains(".transaction()")
+        },
+        _ => false,
+    }
+}
+
+priv fn fn_has_sqlite_write_sql(body_lower: str) -> bool {
+    has_any_marker(body_lower, [
+        "insert ",
+        "insert\t",
+        "update ",
+        "update\t",
+        "delete ",
+        "delete\t",
+        "replace into",
+        "tx.exec(",
+        "tx.execcontext(",
+        "tx.execute(",
+    ])
+}
+
+priv fn fn_has_sqlite_immediate_guard(body_lower: str, file_lower: str) -> bool {
+    has_any_marker(body_lower, [
+        "begin immediate",
+        "begin exclusive",
+        "transactionbehavior::immediate",
+        "transactionbehavior::exclusive",
+        "isolation_level=\"immediate\"",
+        "isolation_level='immediate'",
+    ])
+        || file_lower.contains("_txlock=immediate")
+        || file_lower.contains("_txlock=exclusive")
 }
 
 priv fn calls_any_helper(code_stripped: str, helpers: Vec<str>, self_name: str) -> bool {
@@ -1900,6 +2376,9 @@ priv fn analyze_fn_block(
     blk: FnBlock,
     fsync_helpers: Vec<str>,
     lock_helpers: Vec<str>,
+    file_is_sqlite: bool,
+    file_has_busy_timeout: bool,
+    file_lower: str,
     mut out: Vec<RawFinding>,
 ) {
     let body_str = ""
@@ -1931,6 +2410,7 @@ priv fn analyze_fn_block(
     let saw_rename_no_fsync = false
     let saw_lease = false
     let saw_toctou = false
+    let saw_sqlite = false
 
     let n = blk.lines.len()
 
@@ -1944,10 +2424,27 @@ priv fn analyze_fn_block(
             rename_indices.push(idx)
         }
         let low = to_ascii_lower(ln.code)
-        if is_direct_write_line(ln.code, lang) || low.contains(".write(") || low.contains("namedtemporaryfile") || low.contains("mkstemp") || low.contains("open_os(") {
+        if is_direct_write_line(ln.code, lang)
+            || low.contains(".write(")
+            || low.contains(".write_all(")
+            || low.contains(".writestring(")
+            || low.contains("namedtemporaryfile")
+            || low.contains("mkstemp")
+            || low.contains("os.createtemp(")
+            || low.contains("ioutil.tempfile(")
+            || low.contains("file::create(")
+            || low.contains("open_os(")
+        {
             has_any_temp_write = true
         }
-        if first_temp_open_idx.is_none() && (low.contains("namedtemporaryfile") || low.contains("mkstemp") || low.contains("os.fdopen(")) {
+        if first_temp_open_idx.is_none()
+            && (low.contains("namedtemporaryfile")
+                || low.contains("mkstemp")
+                || low.contains("os.fdopen(")
+                || low.contains("os.createtemp(")
+                || low.contains("ioutil.tempfile(")
+                || low.contains("file::create("))
+        {
             first_temp_open_idx = .Some(idx)
         }
     }
@@ -2066,8 +2563,12 @@ priv fn analyze_fn_block(
                 let plow = to_ascii_lower(pcode)
                 if is_direct_write_line(pcode, lang)
                     || plow.contains(".write(")
+                    || plow.contains(".writestring(")
                     || plow.contains("namedtemporaryfile")
                     || plow.contains("mkstemp")
+                    || plow.contains("os.createtemp(")
+                    || plow.contains("ioutil.tempfile(")
+                    || plow.contains("file::create(")
                     || plow.contains("write_all(")
                     || plow.contains("write_text(")
                 {
@@ -2139,6 +2640,57 @@ priv fn analyze_fn_block(
                 })
             }
         }
+
+        // 6. SQLITE_UNSAFE_TX (PRAGMA synchronous=OFF left on, WAL missing busy_timeout, or deferred BEGIN write tx)
+        if !saw_sqlite {
+            // 6a. PRAGMA synchronous = OFF left on without restoring NORMAL/FULL later in function.
+            if is_sqlite_sync_off_line(low) {
+                let restored_later = for after in (idx + 1u64)..n {
+                    if is_sqlite_sync_restore_line(to_ascii_lower(blk.lines[after].code)) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !restored_later {
+                    saw_sqlite = true
+                    out.push(RawFinding {
+                        kind: .SqliteUnsafeTx,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: "PRAGMA synchronous=OFF left enabled in '${blk.name}' without restoring NORMAL/FULL (vulnerable to SQLite corruption on crash)",
+                        snippet: snippet(ln.raw, 110u64),
+                    })
+                }
+            } else if is_sqlite_wal_enable_line(low) && !has_sqlite_busy_timeout(body_lower) && !file_has_busy_timeout {
+                // 6b. WAL-mode connection helper missing busy_timeout.
+                saw_sqlite = true
+                out.push(RawFinding {
+                    kind: .SqliteUnsafeTx,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: "SQLite WAL mode enabled in '${blk.name}' without configuring PRAGMA busy_timeout (vulnerable to immediate SQLITE_BUSY under concurrent writers)",
+                    snippet: snippet(ln.raw, 110u64),
+                })
+            } else if file_is_sqlite
+                && is_sqlite_deferred_begin_line(low, lang)
+                && fn_has_sqlite_write_sql(body_lower)
+                && !fn_has_sqlite_immediate_guard(body_lower, file_lower)
+            {
+                // 6c. Multi-writer SQLite write transaction using deferred BEGIN instead of BEGIN IMMEDIATE.
+                saw_sqlite = true
+                out.push(RawFinding {
+                    kind: .SqliteUnsafeTx,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: "SQLite write transaction in '${blk.name}' uses deferred BEGIN without BEGIN IMMEDIATE (vulnerable to SQLITE_BUSY write upgrade deadlock)",
+                    snippet: snippet(ln.raw, 110u64),
+                })
+            }
+        }
     }
 }
 
@@ -2146,7 +2698,7 @@ priv fn analyze_fn_block(
 // Auto-Chaos Prover (--prove): Targeted <=4-Step CrashFs + DetClock Proofs
 // ============================================================================
 
-priv fn prove_hazard_template(kind: HazardKind) -> HazardProof {
+pub fn prove_hazard_template(kind: HazardKind) -> HazardProof {
     let (model, _, seed) = kind.chaos_models()
 
     let rep = replay(model, seed, 40u64)
@@ -2295,6 +2847,7 @@ priv fn finalize_scan_report(
     let c_rename: u64 = 0u64
     let c_lease: u64 = 0u64
     let c_toctou: u64 = 0u64
+    let c_sqlite: u64 = 0u64
     for rf in raw_findings {
         match rf.kind {
             .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
@@ -2302,6 +2855,7 @@ priv fn finalize_scan_report(
             .RenameWithoutFsync => { c_rename = c_rename + 1u64 },
             .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
             .ToctouCheckThenAct => { c_toctou = c_toctou + 1u64 },
+            .SqliteUnsafeTx => { c_sqlite = c_sqlite + 1u64 },
         }
     }
 
@@ -2314,12 +2868,13 @@ priv fn finalize_scan_report(
         max_findings
     }
 
-    // Cache at most one shrunk proof template per HazardKind (5 total) to keep `--prove` <1 ms even on mega-repos.
+    // Cache at most one shrunk proof template per HazardKind (6 total) to keep `--prove` <1 ms even on mega-repos.
     let cache_lease: Option<HazardProof> = .None
     let cache_non_atomic: Option<HazardProof> = .None
     let cache_rmw: Option<HazardProof> = .None
     let cache_rename: Option<HazardProof> = .None
     let cache_toctou: Option<HazardProof> = .None
+    let cache_sqlite: Option<HazardProof> = .None
 
     let findings = Vec.with_capacity<ScanFinding>(cap)
     for idx in 0..cap {
@@ -2371,6 +2926,15 @@ priv fn finalize_scan_report(
                         p
                     }
                 },
+                .SqliteUnsafeTx => {
+                    if cache_sqlite is .Some(p) {
+                        p
+                    } else {
+                        let p = prove_hazard_template(.SqliteUnsafeTx)
+                        cache_sqlite = .Some(p.clone())
+                        p
+                    }
+                },
             }
             .Some(instantiate_hazard_proof(tpl, rf))
         } else {
@@ -2394,6 +2958,7 @@ priv fn finalize_scan_report(
         HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: c_rmw },
         HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
         HazardClassCount { hazard: HazardKind.ToctouCheckThenAct.code(), count: c_toctou },
+        HazardClassCount { hazard: HazardKind.SqliteUnsafeTx.code(), count: c_sqlite },
     ]
 
     ScanReport {
@@ -2462,7 +3027,7 @@ pub fn scan_selected_files(
             continue
         }
         let blocks = extract_fn_blocks(text, lang)
-        analyze_file_blocks(rel, lang, blocks, mut raw_findings)
+        analyze_file_blocks(rel, lang, text, blocks, mut raw_findings)
     }
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
@@ -2479,15 +3044,93 @@ pub fn scan_selected_files(
     )
 }
 
+/// Fast single-file scan (no directory walk, no git subprocess, no `.gitignore` crawl).
+/// Used by `bsynth mcp` (`bsynth_check_file`) for `<10 ms` per-edit feedback.
+pub fn scan_single_file(
+    file_path: str,
+    prove: bool,
+    max_findings: u64,
+) -> ScanReport
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let timer = std.time.Timer.start()
+    let resolved = std.sys.Fs.resolve(file_path)?
+    let base = path_basename(resolved)
+    let raw_findings = Vec.new<RawFinding>()
+    let files_scanned: u64 = 0u64
+    let files_skipped: u64 = 0u64
+    let lines_scanned: u64 = 0u64
+
+    match detect_lang(base) {
+        .None => {
+            files_skipped = 1u64
+        },
+        .Some(lang) => {
+            let bytes = std.sys.Fs.read_regular_bounded(resolved, MAX_SCAN_FILE_BYTES)?
+            let text_opt: Option<str> = try {
+                .Some(bytes.to_str()?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match text_opt {
+                .None => {
+                    files_skipped = 1u64
+                },
+                .Some(text) => {
+                    let line_count = count_lines_fast(text)
+                    if is_minified_blob(text, line_count) {
+                        files_skipped = 1u64
+                    } else {
+                        files_scanned = 1u64
+                        lines_scanned = line_count
+                        if file_might_have_hazard(text, lang) {
+                            let blocks = extract_fn_blocks(text, lang)
+                            analyze_file_blocks(file_path, lang, text, blocks, mut raw_findings)
+                        }
+                    }
+                },
+            }
+        },
+    }
+
+    let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    finalize_scan_report(
+        file_path,
+        prove,
+        true,
+        max_findings,
+        files_scanned,
+        files_skipped,
+        lines_scanned,
+        mut raw_findings,
+        elapsed_ms,
+    )
+}
+
 priv fn analyze_file_blocks(
     rel_file: str,
     lang: SourceLang,
+    raw_text: str,
     blocks: Vec<FnBlock>,
     mut raw_findings: Vec<RawFinding>,
 ) {
     let (fsync_helpers, lock_helpers) = collect_verified_file_helpers(blocks)
+    let file_lower = to_ascii_lower(raw_text)
+    let file_is_sqlite = file_has_sqlite_context(file_lower)
+    let file_has_bt = has_sqlite_busy_timeout(file_lower)
     for blk in blocks {
-        analyze_fn_block(rel_file, lang, blk, fsync_helpers, lock_helpers, mut raw_findings)
+        analyze_fn_block(
+            rel_file,
+            lang,
+            blk,
+            fsync_helpers,
+            lock_helpers,
+            file_is_sqlite,
+            file_has_bt,
+            file_lower,
+            mut raw_findings,
+        )
     }
 }
 
@@ -2586,7 +3229,7 @@ pub fn verify_hardened_file_contract(
         }
     }
     let (fsync_helpers, _) = collect_verified_file_helpers(blocks)
-    analyze_file_blocks(rel_file, lang, blocks, mut raw_findings)
+    analyze_file_blocks(rel_file, lang, text, blocks, mut raw_findings)
 
     if !found_fn {
         return (false, "target function '${target_fn}' was removed from '${rel_file}' (refusing destructive deletion)")
@@ -2652,11 +3295,21 @@ pub fn verify_hardened_file_contract(
         .ToctouCheckThenAct => {
             let safe = fn_has_toctou_error_guard(scope_lower)
                 || fn_has_lock_guard(scope_lower)
-                || has_any_marker(scope_lower, ["missing_ok=true", "exist_ok=true", "o_excl", "force: true", "recursive: true"])
+                || has_any_marker(scope_lower, ["missing_ok=true", "exist_ok=true", "o_excl", "create_new(true)", "os.mkdirall(", "create_dir_all(", "force: true", "recursive: true"])
             if !safe {
                 return (false, "post-fix '${rel_file}' (${target_fn}) still lacks ENOENT/FileNotFoundError, O_EXCL, missing_ok, or lock guard")
             }
             (true, "verified TOCTOU-safe atomic/ENOENT handling with 0 remaining hazards")
+        },
+        .SqliteUnsafeTx => {
+            let safe = has_sqlite_busy_timeout(scope_lower)
+                || has_any_marker(scope_lower, ["begin immediate", "begin exclusive", "transactionbehavior::immediate", "_txlock=immediate"])
+                || is_sqlite_sync_restore_line(scope_lower)
+                || has_any_marker(scope_lower, ["synchronous = normal", "synchronous=normal", "synchronous = full", "synchronous=full"])
+            if !safe {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks SQLite durability/WAL hardening (synchronous=NORMAL/FULL, busy_timeout, or BEGIN IMMEDIATE)")
+            }
+            (true, "verified SQLite WAL/durability hardening with 0 remaining hazards")
         },
     }
 }
@@ -2693,8 +3346,13 @@ priv fn is_minified_blob(text: str, line_count: u64) -> bool {
 }
 
 /// Sound zero-allocation raw-text pre-filter: skips expensive block parsing for files that
-/// contain NONE of the filesystem/lock/lease trigger keywords required by the 5 hazard classes.
+/// contain NONE of the filesystem/lock/lease/SQLite trigger keywords required by the 6 hazard classes.
 priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
+    if text.contains("PRAGMA") || text.contains("pragma") || text.contains("Pragma") || text.contains("journal_mode") || text.contains("BEGIN") || text.contains("begin") {
+        if text.contains("sqlite") || text.contains("SQLITE") || text.contains("SQLite") || text.contains("PRAGMA") || text.contains("pragma") || text.contains("journal_mode") {
+            return true
+        }
+    }
     match lang {
         .Python => {
             text.contains("open(")
@@ -2728,6 +3386,25 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
                 || text.contains("Fs.read")
                 || text.contains("write_text(")
                 || text.contains("unlink(")
+        },
+        .Go => {
+            text.contains("WriteFile(")
+                || text.contains("os.Rename(")
+                || text.contains("os.Stat(")
+                || text.contains("os.ReadFile(")
+                || text.contains("ioutil.ReadFile(")
+                || text.contains("os.Remove(")
+                || text.contains(".Begin(")
+                || text.contains(".BeginTx(")
+        },
+        .Rust => {
+            text.contains("fs::write(")
+                || text.contains("fs::rename(")
+                || text.contains(".exists()")
+                || text.contains(".is_file()")
+                || text.contains("fs::read")
+                || text.contains("fs::remove_file(")
+                || text.contains(".transaction()")
         },
     }
 }
@@ -2777,7 +3454,7 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) 
             continue
         }
         let blocks = extract_fn_blocks(text, lang)
-        analyze_file_blocks(rel, lang, blocks, mut findings)
+        analyze_file_blocks(rel, lang, text, blocks, mut findings)
     }
 
     WorkerScanChunk {

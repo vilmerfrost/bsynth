@@ -215,6 +215,7 @@ priv fn zero_class_counts() -> Vec<HazardClassCount> {
         HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: 0u64 },
         HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: 0u64 },
         HazardClassCount { hazard: HazardKind.ToctouCheckThenAct.code(), count: 0u64 },
+        HazardClassCount { hazard: HazardKind.SqliteUnsafeTx.code(), count: 0u64 },
     ]
 }
 

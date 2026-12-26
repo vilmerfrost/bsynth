@@ -1,0 +1,739 @@
+namespace bsynth
+
+// Offline Agent-Native MCP Server (`bsynth mcp`)
+// Thin stdio JSON-RPC 2.0 server supporting BOTH NDJSON and Content-Length framing,
+// zero network calls, strict -32700 parse-error recovery, and BSYNTH_OFF=1 fail-open kill switch.
+
+@derive(Copy, Eq, Show)
+pub enum McpFraming {
+    Ndjson,
+    ContentLength,
+}
+
+priv const MCP_MAX_CONTENT_LENGTH: u64 = 16777216u64
+
+pub fn mcp_json_error(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    out.push_str(std.json.encode(message))
+    out.push_str("}}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}",
+    }
+}
+
+priv fn mcp_json_ok(id_raw: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 48u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_str("}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => mcp_json_error(id_raw, -32603i64, "Failed to encode response"),
+    }
+}
+
+priv fn mcp_tool_result_json(text_payload: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text_payload.len() + 64u64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(text_payload))
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"content\":[{\"type\":\"text\",\"text\":\"encoding error\"}],\"isError\":true}",
+    }
+}
+
+priv fn mcp_initialize_result() -> str {
+    let ver = std.json.encode(version())
+    "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"bsynth\",\"version\":${ver}}}"
+}
+
+priv fn mcp_tools_list_result() -> str {
+    let out = "{\"tools\":["
+    out.push("{\"name\":\"bsynth_check_file\",\"description\":\"Check a single edited source file (.py/.ts/.tsx/.js/.go/.rs/.blood) for crash, race, TOCTOU, and SQLite durability hazards in <10 ms with optional shrunk chaos counterexample proofs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the edited source file\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic CrashFs/DetClock proofs (default false)\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"}},\"required\":[\"path\"]}},")
+    out.push("{\"name\":\"bsynth_pr_check\",\"description\":\"Read-only diff-scoped PR chaos guard scanning only files added or modified between base and head refs (plus optional dirty files).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to the git repository\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref (default main)\"},\"head\":{\"type\":\"string\",\"description\":\"Head git ref (default HEAD)\"},\"include_dirty\":{\"type\":\"boolean\",\"description\":\"Also scan uncommitted/untracked working-tree files (default false)\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic chaos proofs (default true)\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"},\"fail_on\":{\"type\":\"string\",\"enum\":[\"critical\",\"high\",\"none\"],\"description\":\"Severity gate threshold (default high)\"},\"include_tests\":{\"type\":\"boolean\",\"description\":\"Include test files (default false)\"}},\"required\":[\"repo\"]}},")
+    out.push("{\"name\":\"bsynth_scan\",\"description\":\"Read-only parallel repository hazard scanner across 6 crash/concurrency/SQLite hazard classes with optional shrunk chaos proofs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to the repository directory\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic chaos proofs (default false)\"},\"include_tests\":{\"type\":\"boolean\",\"description\":\"Include test files (default false)\"}},\"required\":[\"repo\"]}},")
+    out.push("{\"name\":\"bsynth_replay\",\"description\":\"Deterministically replay a seed on a built-in bsynth chaos model and return the exact shrunk minimal counterexample trace.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\",\"description\":\"Built-in model name (e.g. lock-lease-buggy, lane-handoff-buggy, queue-worker-buggy, toctou-race-buggy, sqlite-wal-buggy)\"},\"seed\":{\"type\":\"string\",\"description\":\"Deterministic hex or decimal seed (e.g. 0x51a7000000000001)\"},\"max_steps\":{\"type\":\"integer\",\"description\":\"Maximum schedule steps (default 40)\"}},\"required\":[\"model\",\"seed\"]}}")
+    out.push("]}")
+    out
+}
+
+priv fn mcp_has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mcp_validate_existing_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return .Some("invalid path: path must not be empty")
+    }
+    if mcp_has_nul_byte(trimmed) {
+        return .Some("invalid path: path contains NUL byte")
+    }
+    let exists = try {
+        std.sys.Fs.exists(trimmed)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Some("invalid path '${trimmed}': ${kind.message()}")
+        },
+    }
+    if !exists {
+        return .Some("file does not exist: '${trimmed}'")
+    }
+    let st = try {
+        std.sys.Fs.stat(trimmed)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Some("unable to stat '${trimmed}': ${kind.message()}")
+        },
+    }
+    match st.kind {
+        .File => .None,
+        _ => .Some("path is not a regular file: '${trimmed}'"),
+    }
+}
+
+priv fn mcp_validate_existing_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return .Some("invalid repo path: path must not be empty")
+    }
+    if mcp_has_nul_byte(trimmed) {
+        return .Some("invalid repo path: path contains NUL byte")
+    }
+    let exists = try {
+        std.sys.Fs.exists(trimmed)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Some("invalid repo path '${trimmed}': ${kind.message()}")
+        },
+    }
+    if !exists {
+        return .Some("repo path does not exist: '${trimmed}'")
+    }
+    let st = try {
+        std.sys.Fs.stat(trimmed)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Some("unable to stat repo '${trimmed}': ${kind.message()}")
+        },
+    }
+    match st.kind {
+        .Dir => .None,
+        _ => .Some("repo path is not a directory: '${trimmed}'"),
+    }
+}
+
+priv fn mcp_opt_str_field(obj_opt: Option<std.json.Cursor>, key: str) -> Option<str> {
+    let .Some(obj) = obj_opt else { return .None }
+    try {
+        obj.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mcp_opt_bool_field(obj_opt: Option<std.json.Cursor>, key: str) -> Option<bool> {
+    let .Some(obj) = obj_opt else { return .None }
+    try {
+        obj.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mcp_opt_u64_field(obj_opt: Option<std.json.Cursor>, key: str) -> Option<u64> {
+    let .Some(obj) = obj_opt else { return .None }
+    try {
+        obj.opt_u64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mcp_call_tool(tool_name: str, args_opt: Option<std.json.Cursor>) -> Result<(bool, str), str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    // Fail-open kill switch: when BSYNTH_OFF=1, return instant bypassed OK result with zero I/O.
+    if is_bsynth_off() {
+        if tool_name != "bsynth_check_file"
+            && tool_name != "bsynth_pr_check"
+            && tool_name != "bsynth_scan"
+            && tool_name != "bsynth_replay"
+        {
+            return .Err("Unknown tool: '${tool_name}'")
+        }
+        let tn = std.json.encode(tool_name)
+        let bypassed = "{\"status\":\"BYPASSED\",\"bypassed\":true,\"reason\":\"BSYNTH_OFF=1 kill switch active\",\"tool\":${tn},\"total_hazards\":0,\"findings\":[]}"
+        return .Ok((false, bypassed))
+    }
+
+    if tool_name == "bsynth_check_file" {
+        let path_opt: Option<str> = match mcp_opt_str_field(args_opt, "path") {
+            .Some(p) => .Some(p),
+            .None => mcp_opt_str_field(args_opt, "file"),
+        }
+        let .Some(path) = path_opt else {
+            return .Ok((true, "{\"error\":\"bsynth_check_file requires string argument 'path'\"}"))
+        }
+        if mcp_validate_existing_file(path) is .Some(err_msg) {
+            let em = std.json.encode(err_msg)
+            return .Ok((true, "{\"error\":${em}}"))
+        }
+        let prove = mcp_opt_bool_field(args_opt, "prove") ?? false
+        let max_findings = mcp_opt_u64_field(args_opt, "max_findings") ?? 50u64
+        let rep_res: Result<ScanReport, str> = try {
+            .Ok(scan_single_file(path, prove, max_findings)?)
+        } catch {
+            std.sys.IoError { path: ep, kind } => .Err("scan failed (${kind.message()}): ${ep}"),
+        }
+        return match rep_res {
+            .Ok(rep) => .Ok((false, std.json.encode(rep))),
+            .Err(msg) => {
+                let em = std.json.encode(msg)
+                .Ok((true, "{\"error\":${em}}"))
+            },
+        }
+    }
+
+    if tool_name == "bsynth_pr_check" {
+        let .Some(repo) = mcp_opt_str_field(args_opt, "repo") else {
+            return .Ok((true, "{\"error\":\"bsynth_pr_check requires string argument 'repo'\"}"))
+        }
+        if mcp_validate_existing_dir(repo) is .Some(err_msg) {
+            let em = std.json.encode(err_msg)
+            return .Ok((true, "{\"error\":${em}}"))
+        }
+        let base_ref = mcp_opt_str_field(args_opt, "base") ?? "main"
+        let head_ref = mcp_opt_str_field(args_opt, "head") ?? "HEAD"
+        let include_dirty = mcp_opt_bool_field(args_opt, "include_dirty") ?? false
+        let prove = mcp_opt_bool_field(args_opt, "prove") ?? true
+        let max_findings = mcp_opt_u64_field(args_opt, "max_findings") ?? 50u64
+        let include_tests = mcp_opt_bool_field(args_opt, "include_tests") ?? false
+        let fail_on_raw = mcp_opt_str_field(args_opt, "fail_on") ?? "high"
+        let .Some(fail_on) = FailOnPolicy.parse(fail_on_raw) else {
+            let em = std.json.encode("invalid fail_on '${fail_on_raw}' (expected critical, high, or none)")
+            return .Ok((true, "{\"error\":${em}}"))
+        }
+        let rep_res: Result<PrCheckReport, str> = try {
+            .Ok(run_pr_check(PrCheckConfig {
+                repo_path: repo,
+                base_ref,
+                head_ref,
+                include_dirty,
+                prove,
+                max_findings,
+                fail_on,
+                include_tests,
+            })?)
+        } catch {
+            std.sys.IoError { path: ep, kind } => .Err("pr-check failed (${kind.message()}): ${ep}"),
+        }
+        return match rep_res {
+            .Ok(rep) => .Ok((false, std.json.encode(rep))),
+            .Err(msg) => {
+                let em = std.json.encode(msg)
+                .Ok((true, "{\"error\":${em}}"))
+            },
+        }
+    }
+
+    if tool_name == "bsynth_scan" {
+        let .Some(repo) = mcp_opt_str_field(args_opt, "repo") else {
+            return .Ok((true, "{\"error\":\"bsynth_scan requires string argument 'repo'\"}"))
+        }
+        if mcp_validate_existing_dir(repo) is .Some(err_msg) {
+            let em = std.json.encode(err_msg)
+            return .Ok((true, "{\"error\":${em}}"))
+        }
+        let prove = mcp_opt_bool_field(args_opt, "prove") ?? false
+        let max_findings = mcp_opt_u64_field(args_opt, "max_findings") ?? 50u64
+        let include_tests = mcp_opt_bool_field(args_opt, "include_tests") ?? false
+        let rep_res: Result<ScanReport, str> = try {
+            .Ok(scan_repo(ScanConfig {
+                repo_path: repo,
+                prove,
+                max_findings,
+                include_tests,
+            })?)
+        } catch {
+            std.sys.IoError { path: ep, kind } => .Err("scan failed (${kind.message()}): ${ep}"),
+        }
+        return match rep_res {
+            .Ok(rep) => .Ok((false, std.json.encode(rep))),
+            .Err(msg) => {
+                let em = std.json.encode(msg)
+                .Ok((true, "{\"error\":${em}}"))
+            },
+        }
+    }
+
+    if tool_name == "bsynth_replay" {
+        let .Some(model_raw) = mcp_opt_str_field(args_opt, "model") else {
+            return .Ok((true, "{\"error\":\"bsynth_replay requires string argument 'model'\"}"))
+        }
+        let .Some(seed_raw) = mcp_opt_str_field(args_opt, "seed") else {
+            return .Ok((true, "{\"error\":\"bsynth_replay requires string argument 'seed'\"}"))
+        }
+        let .Some(model) = ModelId.parse(model_raw) else {
+            let em = std.json.encode("unknown model '${model_raw}'")
+            return .Ok((true, "{\"error\":${em}}"))
+        }
+        let .Some(seed) = parse_seed(seed_raw) else {
+            let em = std.json.encode("invalid seed '${seed_raw}'")
+            return .Ok((true, "{\"error\":${em}}"))
+        }
+        let max_steps = mcp_opt_u64_field(args_opt, "max_steps") ?? 40u64
+        if max_steps == 0u64 {
+            return .Ok((true, "{\"error\":\"max_steps must be > 0\"}"))
+        }
+        let rep = replay(model, seed, max_steps)
+        return .Ok((false, std.json.encode(build_replay_json(rep))))
+    }
+
+    .Err("Unknown tool: '${tool_name}'")
+}
+
+/// Handle one raw JSON-RPC 2.0 request/notification string.
+/// Returns `.None` for notifications (no response required) or `.Some(compact_json)` for replies.
+/// Strictly recovers from malformed JSON (`-32700`) and invalid requests (`-32600`) without crashing.
+pub fn mcp_handle_message(raw_payload: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let trimmed = raw_payload.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let bytes = std.bytes.of_str(trimmed)
+    // Strictly validate the entire JSON document (including no trailing garbage).
+    let valid_json = try {
+        let validator = std.json.Cursor.new(bytes)
+        let _ = validator.kind()?
+        validator.skip_value()?
+        validator.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_json {
+        return .Some(mcp_json_error("null", -32700i64, "Parse error: malformed JSON"))
+    }
+
+    let root = std.json.Cursor.new(bytes)
+    let root_kind_opt: Option<std.json.Kind> = try {
+        .Some(root.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root_kind) = root_kind_opt else {
+        return .Some(mcp_json_error("null", -32700i64, "Parse error: invalid JSON root"))
+    }
+    if root_kind != std.json.Kind.Object {
+        return .Some(mcp_json_error("null", -32600i64, "Invalid Request: expected JSON object"))
+    }
+
+    // Extract optional JSON-RPC `id` preserving exact JSON encoding (number, string, or null).
+    let id_field_opt: Option<std.json.Cursor> = try {
+        root.get_field("id")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let has_id = id_field_opt.is_some()
+    let id_raw = match id_field_opt {
+        .Some(ic) => try {
+            let raw_slice = ic.raw()?
+            std.text.from_utf8_slice(raw_slice)?
+        } catch {
+            std.json.Bad { .. } | std.Malformed { .. } => "null",
+        },
+        .None => "null",
+    }
+
+    // Extract required `method` string.
+    let method_opt: Option<str> = try {
+        root.opt_str("method")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(method) = method_opt else {
+        if has_id {
+            return .Some(mcp_json_error(id_raw, -32600i64, "Invalid Request: missing string 'method'"))
+        }
+        return .None
+    }
+
+    // Notifications produce no response per JSON-RPC 2.0 & MCP specs.
+    if method == "notifications/initialized" || method.starts_with("notifications/") {
+        return .None
+    }
+
+    if method == "initialize" {
+        if !has_id { return .None }
+        return .Some(mcp_json_ok(id_raw, mcp_initialize_result()))
+    }
+
+    if method == "ping" {
+        if !has_id { return .None }
+        return .Some(mcp_json_ok(id_raw, "{}"))
+    }
+
+    if method == "tools/list" {
+        if !has_id { return .None }
+        return .Some(mcp_json_ok(id_raw, mcp_tools_list_result()))
+    }
+
+    if method == "tools/call" {
+        let params_opt: Option<std.json.Cursor> = try {
+            root.get_field("params")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(params_c) = params_opt else {
+            if !has_id { return .None }
+            return .Some(mcp_json_error(id_raw, -32602i64, "Invalid params: missing 'params' object"))
+        }
+        let tool_name_opt: Option<str> = try {
+            params_c.opt_str("name")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(tool_name) = tool_name_opt else {
+            if !has_id { return .None }
+            return .Some(mcp_json_error(id_raw, -32602i64, "Invalid params: missing string 'params.name'"))
+        }
+        let args_opt: Option<std.json.Cursor> = try {
+            params_c.get_field("arguments")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if args_opt is .Some(ac) {
+            let ak_ok = try {
+                ac.kind()? == std.json.Kind.Object
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ak_ok {
+                if !has_id { return .None }
+                return .Some(mcp_json_error(id_raw, -32602i64, "Invalid params: 'arguments' must be a JSON object"))
+            }
+        }
+        let res = mcp_call_tool(tool_name, args_opt)
+        if !has_id { return .None }
+        return match res {
+            .Ok((is_err, payload)) => .Some(mcp_json_ok(id_raw, mcp_tool_result_json(payload, is_err))),
+            .Err(err_msg) => .Some(mcp_json_error(id_raw, -32602i64, err_msg)),
+        }
+    }
+
+    if !has_id {
+        return .None
+    }
+    .Some(mcp_json_error(id_raw, -32601i64, "Method not found: '${method}'"))
+}
+
+// ============================================================================
+// Dual Framing Codec (NDJSON + Content-Length LSP/MCP Framing)
+// ============================================================================
+
+pub fn mcp_encode_frame(framing: McpFraming, json_body: str) -> std.bytes.Bytes {
+    match framing {
+        .Ndjson => {
+            let out = std.bytes.Bytes.with_capacity(json_body.len() + 1u64)
+            out.push_str(json_body)
+            out.push_byte(10u8)
+            out
+        },
+        .ContentLength => {
+            let out = std.bytes.Bytes.with_capacity(json_body.len() + 32u64)
+            out.push_str("Content-Length: ")
+            out.push_u64(json_body.len())
+            out.push_str("\r\n\r\n")
+            out.push_str(json_body)
+            out
+        },
+    }
+}
+
+priv fn mcp_find_byte_from(buf: std.bytes.Bytes, start: u64, needle: u8) -> Option<u64> {
+    let view_b = buf.view_of()
+    let n = view_b.len()
+    for i in start..n {
+        if view_b[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mcp_slice_str(buf: std.bytes.Bytes, start: u64, end: u64) -> Option<str> {
+    let view_b = buf.view_of()
+    try {
+        .Some(std.text.from_utf8_slice(view_b[start..end])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn mcp_is_header_line(line_trim: str) -> bool {
+    let low = to_ascii_lower(line_trim)
+    low.starts_with("content-length:") || low.starts_with("content-type:")
+}
+
+pub fn mcp_parse_content_length_header(line_trim: str) -> Option<u64> {
+    let low = to_ascii_lower(line_trim)
+    if !low.starts_with("content-length:") {
+        return .None
+    }
+    let val = line_trim[15..line_trim.len()].trim()
+    let len_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(val)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match len_opt {
+        .Some(v) if v <= MCP_MAX_CONTENT_LENGTH => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn mcp_compact_buffer(mut buf: std.bytes.Bytes, mut pos: u64) {
+    if pos == 0u64 {
+        return
+    }
+    let total = buf.len()
+    if pos >= total {
+        buf.clear()
+        pos = 0u64
+        return
+    }
+    if pos >= 4096u64 {
+        let rem = total - pos
+        let next = std.bytes.Bytes.with_capacity(rem)
+        let v = buf.view_of()
+        next.push_bytes(v[pos..total])
+        buf = next
+        pos = 0u64
+    }
+}
+
+priv fn mcp_read_more(mut buf: std.bytes.Bytes, mut eof: bool) -> bool needs { std.sys.Stdio } {
+    if eof {
+        return false
+    }
+    while true {
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in(mut buf)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    eof = true
+                    return false
+                }
+                return true
+            },
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                eof = true
+                return false
+            },
+        }
+    }
+    false
+}
+
+pub enum McpParsedFrame {
+    Eof,
+    Message { framing: McpFraming, payload: str },
+    Malformed { framing: McpFraming, message: str },
+}
+
+pub struct McpStreamReader {
+    pub buf: std.bytes.Bytes,
+    pub pos: u64,
+    pub eof: bool,
+    pub allow_read: bool,
+}
+
+pub fn mcp_take_frame(mut reader: McpStreamReader) -> McpParsedFrame needs { std.sys.Stdio } {
+    // 1. Skip blank lines and whitespace between frames.
+    while true {
+        let v = reader.buf.view_of()
+        let n = v.len()
+        while reader.pos < n {
+            let b = v[reader.pos]
+            if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
+                reader.pos = reader.pos + 1u64
+            } else {
+                break
+            }
+        }
+        if reader.pos < reader.buf.len() {
+            break
+        }
+        mcp_compact_buffer(mut reader.buf, mut reader.pos)
+        if !reader.allow_read || !mcp_read_more(mut reader.buf, mut reader.eof) {
+            return .Eof
+        }
+    }
+
+    // 2. Read the first line (up to '\n' or EOF) to distinguish Content-Length vs NDJSON.
+    let first_nl: Option<u64> = .None
+    while true {
+        if mcp_find_byte_from(reader.buf, reader.pos, 10u8) is .Some(nl) {
+            first_nl = .Some(nl)
+            break
+        }
+        if !reader.allow_read || !mcp_read_more(mut reader.buf, mut reader.eof) {
+            break
+        }
+    }
+
+    let line_end = match first_nl {
+        .Some(nl) => nl,
+        .None => reader.buf.len(),
+    }
+    let trim_end = if line_end > reader.pos && reader.buf.view_of()[line_end - 1u64] == 13u8 {
+        line_end - 1u64
+    } else {
+        line_end
+    }
+    let .Some(first_line) = mcp_slice_str(reader.buf, reader.pos, trim_end) else {
+        reader.pos = if first_nl is .Some(nl) { nl + 1u64 } else { reader.buf.len() }
+        mcp_compact_buffer(mut reader.buf, mut reader.pos)
+        return .Malformed { framing: .Ndjson, message: "Parse error: invalid UTF-8" }
+    }
+
+    if !mcp_is_header_line(first_line.trim()) {
+        // NDJSON frame
+        reader.pos = if first_nl is .Some(nl) { nl + 1u64 } else { reader.buf.len() }
+        mcp_compact_buffer(mut reader.buf, mut reader.pos)
+        return .Message { framing: .Ndjson, payload: first_line }
+    }
+
+    // 3. Content-Length framing: consume header lines until an empty line.
+    let content_len: Option<u64> = mcp_parse_content_length_header(first_line.trim())
+    reader.pos = if first_nl is .Some(nl) { nl + 1u64 } else { reader.buf.len() }
+
+    while true {
+        let next_nl: Option<u64> = .None
+        while true {
+            if mcp_find_byte_from(reader.buf, reader.pos, 10u8) is .Some(nl) {
+                next_nl = .Some(nl)
+                break
+            }
+            if !reader.allow_read || !mcp_read_more(mut reader.buf, mut reader.eof) {
+                break
+            }
+        }
+        let .Some(nl) = next_nl else {
+            reader.pos = reader.buf.len()
+            mcp_compact_buffer(mut reader.buf, mut reader.pos)
+            return .Eof
+        }
+        let he = if nl > reader.pos && reader.buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let hdr_opt = mcp_slice_str(reader.buf, reader.pos, he)
+        reader.pos = nl + 1u64
+        let .Some(hdr) = hdr_opt else {
+            return .Malformed { framing: .ContentLength, message: "Parse error: invalid UTF-8 in header" }
+        }
+        let htrim = hdr.trim()
+        if htrim.is_empty() {
+            break
+        }
+        if mcp_parse_content_length_header(htrim) is .Some(cl) {
+            content_len = .Some(cl)
+        }
+    }
+
+    let .Some(need) = content_len else {
+        mcp_compact_buffer(mut reader.buf, mut reader.pos)
+        return .Malformed { framing: .ContentLength, message: "Parse error: invalid or missing Content-Length" }
+    }
+
+    // Ensure `need` body bytes are buffered.
+    while (reader.buf.len() - reader.pos) < need {
+        if !reader.allow_read || !mcp_read_more(mut reader.buf, mut reader.eof) {
+            reader.pos = reader.buf.len()
+            mcp_compact_buffer(mut reader.buf, mut reader.pos)
+            return .Eof
+        }
+    }
+
+    let body_opt = mcp_slice_str(reader.buf, reader.pos, reader.pos + need)
+    reader.pos = reader.pos + need
+    mcp_compact_buffer(mut reader.buf, mut reader.pos)
+    match body_opt {
+        .Some(body) => .Message { framing: .ContentLength, payload: body },
+        .None => .Malformed { framing: .ContentLength, message: "Parse error: invalid UTF-8 body" },
+    }
+}
+
+/// Run the live offline stdio MCP server (`bsynth mcp`) until stdin closes (EOF) or broken pipe.
+pub fn run_mcp_server() -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let reader = McpStreamReader {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        pos: 0u64,
+        eof: false,
+        allow_read: true,
+    }
+
+    while true {
+        let frame = mcp_take_frame(mut reader)
+        match frame {
+            .Eof => {
+                break
+            },
+            .Malformed { framing, message } => {
+                let err = mcp_json_error("null", -32700i64, message)
+                let enc = mcp_encode_frame(framing, err)
+                let ok = try {
+                    std.sys.Stdio.write_out_or_broken_pipe(enc.view_of())?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !ok {
+                    break
+                }
+            },
+            .Message { framing, payload } => {
+                if mcp_handle_message(payload) is .Some(reply) {
+                    let enc = mcp_encode_frame(framing, reply)
+                    let ok = try {
+                        std.sys.Stdio.write_out_or_broken_pipe(enc.view_of())?
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !ok {
+                        break
+                    }
+                }
+            },
+        }
+    }
+    0u8
+}

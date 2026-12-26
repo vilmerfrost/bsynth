@@ -1,6 +1,6 @@
 namespace bsynth
 
-priv fn test_git(repo: str, args: Vec<str>) -> str
+pub fn test_git(repo: str, args: Vec<str>) -> str
     needs { std.sys.Process }
     fails { std.sys.IoError }
 {
@@ -35,7 +35,7 @@ priv fn test_git(repo: str, args: Vec<str>) -> str
     }
 }
 
-priv fn init_temp_git_repo(repo_dir: str)
+pub fn init_temp_git_repo(repo_dir: str)
     needs { std.sys.Process }
     fails { std.sys.IoError }
 {
@@ -44,7 +44,7 @@ priv fn init_temp_git_repo(repo_dir: str)
     let _ = test_git(repo_dir, ["config", "user.email", "bsynth-test@example.invalid"])?
 }
 
-priv fn commit_all_temp_git(repo_dir: str, msg: str)
+pub fn commit_all_temp_git(repo_dir: str, msg: str)
     needs { std.sys.Process }
     fails { std.sys.IoError }
 {
@@ -820,5 +820,131 @@ test "nightwatch_file_targeting_committed_diff_and_sibling_hazards" {
         assert patch.contains("fcntl.flock")
         assert patch.contains("os.fsync")
         assert patch.contains("os.replace")
+    }
+}
+
+test "nightwatch_max_fixes_3_batch_2_verified_1_rejected_1_skipped_and_zero_base_mutation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let before_nw_dirs = count_nightwatch_temp_dirs()
+
+        let repo_dir = std.r#test.TempDir.with_prefix("bsynth-nw-batch-")?
+        defer std.r#test.TempDir.close_quiet(move repo_dir)
+        let aux_dir = std.r#test.TempDir.with_prefix("bsynth-nw-batch-aux-")?
+        defer std.r#test.TempDir.close_quiet(move aux_dir)
+
+        let repo = repo_dir.path()
+        init_temp_git_repo(repo)?
+
+        // 4 distinct buggy files: top 3 selected by --max-fixes 3, 4th recorded as SKIPPED!
+        let f1_src = "import json\nfrom pathlib import Path\ndef save_alpha(state_path: Path, payload: dict) -> None:\n    state_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+        let f2_src = "import json\nfrom pathlib import Path\ndef save_beta(state_path: Path, payload: dict) -> None:\n    state_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+        let f3_src = "import json\nfrom pathlib import Path\ndef save_gamma(state_path: Path, payload: dict) -> None:\n    state_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+        let f4_src = "import json\nfrom pathlib import Path\ndef save_delta(state_path: Path, payload: dict) -> None:\n    state_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+
+        std.sys.write_text(repo_dir.join("a_alpha.py")?, f1_src)?
+        std.sys.write_text(repo_dir.join("b_beta.py")?, f2_src)?
+        std.sys.write_text(repo_dir.join("c_gamma.py")?, f3_src)?
+        std.sys.write_text(repo_dir.join("d_delta.py")?, f4_src)?
+        commit_all_temp_git(repo, "initial 4 buggy files")?
+
+        let base_head = test_git(repo, ["rev-parse", "HEAD"])?.trim()
+        let base_status = test_git(repo, ["status", "--porcelain"])?
+
+        // Batch fixer: real hardened fix for a_alpha.py & c_gamma.py, FAKE partial fix (no fsync) for b_beta.py!
+        let batch_fixer = "import os\nfrom pathlib import Path\n\n"
+        batch_fixer.push("wt = Path(os.environ['BSYNTH_WORKTREE'])\n")
+        batch_fixer.push("rel = os.environ['BSYNTH_TARGET_FILE']\n")
+        batch_fixer.push("fn = os.environ['BSYNTH_TARGET_FUNCTION']\n")
+        batch_fixer.push("if rel == 'b_beta.py':\n")
+        batch_fixer.push("    # Fake/partial fix missing os.fsync -> MUST be REJECTED_FAKE_FIX without halting batch!\n")
+        batch_fixer.push("    bad = (\n")
+        batch_fixer.push("        'import json, os\\nfrom pathlib import Path\\n'\n")
+        batch_fixer.push("        f'def {fn}(state_path: Path, payload: dict) -> None:\\n'\n")
+        batch_fixer.push("        '    tmp = state_path.with_suffix(\".tmp\")\\n'\n")
+        batch_fixer.push("        '    tmp.write_text(json.dumps(payload), encoding=\"utf-8\")\\n'\n")
+        batch_fixer.push("        '    os.replace(tmp, state_path)\\n'\n")
+        batch_fixer.push("    )\n")
+        batch_fixer.push("    (wt / rel).write_text(bad, encoding='utf-8')\n")
+        batch_fixer.push("else:\n")
+        batch_fixer.push("    good = (\n")
+        batch_fixer.push("        'import json, os\\nfrom pathlib import Path\\n'\n")
+        batch_fixer.push("        f'def {fn}(state_path: Path, payload: dict) -> None:\\n'\n")
+        batch_fixer.push("        '    tmp = state_path.with_suffix(\".tmp\")\\n'\n")
+        batch_fixer.push("        '    with open(tmp, \"w\", encoding=\"utf-8\") as f:\\n'\n")
+        batch_fixer.push("        '        f.write(json.dumps(payload))\\n'\n")
+        batch_fixer.push("        '        f.flush()\\n'\n")
+        batch_fixer.push("        '        os.fsync(f.fileno())\\n'\n")
+        batch_fixer.push("        '    os.replace(tmp, state_path)\\n'\n")
+        batch_fixer.push("    )\n")
+        batch_fixer.push("    (wt / rel).write_text(good, encoding='utf-8')\n")
+
+        let fixer_path = aux_dir.join("batch_fixer.py")?
+        std.sys.write_text(fixer_path, batch_fixer)?
+        let out_dir = aux_dir.join("batch_out")?
+
+        let report = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            target_file: "",
+            model_cmd: "python3 ${fixer_path}",
+            max_fixes: 3u64,
+            chaos_runs: 5000u64,
+            gate_cmd: "",
+            dry_run: false,
+            out_dir: out_dir.clone(),
+            timeout_ms: 30000u64,
+        })?
+
+        assert report.status == "PARTIAL_VERIFIED"
+        assert report.total_hazards_scanned == 4u64
+        assert report.attempted_fixes == 3u64
+        assert report.verified_fixes == 2u64
+        assert report.rejected_fixes == 1u64
+        assert report.skipped_fixes == 1u64
+        assert report.attempts.len() == 3u64
+        assert report.attempts[0].status == "VERIFIED_PR_READY"
+        assert report.attempts[0].file == "a_alpha.py"
+        assert report.attempts[0].artifact_dir == "fix-1"
+        assert report.attempts[1].status == "REJECTED_FAKE_FIX"
+        assert report.attempts[1].file == "b_beta.py"
+        assert report.attempts[1].artifact_dir == "fix-2"
+        assert report.attempts[2].status == "VERIFIED_PR_READY"
+        assert report.attempts[2].file == "c_gamma.py"
+        assert report.attempts[2].artifact_dir == "fix-3"
+        assert report.skipped_items.len() == 1u64
+        assert report.skipped_items[0].file == "d_delta.py"
+
+        // Verify per-fix artifact layout (fix-1/, fix-2/, fix-3/)
+        assert std.sys.Fs.exists(std.path.join(out_dir, "fix-1/draft_pr.md"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "fix-1/fix.patch"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "fix-2/proof_packet.json"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "fix-2/draft_pr.md"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "fix-2/fix.patch"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "fix-3/draft_pr.md"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "fix-3/fix.patch"))?
+
+        // Verify morning summary.md and summary.json
+        let sum_md = std.sys.Fs.read_text(std.path.join(out_dir, "summary.md"))?
+        assert sum_md.contains("VERIFIED_PR_READY")
+        assert sum_md.contains("REJECTED_FAKE_FIX")
+        assert sum_md.contains("SKIPPED")
+        assert sum_md.contains("fix-1/")
+        assert sum_md.contains("fix-2/")
+        assert sum_md.contains("fix-3/")
+
+        let sum_json_raw = std.sys.Fs.read_text(std.path.join(out_dir, "summary.json"))?
+        let summary = std.json.decode<NightwatchSummary>(sum_json_raw)?
+        assert summary.verified_pr_ready == 2u64
+        assert summary.rejected_fake_fix == 1u64
+        assert summary.skipped == 1u64
+        assert summary.items.len() == 4u64
+
+        // Strictly zero base-repo mutation and zero leaked temp dirs!
+        assert test_git(repo, ["rev-parse", "HEAD"])?.trim() == base_head
+        assert test_git(repo, ["status", "--porcelain"])? == base_status
+        assert std.sys.Fs.read_text(repo_dir.join("a_alpha.py")?)? == f1_src
+        assert std.sys.Fs.read_text(repo_dir.join("b_beta.py")?)? == f2_src
+        assert std.sys.Fs.read_text(repo_dir.join("c_gamma.py")?)? == f3_src
+        assert std.sys.Fs.read_text(repo_dir.join("d_delta.py")?)? == f4_src
+        assert count_nightwatch_temp_dirs() == before_nw_dirs
     }
 }

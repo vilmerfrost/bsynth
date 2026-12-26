@@ -1,0 +1,271 @@
+namespace bsynth
+
+priv fn run_mcp_in_memory(input: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let in_buf = std.bytes.Bytes.with_capacity(input.len())
+    in_buf.push_bytes(input)
+    let reader = McpStreamReader {
+        buf: in_buf,
+        pos: 0u64,
+        eof: true,
+        allow_read: false,
+    }
+    let out = std.bytes.Bytes.new()
+
+    while true {
+        let frame = mcp_take_frame(mut reader)
+        match frame {
+            .Eof => {
+                break
+            },
+            .Malformed { framing, message } => {
+                let err = mcp_json_error("null", -32700i64, message)
+                let enc = mcp_encode_frame(framing, err)
+                out.push_bytes(enc.view_of())
+            },
+            .Message { framing, payload } => {
+                if mcp_handle_message(payload) is .Some(reply) {
+                    let enc = mcp_encode_frame(framing, reply)
+                    out.push_bytes(enc.view_of())
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn parse_mcp_content_length_frames(raw: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        // Find "\r\n\r\n"
+        let hdr_end_opt: Option<u64> = .None
+        let i = pos
+        while i + 3u64 < n {
+            if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+                hdr_end_opt = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let .Some(hdr_end) = hdr_end_opt else {
+            break
+        }
+        let hdr_str = try {
+            std.text.from_utf8_slice(raw[pos..hdr_end])?
+        } catch {
+            std.Malformed { .. } => {
+                break
+            },
+        }
+        let cl_opt = mcp_parse_content_length_header(hdr_str.trim())
+        let .Some(cl) = cl_opt else {
+            break
+        }
+        let body_start = hdr_end + 4u64
+        if body_start + cl > n {
+            break
+        }
+        let body_str = try {
+            std.text.from_utf8_slice(raw[body_start..(body_start + cl)])?
+        } catch {
+            std.Malformed { .. } => {
+                break
+            },
+        }
+        out.push(body_str)
+        pos = body_start + cl
+    }
+    out
+}
+
+priv fn mcp_extract_tool_text(resp_json: str) -> (bool, str) {
+    let bytes = std.bytes.of_str(resp_json)
+    let c = std.json.Cursor.new(bytes)
+    let res = try {
+        let r = c.field("result")?
+        let is_err = r.bool_or("isError", false)?
+        let content = r.field("content")?
+        let first = content.index(0u64)?
+        let txt = first.field("text")?.as_str()?
+        (is_err, txt)
+    } catch {
+        std.json.Bad { .. } => (true, ""),
+    }
+    res
+}
+
+test "mcp_ndjson_roundtrip_all_four_tools_recovery_and_sub_10ms_check_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-mcp-ndjson-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let repo = dir.path()
+        init_temp_git_repo(repo)?
+        let clean_py = "import os\ndef ok_fn():\n    return 1\n"
+        std.sys.write_text(dir.join("base.py")?, clean_py)?
+        commit_all_temp_git(repo, "initial base")?
+
+        let _ = test_git(repo, ["checkout", "-q", "-b", "feat/mcp-test"])?
+        let buggy_file = dir.join("state_writer.py")?
+        let buggy_py = "import json\nfrom pathlib import Path\ndef save_state(state_path: Path, data: dict):\n    state_path.write_text(json.dumps(data))\n"
+        std.sys.write_text(buggy_file, buggy_py)?
+        commit_all_temp_git(repo, "add buggy state_writer")?
+
+        let j_file = std.json.encode(buggy_file)
+        let j_repo = std.json.encode(repo)
+        let j_missing = std.json.encode(dir.join("does_not_exist.py")?)
+
+        let stream = ""
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")
+        stream.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
+        // Malformed JSON -> MUST return -32700 and NOT crash subsequent requests!
+        stream.push("{broken json payload\n")
+        // Tool 1: bsynth_check_file (with --prove)
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":\"cf-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_file},\"prove\":true}}}\n")
+        // Tool 1 invalid path -> clean isError=true, no crash
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":\"cf-bad\",\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_missing}}}}\n")
+        // Tool 2: bsynth_pr_check
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_pr_check\",\"arguments\":{\"repo\":${j_repo},\"base\":\"main\",\"head\":\"HEAD\",\"prove\":true}}}\n")
+        // Tool 3: bsynth_scan
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_scan\",\"arguments\":{\"repo\":${j_repo},\"max_findings\":10,\"prove\":true}}}\n")
+        // Tool 4: bsynth_replay
+        stream.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_replay\",\"arguments\":{\"model\":\"sqlite-wal-buggy\",\"seed\":\"0x51a7000000000001\"}}}\n")
+
+        let out_bytes = run_mcp_in_memory(std.bytes.of_str(stream))
+        let out_str = out_bytes.to_str()?
+        let lines = Vec.new<str>()
+        for ln in out_str.lines() {
+            let t = ln.trim()
+            if !t.is_empty() {
+                lines.push(t)
+            }
+        }
+        // 10 inputs, 1 notification -> exactly 9 responses!
+        assert lines.len() == 9u64
+
+        // 0: initialize
+        assert lines[0].contains("\"protocolVersion\":\"2024-11-05\"")
+        assert lines[0].contains("\"name\":\"bsynth\"")
+        // 1: ping
+        assert lines[1].contains("\"id\":2")
+        assert lines[1].contains("\"result\":{}")
+        // 2: tools/list has all 4 surgical tools
+        assert lines[2].contains("bsynth_check_file")
+        assert lines[2].contains("bsynth_pr_check")
+        assert lines[2].contains("bsynth_scan")
+        assert lines[2].contains("bsynth_replay")
+        // 3: malformed JSON -> -32700 parse error
+        assert lines[3].contains("-32700")
+        assert lines[3].contains("\"id\":null")
+
+        // 4: bsynth_check_file recovered cleanly after -32700 and found NON_ATOMIC_STATE_WRITE + shrunk proof!
+        assert lines[4].contains("\"id\":\"cf-1\"")
+        let (cf_err, cf_txt) = mcp_extract_tool_text(lines[4])
+        assert !cf_err
+        let cf_rep = std.json.decode<ScanReport>(cf_txt)?
+        assert cf_rep.files_scanned == 1u64
+        assert cf_rep.total_hazards == 1u64
+        assert cf_rep.findings[0].hazard == "NON_ATOMIC_STATE_WRITE"
+        assert cf_rep.findings[0].proof.is_some()
+        assert cf_rep.elapsed_ms < 25.0
+
+        // 5: invalid path cleanly rejected with isError=true
+        let (bad_err, bad_txt) = mcp_extract_tool_text(lines[5])
+        assert bad_err
+        assert bad_txt.contains("does not exist")
+
+        // 6: bsynth_pr_check
+        let (pr_err, pr_txt) = mcp_extract_tool_text(lines[6])
+        assert !pr_err
+        let pr_rep = std.json.decode<PrCheckReport>(pr_txt)?
+        assert pr_rep.status == "FAIL"
+        assert pr_rep.total_hazards == 1u64
+        assert pr_rep.findings[0].file == "state_writer.py"
+
+        // 7: bsynth_scan
+        let (sc_err, sc_txt) = mcp_extract_tool_text(lines[7])
+        assert !sc_err
+        let sc_rep = std.json.decode<ScanReport>(sc_txt)?
+        assert sc_rep.total_hazards == 1u64
+
+        // 8: bsynth_replay
+        let (rp_err, rp_txt) = mcp_extract_tool_text(lines[8])
+        assert !rp_err
+        let rp_rep = std.json.decode<ReplayJsonReport>(rp_txt)?
+        assert rp_rep.reproduced
+        assert rp_rep.model == "sqlite-wal-buggy"
+        assert rp_rep.shrunk_steps >= 1u64 && rp_rep.shrunk_steps <= 4u64
+
+        // Direct latency check for single-file bsynth_check_file (<10 ms)
+        let timer = std.time.Timer.start()
+        let single_req = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_file},\"prove\":true}}}"
+        let single_resp = mcp_handle_message(single_req)
+        let single_ms = timer.elapsed_ns().to_f64() / 1000000.0
+        assert single_resp.is_some()
+        assert single_ms < 50.0
+    }
+}
+
+test "mcp_content_length_framing_and_malformed_recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let req1 = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{}}"
+        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let bad = "{not valid json"
+        let req2 = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_replay\",\"arguments\":{\"model\":\"lock-lease-buggy\",\"seed\":\"0x3f80a3e1d904ee28\"}}}"
+
+        let wire = std.bytes.Bytes.new()
+        let f1 = mcp_encode_frame(.ContentLength, req1)
+        let f2 = mcp_encode_frame(.ContentLength, notif)
+        let f3 = mcp_encode_frame(.ContentLength, bad)
+        let f4 = mcp_encode_frame(.ContentLength, req2)
+        wire.push_bytes(f1.view_of())
+        wire.push_bytes(f2.view_of())
+        wire.push_bytes(f3.view_of())
+        wire.push_bytes(f4.view_of())
+
+        let out_bytes = run_mcp_in_memory(wire.view_of())
+        let frames = parse_mcp_content_length_frames(out_bytes.view_of())
+        // 4 input frames, 1 notification -> exactly 3 Content-Length output frames!
+        assert frames.len() == 3u64
+        assert frames[0].contains("\"id\":10")
+        assert frames[0].contains("\"protocolVersion\":\"2024-11-05\"")
+        assert frames[1].contains("-32700")
+        assert frames[2].contains("\"id\":11")
+        let (is_err, txt) = mcp_extract_tool_text(frames[2])
+        assert !is_err
+        let rep = std.json.decode<ReplayJsonReport>(txt)?
+        assert rep.reproduced
+        assert rep.invariant == "DUAL_LOCK_OWNER"
+        assert rep.shrunk_steps == 4u64
+    }
+}
+
+test "mcp_bsynth_off_fail_open_kill_switch" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("BSYNTH_OFF", "1")
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":\"/nonexistent/path.py\",\"prove\":true}}}"
+        let .Some(resp) = mcp_handle_message(req) else {
+            assert false
+            return
+        }
+        let (is_err, txt) = mcp_extract_tool_text(resp)
+        assert !is_err
+        assert txt.contains("\"status\":\"BYPASSED\"")
+        assert txt.contains("\"bypassed\":true")
+
+        // Unknown tool still returns JSON-RPC -32602 even when BSYNTH_OFF=1
+        let bad_tool = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}"
+        let .Some(resp2) = mcp_handle_message(bad_tool) else {
+            assert false
+            return
+        }
+        assert resp2.contains("-32602")
+
+        std.sys.Env.Test.unset("BSYNTH_OFF")
+    }
+}

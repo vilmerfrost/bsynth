@@ -143,6 +143,7 @@ test "all_four_buggy_models_caught_and_shrunk_to_le_5_steps" {
             .LaneHandoffBuggy,
             .QueueWorkerBuggy,
             .ToctouRaceBuggy,
+            .SqliteWalBuggy,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -229,6 +230,7 @@ test "deterministic_replay_100_of_100_across_all_buggy_models" {
             .LaneHandoffBuggy,
             .QueueWorkerBuggy,
             .ToctouRaceBuggy,
+            .SqliteWalBuggy,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -262,6 +264,7 @@ test "all_four_fixed_models_survive_chaos_and_make_progress" {
             .LaneHandoffFixed,
             .QueueWorkerFixed,
             .ToctouRaceFixed,
+            .SqliteWalFixed,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -323,5 +326,41 @@ test "cli_subcommands_end_to_end" {
         assert run_cli(["target", "--demo", "nope"]) == 2u8
         assert run_cli(["scan", "--repo", "/no/such/repo"]) == 2u8
         assert run_cli(["unknown-cmd"]) == 2u8
+    }
+}
+
+test "sqlite_wal_buggy_shrinks_both_violations_and_fixed_survives_50k_timelines" {
+    provide { std.sys.Clock.Fixed } {
+        // 1. SQLITE_WAL_CORRUPTION shrinks to <= 3 steps
+        let corrupt = shrink_trace(.SqliteWalBuggy, [
+            Op.Tick { delta_ms: 10u64 },
+            Op.SqliteBeginWrite { worker: 0u8 },
+            Op.SqliteUpgradeWrite { worker: 0u8 },
+            Op.SqliteCommit { worker: 0u8 },
+            Op.Crash { mode: .TruncateDirect },
+        ], .SqliteWalCorruption)
+        assert corrupt.shrunk_ops.len() <= 3u64
+        assert corrupt.exec.violation is .Some(_)
+
+        // 2. SQLITE_WRITE_DEADLOCK shrinks to <= 3 steps
+        let deadlock = shrink_trace(.SqliteWalBuggy, [
+            Op.Tick { delta_ms: 5u64 },
+            Op.SqliteBeginWrite { worker: 0u8 },
+            Op.SqliteBeginWrite { worker: 1u8 },
+            Op.SqliteUpgradeWrite { worker: 0u8 },
+        ], .SqliteWriteDeadlock)
+        assert deadlock.shrunk_ops.len() <= 3u64
+        assert deadlock.exec.violation is .Some(_)
+
+        // 3. Hardened sqlite-wal-fixed survives 50,000 chaos timelines with 0 violations!
+        let fixed_rep = hunt(HuntConfig {
+            model: .SqliteWalFixed,
+            runs: 50000u64,
+            max_steps: 40u64,
+            base_seed: 0x51a7000000000001u64,
+            fail_fast: false,
+        })
+        assert fixed_rep.violations_found == 0u64
+        assert fixed_rep.total_work_completed > 10000u64
     }
 }

@@ -30,6 +30,45 @@ pub struct NightwatchProofPacket {
 }
 
 @derive(std.Json, Eq)
+pub struct NightwatchSkipped {
+    pub hazard: str,
+    pub severity: str,
+    pub file: str,
+    pub line: u64,
+    pub function: str,
+    pub reason: str,
+}
+
+@derive(std.Json, Eq)
+pub struct NightwatchSummaryItem {
+    pub index: u64,
+    pub status: str,
+    pub hazard: str,
+    pub severity: str,
+    pub file: str,
+    pub line: u64,
+    pub function: str,
+    pub artifact_dir: str,
+    pub reason: str,
+}
+
+@derive(std.Json, Eq)
+pub struct NightwatchSummary {
+    pub schema_version: str,
+    pub status: str,
+    pub repo: str,
+    pub dry_run: bool,
+    pub max_fixes: u64,
+    pub chaos_runs: u64,
+    pub total_hazards_scanned: u64,
+    pub verified_pr_ready: u64,
+    pub rejected_fake_fix: u64,
+    pub skipped: u64,
+    pub elapsed_ms: f64,
+    pub items: Vec<NightwatchSummaryItem>,
+}
+
+@derive(std.Json, Eq)
 pub struct NightwatchAttempt {
     pub index: u64,
     pub status: str,
@@ -40,6 +79,7 @@ pub struct NightwatchAttempt {
     pub line: u64,
     pub function: str,
     pub branch: str,
+    pub artifact_dir: str,
     pub before_reproduced: bool,
     pub before_invariant: str,
     pub before_shrunk_steps: u64,
@@ -78,8 +118,12 @@ pub struct NightwatchReport {
     pub attempted_fixes: u64,
     pub verified_fixes: u64,
     pub rejected_fixes: u64,
+    pub skipped_fixes: u64,
     pub elapsed_ms: f64,
+    pub summary_md_path: str,
+    pub summary_json_path: str,
     pub attempts: Vec<NightwatchAttempt>,
+    pub skipped_items: Vec<NightwatchSkipped>,
 }
 
 priv struct NwCmdOut {
@@ -538,11 +582,14 @@ priv fn run_single_attempt(
     let out_pkt_path = ""
     let out_brief_path = ""
     let attempt_out_dir = ""
+    let artifact_label = ""
     if !cfg.out_dir.is_empty() {
-        attempt_out_dir = if multi {
-            std.path.join(cfg.out_dir, "fix_${attempt_idx + 1u64}")
+        if multi {
+            artifact_label = "fix-${attempt_idx + 1u64}"
+            attempt_out_dir = std.path.join(cfg.out_dir, artifact_label)
         } else {
-            cfg.out_dir.clone()
+            artifact_label = "."
+            attempt_out_dir = cfg.out_dir.clone()
         }
         std.sys.Fs.make_dir_all(attempt_out_dir)?
         out_pkt_path = std.path.join(attempt_out_dir, "proof_packet.json")
@@ -584,6 +631,7 @@ priv fn run_single_attempt(
             line: f.line,
             function: f.function.clone(),
             branch,
+            artifact_dir: artifact_label.clone(),
             before_reproduced: false,
             before_invariant: before_inv,
             before_shrunk_steps: before_shrunk,
@@ -623,6 +671,7 @@ priv fn run_single_attempt(
             line: f.line,
             function: f.function.clone(),
             branch,
+            artifact_dir: artifact_label.clone(),
             before_reproduced: true,
             before_invariant: before_inv,
             before_shrunk_steps: before_shrunk,
@@ -702,6 +751,7 @@ priv fn run_single_attempt(
             line: f.line,
             function: f.function.clone(),
             branch,
+            artifact_dir: artifact_label.clone(),
             before_reproduced: true,
             before_invariant: before_inv,
             before_shrunk_steps: before_shrunk,
@@ -746,6 +796,7 @@ priv fn run_single_attempt(
             line: f.line,
             function: f.function.clone(),
             branch,
+            artifact_dir: artifact_label.clone(),
             before_reproduced: true,
             before_invariant: before_inv,
             before_shrunk_steps: before_shrunk,
@@ -829,6 +880,7 @@ priv fn run_single_attempt(
             line: f.line,
             function: f.function.clone(),
             branch,
+            artifact_dir: artifact_label.clone(),
             before_reproduced: true,
             before_invariant: before_inv,
             before_shrunk_steps: before_shrunk,
@@ -875,6 +927,7 @@ priv fn run_single_attempt(
                 line: f.line,
                 function: f.function.clone(),
                 branch,
+                artifact_dir: artifact_label.clone(),
                 before_reproduced: true,
                 before_invariant: before_inv,
                 before_shrunk_steps: before_shrunk,
@@ -933,6 +986,7 @@ priv fn run_single_attempt(
         line: f.line,
         function: f.function.clone(),
         branch,
+        artifact_dir: artifact_label,
         before_reproduced: true,
         before_invariant: before_inv,
         before_shrunk_steps: before_shrunk,
@@ -960,6 +1014,85 @@ priv fn run_single_attempt(
     }
 }
 
+pub fn build_nightwatch_summary(r: NightwatchReport) -> NightwatchSummary {
+    let items = Vec.with_capacity<NightwatchSummaryItem>(r.attempts.len() + r.skipped_items.len())
+    for a in r.attempts {
+        items.push(NightwatchSummaryItem {
+            index: a.index,
+            status: a.status.clone(),
+            hazard: a.hazard.clone(),
+            severity: a.severity.clone(),
+            file: a.file.clone(),
+            line: a.line,
+            function: a.function.clone(),
+            artifact_dir: a.artifact_dir.clone(),
+            reason: a.reason.clone(),
+        })
+    }
+    let sk_idx: u64 = r.attempts.len()
+    for sk in r.skipped_items {
+        sk_idx = sk_idx + 1u64
+        items.push(NightwatchSummaryItem {
+            index: sk_idx,
+            status: "SKIPPED",
+            hazard: sk.hazard.clone(),
+            severity: sk.severity.clone(),
+            file: sk.file.clone(),
+            line: sk.line,
+            function: sk.function.clone(),
+            artifact_dir: "",
+            reason: sk.reason.clone(),
+        })
+    }
+    NightwatchSummary {
+        schema_version: "bsynth.nightwatch.summary.v1",
+        status: r.status.clone(),
+        repo: r.repo.clone(),
+        dry_run: r.dry_run,
+        max_fixes: r.max_fixes,
+        chaos_runs: r.chaos_runs,
+        total_hazards_scanned: r.total_hazards_scanned,
+        verified_pr_ready: r.verified_fixes,
+        rejected_fake_fix: r.rejected_fixes,
+        skipped: r.skipped_fixes,
+        elapsed_ms: r.elapsed_ms,
+        items,
+    }
+}
+
+pub fn format_nightwatch_summary_json(s: NightwatchSummary) -> str {
+    nw_pretty_json(std.json.encode(s))
+}
+
+pub fn format_nightwatch_summary_md(s: NightwatchSummary) -> str {
+    let ms_s = nw_format_ms(s.elapsed_ms)
+    let out = "# bsynth Nightwatch Morning Summary\n\n"
+    out.push("- **Repository:** `${s.repo}`\n")
+    out.push("- **Overall Status:** `${s.status}`\n")
+    out.push("- **Batch Limit (`--max-fixes`):** `${s.max_fixes}`\n")
+    out.push("- **Chaos Proof Budget:** `${s.chaos_runs}` timelines per verified fix\n")
+    out.push("- **Total Hazards Scanned:** `${s.total_hazards_scanned}`\n")
+    out.push("- **Elapsed:** `${ms_s} ms`\n\n")
+    out.push("## Overnight Totals\n\n")
+    out.push("| Outcome | Count |\n")
+    out.push("|---|---:|\n")
+    out.push("| `VERIFIED_PR_READY` | **${s.verified_pr_ready}** |\n")
+    out.push("| `REJECTED_FAKE_FIX` | **${s.rejected_fake_fix}** |\n")
+    out.push("| `SKIPPED` | **${s.skipped}** |\n\n")
+    if s.items.is_empty() {
+        out.push("No crash or concurrency hazards detected.\n")
+        return out
+    }
+    out.push("## Per-Finding Breakdown\n\n")
+    out.push("| # | Status | Hazard | Target | Function | Artifacts | Notes |\n")
+    out.push("|---:|---|---|---|---|---|---|\n")
+    for it in s.items {
+        let art = if it.artifact_dir.is_empty() { "—" } else { "`${it.artifact_dir}/`" }
+        out.push("| ${it.index} | `${it.status}` | `${it.hazard}` (${it.severity}) | `${it.file}:${it.line}` | `${it.function}` | ${art} | ${it.reason} |\n")
+    }
+    out
+}
+
 /// Isolated end-to-end self-healing proof-gate orchestrator.
 /// Never mutates the caller's checkout and never pushes or opens live GitHub PRs.
 pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
@@ -968,6 +1101,7 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
 {
     let timer = std.time.Timer.start()
     let root = std.sys.Fs.resolve(cfg.repo_path)?
+    let limit = if cfg.max_fixes == 0u64 { 1u64 } else { cfg.max_fixes }
 
     // Stage 1: strictly read-only scan + proof synthesis on caller repo (whole repo or explicit --file).
     let scan_rep = if cfg.target_file.trim().is_empty() {
@@ -991,22 +1125,31 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
 
     if scan_rep.findings.is_empty() {
         let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+        let sum_md_path = if cfg.out_dir.is_empty() { "" } else { std.path.join(cfg.out_dir, "summary.md") }
+        let sum_json_path = if cfg.out_dir.is_empty() { "" } else { std.path.join(cfg.out_dir, "summary.json") }
         let clean_rep = NightwatchReport {
             schema_version: "bsynth.nightwatch.v1",
             status: "CLEAN",
             repo: cfg.repo_path.clone(),
             dry_run: cfg.dry_run,
-            max_fixes: cfg.max_fixes,
+            max_fixes: limit,
             chaos_runs: cfg.chaos_runs,
             total_hazards_scanned: 0u64,
             attempted_fixes: 0u64,
             verified_fixes: 0u64,
             rejected_fixes: 0u64,
+            skipped_fixes: 0u64,
             elapsed_ms,
+            summary_md_path: sum_md_path.clone(),
+            summary_json_path: sum_json_path.clone(),
             attempts: [],
+            skipped_items: [],
         }
         if !cfg.out_dir.is_empty() {
             std.sys.Fs.make_dir_all(cfg.out_dir)?
+            let summary = build_nightwatch_summary(clean_rep)
+            std.sys.write_text(sum_md_path, format_nightwatch_summary_md(summary))?
+            std.sys.write_text(sum_json_path, format_nightwatch_summary_json(summary))?
             std.sys.write_text(
                 std.path.join(cfg.out_dir, "nightwatch_report.json"),
                 format_nightwatch_json(clean_rep),
@@ -1015,21 +1158,37 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
         return clean_rep
     }
 
-    // Pick top `max_fixes` highest-severity distinct-file targets (already severity-ranked by scan_repo).
+    // Pick top `max_fixes` highest-severity distinct-file targets (already severity-ranked by scan_repo),
+    // recording already-attempted files and over-cap findings as SKIPPED.
     let selected = Vec.new<ScanFinding>()
     let seen_files = Vec.new<str>()
-    let limit = if cfg.max_fixes == 0u64 { 1u64 } else { cfg.max_fixes }
+    let skipped_items = Vec.new<NightwatchSkipped>()
     for f in scan_rep.findings {
-        if selected.len() >= limit {
-            break
-        }
-        if !seen_files.contains(f.file) {
+        if seen_files.contains(f.file) {
+            skipped_items.push(NightwatchSkipped {
+                hazard: f.hazard.clone(),
+                severity: f.severity.clone(),
+                file: f.file.clone(),
+                line: f.line,
+                function: f.function.clone(),
+                reason: "already-attempted file '${f.file}' (bundled as sibling hazard)",
+            })
+        } else if selected.len() >= limit {
+            skipped_items.push(NightwatchSkipped {
+                hazard: f.hazard.clone(),
+                severity: f.severity.clone(),
+                file: f.file.clone(),
+                line: f.line,
+                function: f.function.clone(),
+                reason: "exceeded --max-fixes ${limit} batch limit",
+            })
+        } else {
             seen_files.push(f.file.clone())
             selected.push(f.clone())
         }
     }
 
-    let multi = selected.len() > 1u64
+    let multi = limit > 1u64 || selected.len() > 1u64
     let attempts = Vec.with_capacity<NightwatchAttempt>(selected.len())
     let verified_fixes: u64 = 0u64
     let rejected_fixes: u64 = 0u64
@@ -1044,7 +1203,47 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
                 siblings.push("[${other.severity}] ${other.hazard} at ${other.file}:${other.line} (fn `${other.function}`): ${other.detail}")
             }
         }
-        let att = run_single_attempt(cfg, root, primary, siblings, idx, multi)?
+        // Never halt the batch if a single fix attempt encounters an error or produces REJECTED_FAKE_FIX.
+        let att = try {
+            run_single_attempt(cfg, root, primary, siblings, idx, multi)?
+        } catch {
+            std.sys.IoError { path, kind } => NightwatchAttempt {
+                index: idx + 1u64,
+                status: "REJECTED_FAKE_FIX",
+                reason: "isolated attempt error (${kind.message()}): ${path}",
+                hazard: primary.hazard.clone(),
+                severity: primary.severity.clone(),
+                file: primary.file.clone(),
+                line: primary.line,
+                function: primary.function.clone(),
+                branch: "bsynth/nightwatch-${idx + 1u64}-${nw_slug(primary.hazard)}",
+                artifact_dir: if multi { "fix-${idx + 1u64}" } else { "." },
+                before_reproduced: false,
+                before_invariant: "",
+                before_shrunk_steps: 0u64,
+                before_seed: "",
+                before_replay_command: "",
+                fixer_invoked: false,
+                fixer_exit_code: -1i64,
+                diff_non_empty: false,
+                after_scan_clean: false,
+                after_remaining_hazards: 0u64,
+                after_contract_ok: false,
+                after_chaos_model: "",
+                after_chaos_seed: "",
+                after_chaos_runs: 0u64,
+                after_chaos_violations: 0u64,
+                after_chaos_elapsed_ms: 0.0,
+                gate_ran: false,
+                gate_passed: false,
+                gate_exit_code: 0i64,
+                packet_json_path: "",
+                brief_md_path: "",
+                draft_pr_path: "",
+                patch_path: "",
+                draft_pr_body: "",
+            },
+        }
         if att.status == "VERIFIED_PR_READY" {
             verified_fixes = verified_fixes + 1u64
         } else if att.status == "REJECTED_FAKE_FIX" {
@@ -1064,6 +1263,8 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
     }
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    let sum_md_path = if cfg.out_dir.is_empty() { "" } else { std.path.join(cfg.out_dir, "summary.md") }
+    let sum_json_path = if cfg.out_dir.is_empty() { "" } else { std.path.join(cfg.out_dir, "summary.json") }
     let report = NightwatchReport {
         schema_version: "bsynth.nightwatch.v1",
         status,
@@ -1075,12 +1276,19 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
         attempted_fixes: attempts.len(),
         verified_fixes,
         rejected_fixes,
+        skipped_fixes: skipped_items.len(),
         elapsed_ms,
+        summary_md_path: sum_md_path.clone(),
+        summary_json_path: sum_json_path.clone(),
         attempts,
+        skipped_items,
     }
 
     if !cfg.out_dir.is_empty() {
         std.sys.Fs.make_dir_all(cfg.out_dir)?
+        let summary = build_nightwatch_summary(report)
+        std.sys.write_text(sum_md_path, format_nightwatch_summary_md(summary))?
+        std.sys.write_text(sum_json_path, format_nightwatch_summary_json(summary))?
         std.sys.write_text(
             std.path.join(cfg.out_dir, "nightwatch_report.json"),
             format_nightwatch_json(report),
@@ -1096,7 +1304,7 @@ pub fn format_nightwatch_json(r: NightwatchReport) -> str {
 
 pub fn format_nightwatch_text(r: NightwatchReport) -> str {
     let ms_s = nw_format_ms(r.elapsed_ms)
-    let out = "bsynth nightwatch | repo=${r.repo} | status=${r.status} | hazards=${r.total_hazards_scanned} | attempted=${r.attempted_fixes} | verified=${r.verified_fixes} | rejected=${r.rejected_fixes} | elapsed=${ms_s} ms\n"
+    let out = "bsynth nightwatch | repo=${r.repo} | status=${r.status} | hazards=${r.total_hazards_scanned} | attempted=${r.attempted_fixes} | verified=${r.verified_fixes} | rejected=${r.rejected_fixes} | skipped=${r.skipped_fixes} | elapsed=${ms_s} ms\n"
     if r.attempts.is_empty() {
         out.push("result            | CLEAN (0 crash/concurrency hazards found)\n")
         return out
