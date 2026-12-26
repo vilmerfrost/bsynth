@@ -866,17 +866,59 @@ priv fn is_state_like(lower_text: str) -> bool {
     ])
 }
 
+priv fn strip_string_literals(code: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let n = code.len()
+    for i in 0..n {
+        let b = code.byte(i)
+        if esc {
+            esc = false
+            out.push_byte(32u8)
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq) {
+            esc = true
+            out.push_byte(32u8)
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            out.push_byte(b)
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            out.push_byte(b)
+            continue
+        }
+        if in_sq || in_dq {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => code.clone(),
+    }
+}
+
 priv fn is_python_open_write(code: str) -> bool {
-    let .Some(pos) = find_substr(code, "open(") else { return false }
+    let stripped = strip_string_literals(code)
+    let .Some(pos) = find_substr(stripped, "open(") else { return false }
     // Avoid matching `os.fdopen(`, `tar.open(`, `gzip.open(`, `zipfile.open(`.
     if pos > 0u64 {
-        let prev = code.byte(pos - 1u64)
+        let prev = stripped.byte(pos - 1u64)
         if is_ident_byte(prev) {
             return false
         }
         if prev == 46u8 {
             // Allow `.open(` only on Path/io/builtins, skip tar/gzip/zipfile/db helpers.
-            let low = to_ascii_lower(code)
+            let low = to_ascii_lower(stripped)
             if low.contains("tar.open(") || low.contains("gzip.open(") || low.contains("tarfile.open(") || low.contains("zipfile.open(") {
                 return false
             }
@@ -945,12 +987,13 @@ priv fn is_any_write_line(code: str, lang: SourceLang) -> bool {
 }
 
 priv fn is_single_arg_dot_replace(code: str) -> bool {
-    let .Some(pos) = find_substr(code, ".replace(") else { return false }
+    let stripped = strip_string_literals(code)
+    let .Some(pos) = find_substr(stripped, ".replace(") else { return false }
     let start = pos + 9u64
-    let n = code.len()
+    let n = stripped.len()
     let depth: i64 = 1i64
     for i in start..n {
-        let b = code.byte(i)
+        let b = stripped.byte(i)
         if b == 40u8 {
             depth = depth + 1i64
         } else if b == 41u8 {
@@ -958,8 +1001,8 @@ priv fn is_single_arg_dot_replace(code: str) -> bool {
             if depth == 0i64 {
                 return true
             }
-        } else if b == 44u8 && depth == 1i64 {
-            // Two arguments -> string.replace(old, new), NOT Path.replace(target)!
+        } else if depth == 1i64 && (b == 44u8 || b == 61u8) {
+            // Two arguments -> string.replace(old, new); keyword arg (`=`) -> datetime.replace(tzinfo=...), NOT Path.replace(target)!
             return false
         }
     }
@@ -1035,12 +1078,19 @@ priv fn fn_has_lock_guard(body_lower: str) -> bool {
         "fcntl.flock",
         "fcntl.lockf",
         ".flock(",
+        " flock(",
+        "\tflock(",
         "lockf(",
         "msvcrt.locking",
+        "portalocker.",
         "with_lock(",
         "repo_lock(",
         "install_lock",
         "filelock(",
+        "file_lock(",
+        "lock_file(",
+        "statelock(",
+        "state_lock(",
         "acquire_lock(",
         "lock_path(",
         "try_lock_path(",
@@ -1055,15 +1105,27 @@ priv fn fn_has_lock_guard(body_lower: str) -> bool {
     ])
 }
 
-priv fn fn_has_fsync_guard(body_lower: str) -> bool {
+priv fn fn_has_explicit_fsync(body_lower: str) -> bool {
     has_any_marker(body_lower, [
         "os.fsync(",
         ".fsync(",
+        " fsync(",
+        "\tfsync(",
+        "os.fdatasync(",
         "fdatasync(",
+        "fsyncsync(",
         "sync_all(",
         "sync_data(",
         "fs.sync(",
         "fs.sync_dir",
+    ])
+}
+
+priv fn fn_has_fsync_guard(body_lower: str) -> bool {
+    if fn_has_explicit_fsync(body_lower) {
+        return true
+    }
+    has_any_marker(body_lower, [
         "write_durable(",
         "save_atomic(",
         "trusted_io.atomic_write",
@@ -1102,10 +1164,7 @@ priv fn is_ttl_or_stale_check(line_lower: str) -> bool {
     if line_lower.contains("mtime=0") || line_lower.contains("mtime = 0") {
         return false
     }
-    has_any_marker(line_lower, [
-        "expires_at",
-        "expires_ms",
-        "lease_ttl",
+    if has_any_marker(line_lower, [
         "st_mtime",
         "mtime <",
         "mtime >",
@@ -1113,12 +1172,33 @@ priv fn is_ttl_or_stale_check(line_lower: str) -> bool {
         "is_stale",
         "stale_lock",
         "stale_lease",
-        "expired",
+        "is_expired",
         "now >= ",
         "now > ",
         "time.time() -",
         "date.now() -",
-    ])
+    ]) {
+        return true
+    }
+    // Field names like `expires_at` / `expires_ms` / `lease_ttl` / `expired` only indicate
+    // a stale-lease check when accompanied by a comparison or branch (not merely constructing
+    // a fresh lease record like `dict(expires_at=time.time() + ttl)`).
+    if has_any_marker(line_lower, [
+        "expires_at",
+        "expires_ms",
+        "lease_ttl",
+        "expired",
+    ]) {
+        return line_lower.contains("<")
+            || line_lower.contains(">")
+            || line_lower.contains("==")
+            || line_lower.contains("!=")
+            || line_lower.starts_with("if ")
+            || line_lower.starts_with("elif ")
+            || line_lower.starts_with("while ")
+            || line_lower.contains(" - ")
+    }
+    false
 }
 
 priv fn is_gc_or_prune_fn(fn_lower: str) -> bool {
@@ -1164,22 +1244,63 @@ priv fn is_takeover_mutation(code: str, lang: SourceLang) -> bool {
     ])
 }
 
+priv fn calls_any_helper(code_stripped: str, helpers: Vec<str>, self_name: str) -> bool {
+    for h in helpers {
+        if h == self_name {
+            continue
+        }
+        let sig = "${h}("
+        if code_stripped.contains(sig) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_verified_file_helpers(blocks: Vec<FnBlock>) -> (Vec<str>, Vec<str>) {
+    let fsync_helpers = Vec.new<str>()
+    let lock_helpers = Vec.new<str>()
+    for blk in blocks {
+        if blk.name == "<module>" || blk.name.is_empty() {
+            continue
+        }
+        let body = ""
+        for ln in blk.lines {
+            body.push(ln.code)
+            body.push("\n")
+        }
+        let low = to_ascii_lower(body)
+        if fn_has_explicit_fsync(low) && !fsync_helpers.contains(blk.name) {
+            fsync_helpers.push(blk.name.clone())
+        }
+        if fn_has_lock_guard(low) && !lock_helpers.contains(blk.name) {
+            lock_helpers.push(blk.name.clone())
+        }
+    }
+    (fsync_helpers, lock_helpers)
+}
+
 priv fn analyze_fn_block(
     rel_file: str,
     lang: SourceLang,
     blk: FnBlock,
+    fsync_helpers: Vec<str>,
+    lock_helpers: Vec<str>,
     mut out: Vec<RawFinding>,
 ) {
     let body_str = ""
+    let body_stripped_str = ""
     for ln in blk.lines {
         body_str.push(ln.code)
         body_str.push("\n")
+        body_stripped_str.push(strip_string_literals(ln.code))
+        body_stripped_str.push("\n")
     }
     let body_lower = to_ascii_lower(body_str)
+    let body_stripped_lower = to_ascii_lower(body_stripped_str)
     let fn_lower = to_ascii_lower(blk.name)
 
-    let has_lock = fn_has_lock_guard(body_lower)
-    let has_fsync = fn_has_fsync_guard(body_lower)
+    let has_lock = fn_has_lock_guard(body_lower) || calls_any_helper(body_stripped_str, lock_helpers, blk.name)
     let has_fencing = fn_has_fencing_guard(body_lower)
     let is_atomic_helper = has_any_marker(fn_lower, [
         "atomic_write",
@@ -1200,6 +1321,7 @@ priv fn analyze_fn_block(
     // Pre-collect file-rename indices for proximity checks.
     let rename_indices = Vec.new<u64>()
     let has_any_temp_write = false
+    let first_temp_open_idx: Option<u64> = .None
     for idx in 0..n {
         let ln = blk.lines[idx]
         if is_file_rename_line(ln.code, lang) {
@@ -1208,6 +1330,9 @@ priv fn analyze_fn_block(
         let low = to_ascii_lower(ln.code)
         if is_direct_write_line(ln.code, lang) || low.contains(".write(") || low.contains("namedtemporaryfile") || low.contains("mkstemp") || low.contains("open_os(") {
             has_any_temp_write = true
+        }
+        if first_temp_open_idx.is_none() && (low.contains("namedtemporaryfile") || low.contains("mkstemp") || low.contains("os.fdopen(")) {
+            first_temp_open_idx = .Some(idx)
         }
     }
 
@@ -1240,16 +1365,33 @@ priv fn analyze_fn_block(
         // 1. NON_ATOMIC_STATE_WRITE
         if !saw_non_atomic && is_direct_write_line(code, lang) {
             let followed_by_rename = for ri in rename_indices {
-                if ri >= idx && ri <= idx + 14u64 {
+                if ri >= idx && ri <= idx + 30u64 {
                     break true
                 }
             } else {
                 false
             }
+            let in_temp_staging = match first_temp_open_idx {
+                .Some(tidx) => {
+                    if idx >= tidx {
+                        for ri in rename_indices {
+                            if ri >= idx {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            }
             if !is_safe_atomic_call(low)
                 && !is_temp_target(low)
                 && !(is_atomic_helper && !rename_indices.is_empty())
                 && !followed_by_rename
+                && !in_temp_staging
                 && (is_state_like(low) || is_state_like(fn_lower))
             {
                 saw_non_atomic = true
@@ -1288,10 +1430,11 @@ priv fn analyze_fn_block(
             }
         }
 
-        // 3. RENAME_WITHOUT_FSYNC
-        if !saw_rename_no_fsync && !has_fsync && has_any_temp_write && is_file_rename_line(code, lang) {
-            // Confirm a write/temp step happened earlier in this function.
-            let write_before = for prev in 0..idx {
+        // 3. RENAME_WITHOUT_FSYNC (fsync MUST occur BEFORE the rename, not only on dir_fd after rename!)
+        if !saw_rename_no_fsync && has_any_temp_write && is_file_rename_line(code, lang) {
+            let write_before = false
+            let fsync_before = false
+            for prev in 0..idx {
                 let pcode = blk.lines[prev].code
                 let plow = to_ascii_lower(pcode)
                 if is_direct_write_line(pcode, lang)
@@ -1301,12 +1444,13 @@ priv fn analyze_fn_block(
                     || plow.contains("write_all(")
                     || plow.contains("write_text(")
                 {
-                    break true
+                    write_before = true
                 }
-            } else {
-                false
+                if fn_has_fsync_guard(plow) || calls_any_helper(strip_string_literals(pcode), fsync_helpers, blk.name) {
+                    fsync_before = true
+                }
             }
-            if write_before {
+            if write_before && !fsync_before {
                 saw_rename_no_fsync = true
                 out.push(RawFinding {
                     kind: .RenameWithoutFsync,
@@ -1320,7 +1464,7 @@ priv fn analyze_fn_block(
         }
 
         // 4. LEASE_WITHOUT_FENCING
-        if !saw_lease && !has_fencing && is_lease_context(body_lower, fn_lower) {
+        if !saw_lease && !has_fencing && is_lease_context(body_stripped_lower, fn_lower) {
             if first_ttl_line is .Some(tline) {
                 if ln.line_no >= tline && (ln.line_no - tline) <= 45u64 && is_takeover_mutation(code, lang) {
                     saw_lease = true
@@ -1596,9 +1740,7 @@ pub fn scan_selected_files(
             lines_scanned = lines_scanned + 1u64
         }
         let blocks = extract_fn_blocks(text, lang)
-        for blk in blocks {
-            analyze_fn_block(rel, lang, blk, mut raw_findings)
-        }
+        analyze_file_blocks(rel, lang, blocks, mut raw_findings)
     }
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
@@ -1615,11 +1757,89 @@ pub fn scan_selected_files(
     )
 }
 
+priv fn analyze_file_blocks(
+    rel_file: str,
+    lang: SourceLang,
+    blocks: Vec<FnBlock>,
+    mut raw_findings: Vec<RawFinding>,
+) {
+    let (fsync_helpers, lock_helpers) = collect_verified_file_helpers(blocks)
+    for blk in blocks {
+        analyze_fn_block(rel_file, lang, blk, fsync_helpers, lock_helpers, mut raw_findings)
+    }
+}
+
+priv fn block_has_fsync_before_rename(blk: FnBlock, lang: SourceLang, fsync_helpers: Vec<str>) -> (bool, bool) {
+    let saw_rename = false
+    let saw_fsync_before_rename = false
+    let saw_fsync_so_far = false
+    for ln in blk.lines {
+        let low = to_ascii_lower(ln.code)
+        if fn_has_explicit_fsync(low) || calls_any_helper(strip_string_literals(ln.code), fsync_helpers, blk.name) {
+            saw_fsync_so_far = true
+        }
+        if is_file_rename_line(ln.code, lang) {
+            saw_rename = true
+            if saw_fsync_so_far {
+                saw_fsync_before_rename = true
+            }
+        }
+    }
+    (saw_rename, saw_fsync_before_rename)
+}
+
+priv fn collect_target_scope_indices(blocks: Vec<FnBlock>, target_fn: str) -> Vec<u64> {
+    let scope = Vec.new<u64>()
+    let n = blocks.len()
+    if target_fn == "<module>" || target_fn.is_empty() {
+        for i in 0..n {
+            scope.push(i)
+        }
+        return scope
+    }
+    for i in 0..n {
+        if blocks[i].name == target_fn {
+            scope.push(i)
+        }
+    }
+    // Follow up to 2 hops of same-file helper calls (e.g. target_fn -> _atomic_write_json -> _fsync_file).
+    for _ in 0..2u64 {
+        let scope_code = ""
+        for si in scope {
+            for ln in blocks[si].lines {
+                scope_code.push(strip_string_literals(ln.code))
+                scope_code.push("\n")
+            }
+        }
+        let added = false
+        for i in 0..n {
+            if scope.contains(i) {
+                continue
+            }
+            let nm = blocks[i].name
+            if nm == "<module>" || nm.is_empty() {
+                continue
+            }
+            let call_sig = "${nm}("
+            if scope_code.contains(call_sig) {
+                scope.push(i)
+                added = true
+            }
+        }
+        if !added {
+            break
+        }
+    }
+    scope
+}
+
 /// Anti-BS post-fix safety contract check for `bsynth nightwatch`.
 /// Verifies that after a fixer modifies `rel_file`:
 /// 1. The file is non-empty and still defines `target_fn` (if named),
 /// 2. Zero crash/concurrency hazards remain anywhere in the file,
-/// 3. The required durability/concurrency hardening mechanism for `kind` is genuinely present.
+/// 3. The required durability/concurrency hardening mechanism for `kind` is genuinely present
+///    inside `target_fn` (or a same-file helper called by `target_fn`), never satisfied merely
+///    by an unrelated function elsewhere in the file.
 pub fn verify_hardened_file_contract(
     text: str,
     rel_file: str,
@@ -1637,22 +1857,14 @@ pub fn verify_hardened_file_contract(
     let blocks = extract_fn_blocks(text, lang)
     let found_fn = target_fn == "<module>" || target_fn.is_empty()
     let raw_findings = Vec.new<RawFinding>()
-    let code_all = ""
-    let has_atomic_rename = false
 
     for blk in blocks {
         if blk.name == target_fn {
             found_fn = true
         }
-        for ln in blk.lines {
-            code_all.push(ln.code)
-            code_all.push("\n")
-            if is_file_rename_line(ln.code, lang) {
-                has_atomic_rename = true
-            }
-        }
-        analyze_fn_block(rel_file, lang, blk, mut raw_findings)
     }
+    let (fsync_helpers, _) = collect_verified_file_helpers(blocks)
+    analyze_file_blocks(rel_file, lang, blocks, mut raw_findings)
 
     if !found_fn {
         return (false, "target function '${target_fn}' was removed from '${rel_file}' (refusing destructive deletion)")
@@ -1662,34 +1874,56 @@ pub fn verify_hardened_file_contract(
         return (false, "post-fix scan still found ${raw_findings.len()} hazard(s): ${first.kind.code()} at ${first.file}:${first.line} (${first.function})")
     }
 
-    let lower_all = to_ascii_lower(code_all)
+    let scope_indices = collect_target_scope_indices(blocks, target_fn)
+    let scope_code = ""
+    let scope_has_rename = false
+    let scope_has_fsync_before_rename = false
+    for si in scope_indices {
+        let blk = blocks[si]
+        let (has_ren, has_fs_before) = block_has_fsync_before_rename(blk, lang, fsync_helpers)
+        if has_ren {
+            scope_has_rename = true
+        }
+        if has_fs_before {
+            scope_has_fsync_before_rename = true
+        }
+        for ln in blk.lines {
+            scope_code.push(ln.code)
+            scope_code.push("\n")
+        }
+    }
+    let scope_lower = to_ascii_lower(scope_code)
+
     match kind {
         .NonAtomicStateWrite => {
-            let has_atomic = has_atomic_rename || is_safe_atomic_call(lower_all)
-            let has_fsync = fn_has_fsync_guard(lower_all)
+            let has_atomic = scope_has_rename || is_safe_atomic_call(scope_lower)
+            let has_durable = scope_has_fsync_before_rename
+                || (!scope_has_rename && fn_has_fsync_guard(scope_lower))
             if !has_atomic {
-                return (false, "post-fix '${rel_file}' lacks atomic temp-file + rename/replace hardening")
+                return (false, "post-fix '${rel_file}' (${target_fn}) lacks atomic temp-file + rename/replace hardening")
             }
-            if !has_fsync {
-                return (false, "post-fix '${rel_file}' lacks fsync/durable flush before atomic rename")
+            if !has_durable {
+                return (false, "post-fix '${rel_file}' (${target_fn}) lacks fsync/durable flush before atomic rename")
             }
             (true, "verified atomic temp-file + fsync + replace hardening with 0 remaining hazards")
         },
         .RenameWithoutFsync => {
-            if !fn_has_fsync_guard(lower_all) {
-                return (false, "post-fix '${rel_file}' still lacks fsync/fdatasync durability guard")
+            let has_durable = scope_has_fsync_before_rename
+                || (!scope_has_rename && fn_has_fsync_guard(scope_lower))
+            if !has_durable {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks pre-rename fsync/fdatasync durability guard")
             }
-            (true, "verified fsync durability guard with 0 remaining hazards")
+            (true, "verified pre-rename fsync durability guard with 0 remaining hazards")
         },
         .UnlockedRmw => {
-            if !fn_has_lock_guard(lower_all) {
-                return (false, "post-fix '${rel_file}' still lacks exclusive file-lock guard")
+            if !fn_has_lock_guard(scope_lower) {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks exclusive file-lock guard")
             }
             (true, "verified exclusive lock guard around RMW with 0 remaining hazards")
         },
         .LeaseWithoutFencing => {
-            if !fn_has_fencing_guard(lower_all) {
-                return (false, "post-fix '${rel_file}' still lacks monotonic fencing token/epoch check")
+            if !fn_has_fencing_guard(scope_lower) {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks monotonic fencing token/epoch check")
             }
             (true, "verified monotonic fencing token/epoch guard with 0 remaining hazards")
         },
@@ -1732,9 +1966,7 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
         }
 
         let blocks = extract_fn_blocks(text, lang)
-        for blk in blocks {
-            analyze_fn_block(rel, lang, blk, mut raw_findings)
-        }
+        analyze_file_blocks(rel, lang, blocks, mut raw_findings)
     }
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0

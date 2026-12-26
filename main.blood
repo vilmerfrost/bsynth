@@ -6,7 +6,7 @@ pub fn version() -> str {
 
 priv fn usage_text() -> str {
     let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json]\n  bsynth nightwatch --repo PATH [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -783,6 +783,7 @@ priv fn cmd_nightwatch(args: Vec<str>) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     let repo_opt: Option<str> = .None
+    let target_file = ""
     let model_cmd = ""
     let max_fixes: u64 = 1u64
     let chaos_runs: u64 = 50000u64
@@ -801,6 +802,13 @@ priv fn cmd_nightwatch(args: Vec<str>) -> u8
                 return 2u8
             }
             repo_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--file" || a == "--target-file" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: ${a} requires a repo-relative file path")
+                return 2u8
+            }
+            target_file = args[i + 1u64].clone()
             i = i + 2u64
         } else if a == "--model-cmd" {
             if i + 1u64 >= args.len() {
@@ -894,6 +902,7 @@ priv fn cmd_nightwatch(args: Vec<str>) -> u8
     let report = try {
         run_nightwatch(NightwatchConfig {
             repo_path,
+            target_file,
             model_cmd,
             max_fixes,
             chaos_runs,

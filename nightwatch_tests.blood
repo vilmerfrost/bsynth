@@ -347,6 +347,7 @@ test "nightwatch_full_3_part_anti_bs_loop_with_50k_chaos_and_zero_base_mutation"
         // 1. Dry-run emits ready-to-dispatch gpt-6.3-astra packet without invoking fixer or emitting draft_pr.md.
         let dry_rep = run_nightwatch(NightwatchConfig {
             repo_path: repo.clone(),
+            target_file: "",
             model_cmd: "",
             max_fixes: 1u64,
             chaos_runs: 50000u64,
@@ -366,6 +367,7 @@ test "nightwatch_full_3_part_anti_bs_loop_with_50k_chaos_and_zero_base_mutation"
         // 2. Full 3-part anti-BS self-healing loop with 50,000 fresh chaos timelines + gate command.
         let report = run_nightwatch(NightwatchConfig {
             repo_path: repo.clone(),
+            target_file: "",
             model_cmd: "python3 ${fixer_path}",
             max_fixes: 1u64,
             chaos_runs: 50000u64,
@@ -463,6 +465,7 @@ test "nightwatch_negative_control_rejects_fake_partial_destructive_and_failing_g
         let out_a = aux_dir.join("out_a")?
         let rep_a = run_nightwatch(NightwatchConfig {
             repo_path: repo.clone(),
+            target_file: "",
             model_cmd: "python3 ${partial_fixer}",
             max_fixes: 1u64,
             chaos_runs: 1000u64,
@@ -484,6 +487,7 @@ test "nightwatch_negative_control_rejects_fake_partial_destructive_and_failing_g
         let out_b = aux_dir.join("out_b")?
         let rep_b = run_nightwatch(NightwatchConfig {
             repo_path: repo.clone(),
+            target_file: "",
             model_cmd: "python3 ${comment_fixer}",
             max_fixes: 1u64,
             chaos_runs: 1000u64,
@@ -500,6 +504,7 @@ test "nightwatch_negative_control_rejects_fake_partial_destructive_and_failing_g
         let out_c = aux_dir.join("out_c")?
         let rep_c = run_nightwatch(NightwatchConfig {
             repo_path: repo.clone(),
+            target_file: "",
             model_cmd: "python3 ${destructive_fixer}",
             max_fixes: 1u64,
             chaos_runs: 1000u64,
@@ -516,6 +521,7 @@ test "nightwatch_negative_control_rejects_fake_partial_destructive_and_failing_g
         let out_d = aux_dir.join("out_d")?
         let rep_d = run_nightwatch(NightwatchConfig {
             repo_path: repo.clone(),
+            target_file: "",
             model_cmd: "python3 ${good_fixer}",
             max_fixes: 1u64,
             chaos_runs: 1000u64,
@@ -573,5 +579,246 @@ test "pr_check_bsynth_off_bypass_json_roundtrip_and_cli_exit_zero" {
         assert run_cli(["pr-check", "--repo", ".", "--fail-on", "invalid"]) == 2u8
         assert run_cli(["nightwatch", "--repo", "/no/such/repo", "--dry-run"]) == 2u8
         assert run_cli(["nightwatch", "--repo", "."]) == 2u8
+    }
+}
+
+test "contract_accepts_real_world_python_atomic_fsync_and_helper_patterns" {
+    // 1. tempfile.NamedTemporaryFile + flush + os.fsync + os.replace + parent dir fsync.
+    let named_tmp = "import json, os, tempfile\n"
+    named_tmp.push("from pathlib import Path\n\n")
+    named_tmp.push("def save_snapshot(state_path: Path, payload: dict) -> None:\n")
+    named_tmp.push("    with tempfile.NamedTemporaryFile('w', dir=state_path.parent, delete=False, encoding='utf-8') as f:\n")
+    named_tmp.push("        json.dump(payload, f, sort_keys=True)\n")
+    named_tmp.push("        f.flush()\n")
+    named_tmp.push("        os.fsync(f.fileno())\n")
+    named_tmp.push("        tmp_name = f.name\n")
+    named_tmp.push("    os.replace(tmp_name, state_path)\n")
+    named_tmp.push("    dir_fd = os.open(state_path.parent, os.O_RDONLY | os.O_DIRECTORY)\n")
+    named_tmp.push("    try:\n")
+    named_tmp.push("        os.fsync(dir_fd)\n")
+    named_tmp.push("    finally:\n")
+    named_tmp.push("        os.close(dir_fd)\n")
+    let (ok_named, _) = verify_hardened_file_contract(named_tmp, "store.py", "save_snapshot", .NonAtomicStateWrite)
+    assert ok_named
+
+    // 2. tempfile.mkstemp + os.fdopen + stream.flush + os.fsync + os.replace + parent dir fsync.
+    let mkstemp_src = "import json, os, tempfile\n"
+    mkstemp_src.push("from pathlib import Path\n\n")
+    mkstemp_src.push("def record_event(path: Path, rows: list) -> None:\n")
+    mkstemp_src.push("    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)\n")
+    mkstemp_src.push("    try:\n")
+    mkstemp_src.push("        with os.fdopen(fd, 'w', encoding='utf-8') as stream:\n")
+    mkstemp_src.push("            json.dump({'rows': rows}, stream, sort_keys=True)\n")
+    mkstemp_src.push("            stream.flush()\n")
+    mkstemp_src.push("            os.fsync(stream.fileno())\n")
+    mkstemp_src.push("        os.replace(tmp, path)\n")
+    mkstemp_src.push("        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)\n")
+    mkstemp_src.push("        try:\n")
+    mkstemp_src.push("            os.fsync(dir_fd)\n")
+    mkstemp_src.push("        finally:\n")
+    mkstemp_src.push("            os.close(dir_fd)\n")
+    mkstemp_src.push("    finally:\n")
+    mkstemp_src.push("        if os.path.exists(tmp):\n")
+    mkstemp_src.push("            os.unlink(tmp)\n")
+    let (ok_mkstemp, _) = verify_hardened_file_contract(mkstemp_src, "events.py", "record_event", .RenameWithoutFsync)
+    assert ok_mkstemp
+
+    // 3. Factored-out same-file atomic helper + verified same-file fsync helper.
+    let helper_src = "import json, os, tempfile\n"
+    helper_src.push("from pathlib import Path\n\n")
+    helper_src.push("def _flush_and_sync(stream) -> None:\n")
+    helper_src.push("    stream.flush()\n")
+    helper_src.push("    os.fsync(stream.fileno())\n\n")
+    helper_src.push("def _write_json_durable(path: Path, data: dict) -> None:\n")
+    helper_src.push("    fd, tmp = tempfile.mkstemp(dir=path.parent)\n")
+    helper_src.push("    with os.fdopen(fd, 'w', encoding='utf-8') as f:\n")
+    helper_src.push("        json.dump(data, f)\n")
+    helper_src.push("        _flush_and_sync(f)\n")
+    helper_src.push("    os.replace(tmp, path)\n\n")
+    helper_src.push("def save_config(cfg_path: Path, data: dict) -> None:\n")
+    helper_src.push("    _write_json_durable(cfg_path, data)\n")
+    let (ok_helper, _) = verify_hardened_file_contract(helper_src, "cfg.py", "save_config", .NonAtomicStateWrite)
+    assert ok_helper
+
+    // 4. Factored-out same-file flock context manager guarding RMW.
+    let flock_helper = "import contextlib, fcntl, json, os\n"
+    flock_helper.push("from pathlib import Path\n\n")
+    flock_helper.push("@contextlib.contextmanager\n")
+    flock_helper.push("def _state_guard(lock_path: Path):\n")
+    flock_helper.push("    with open(lock_path, 'a+', encoding='utf-8') as lf:\n")
+    flock_helper.push("        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n")
+    flock_helper.push("        yield\n\n")
+    flock_helper.push("def bump_counter(state_path: Path) -> None:\n")
+    flock_helper.push("    with _state_guard(state_path.with_suffix('.lock')):\n")
+    flock_helper.push("        data = json.loads(state_path.read_text(encoding='utf-8'))\n")
+    flock_helper.push("        data['n'] = data.get('n', 0) + 1\n")
+    flock_helper.push("        tmp = state_path.with_suffix('.tmp')\n")
+    flock_helper.push("        with open(tmp, 'w', encoding='utf-8') as f:\n")
+    flock_helper.push("            json.dump(data, f)\n")
+    flock_helper.push("            f.flush()\n")
+    flock_helper.push("            os.fsync(f.fileno())\n")
+    flock_helper.push("        os.replace(tmp, state_path)\n")
+    let (ok_flock, _) = verify_hardened_file_contract(flock_helper, "counter.py", "bump_counter", .UnlockedRmw)
+    assert ok_flock
+}
+
+test "contract_rejects_post_rename_only_fsync_gutted_target_and_fake_sync_helper" {
+    // (a) Post-rename-only dir_fd fsync (file NOT fsync'd before os.replace!) MUST fail.
+    let post_only = "import json, os\n"
+    post_only.push("from pathlib import Path\n\n")
+    post_only.push("def save_state(path: Path, data: dict) -> None:\n")
+    post_only.push("    tmp = path.with_suffix('.tmp')\n")
+    post_only.push("    tmp.write_text(json.dumps(data), encoding='utf-8')\n")
+    post_only.push("    os.replace(tmp, path)\n")
+    post_only.push("    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)\n")
+    post_only.push("    os.fsync(dir_fd)\n")
+    post_only.push("    os.close(dir_fd)\n")
+    let (ok_post, _) = verify_hardened_file_contract(post_only, "store.py", "save_state", .RenameWithoutFsync)
+    assert !ok_post
+
+    // (b) Gutted target function (`pass`) next to an UNRELATED hardened function MUST fail!
+    let gutted = "import json, os\n"
+    gutted.push("from pathlib import Path\n\n")
+    gutted.push("def unrelated_good_writer(path: Path, data: dict) -> None:\n")
+    gutted.push("    tmp = path.with_suffix('.tmp')\n")
+    gutted.push("    with open(tmp, 'w', encoding='utf-8') as f:\n")
+    gutted.push("        json.dump(data, f)\n")
+    gutted.push("        f.flush()\n")
+    gutted.push("        os.fsync(f.fileno())\n")
+    gutted.push("    os.replace(tmp, path)\n\n")
+    gutted.push("def save_lock_state(path: Path, data: dict) -> None:\n")
+    gutted.push("    pass\n")
+    let (ok_gutted, _) = verify_hardened_file_contract(gutted, "store.py", "save_lock_state", .NonAtomicStateWrite)
+    assert !ok_gutted
+
+    // (c) Fake no-op `_fsync_file` helper MUST NOT fool RENAME_WITHOUT_FSYNC.
+    let fake_helper = "import json, os\n"
+    fake_helper.push("from pathlib import Path\n\n")
+    fake_helper.push("def _fsync_file(f) -> None:\n")
+    fake_helper.push("    pass\n\n")
+    fake_helper.push("def save_state(path: Path, data: dict) -> None:\n")
+    fake_helper.push("    tmp = path.with_suffix('.tmp')\n")
+    fake_helper.push("    with open(tmp, 'w', encoding='utf-8') as f:\n")
+    fake_helper.push("        json.dump(data, f)\n")
+    fake_helper.push("        _fsync_file(f)\n")
+    fake_helper.push("    os.replace(tmp, path)\n")
+    let (ok_fake_h, _) = verify_hardened_file_contract(fake_helper, "store.py", "save_state", .RenameWithoutFsync)
+    assert !ok_fake_h
+}
+
+test "scan_eliminates_real_world_python_false_positives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-fp-reg-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let py = "import datetime as dt, json, os, time\n"
+        py.push("from pathlib import Path\n\n")
+        // 1. datetime.replace(tzinfo=...) MUST NOT be mistaken for Path.replace(target).
+        py.push("def normalize_timestamp(path: Path) -> dt.datetime:\n")
+        py.push("    tmp = path.with_suffix('.tmp')\n")
+        py.push("    with open(tmp, 'w', encoding='utf-8') as f:\n")
+        py.push("        f.write('ok')\n")
+        py.push("        os.fsync(f.fileno())\n")
+        py.push("    return dt.datetime.min.replace(tzinfo=dt.timezone.utc)\n\n")
+        // 2. Constructing a dict with expires_at=... + error string mentioning 'owner' is NOT a stale lease takeover.
+        py.push("def issue_token(path: Path, ttl: int) -> dict:\n")
+        py.push("    proof = dict(expires_at=int(time.time() + ttl))\n")
+        py.push("    if False:\n")
+        py.push("        raise RuntimeError('folder has another owner')\n")
+        py.push("    trusted_io.atomic_write(path, json.dumps(proof))\n")
+        py.push("    return proof\n\n")
+        // 3. String literal mentioning open('state.json','w') MUST NOT trigger NON_ATOMIC_STATE_WRITE.
+        py.push("def build_state_probe_cmd() -> str:\n")
+        py.push("    return \"python3 -c \\\"open('state.json','w')\\\"\"\n")
+
+        std.sys.write_text(dir.join("clean_patterns.py")?, py)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        assert rep.files_scanned == 1u64
+        assert rep.total_hazards == 0u64
+        assert rep.findings.is_empty()
+    }
+}
+
+test "nightwatch_file_targeting_committed_diff_and_sibling_hazards" {
+    provide { std.sys.Host } {
+        let repo_dir = std.r#test.TempDir.with_prefix("bsynth-nw-e2e-reg-")?
+        defer std.r#test.TempDir.close_quiet(move repo_dir)
+        let aux_dir = std.r#test.TempDir.with_prefix("bsynth-nw-e2e-aux-")?
+        defer std.r#test.TempDir.close_quiet(move aux_dir)
+
+        let repo = repo_dir.path()
+        init_temp_git_repo(repo)?
+        // Higher-severity CRITICAL file exists in repo, plus a HIGH target file with 2 co-located hazards.
+        std.sys.write_text(repo_dir.join("critical_other.py")?, legacy_buggy_py())?
+        let multi_haz = "import json\n"
+        multi_haz.push("from pathlib import Path\n\n")
+        multi_haz.push("def update_state(state_path: Path, key: str, val: str) -> None:\n")
+        multi_haz.push("    data = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}\n")
+        multi_haz.push("    data[key] = val\n")
+        multi_haz.push("    state_path.write_text(json.dumps(data), encoding='utf-8')\n")
+        std.sys.write_text(repo_dir.join("target_mod.py")?, multi_haz)?
+        commit_all_temp_git(repo, "initial multi-file repo")?
+
+        // Fixer verifies sibling hazard was surfaced in brief/packet, writes hardened fix + commits on branch!
+        let fixer = "import json, os, subprocess\n"
+        fixer.push("from pathlib import Path\n\n")
+        fixer.push("wt = Path(os.environ['BSYNTH_WORKTREE'])\n")
+        fixer.push("pkt = json.loads(Path(os.environ['BSYNTH_PROOF_JSON']).read_text(encoding='utf-8'))\n")
+        fixer.push("brief = Path(os.environ['BSYNTH_BRIEF_MD']).read_text(encoding='utf-8')\n")
+        fixer.push("assert pkt['file'] == 'target_mod.py'\n")
+        fixer.push("assert len(pkt['other_file_hazards']) >= 1\n")
+        fixer.push("assert 'Other Hazards in `target_mod.py`' in brief\n")
+        fixer.push("fixed = (\n")
+        fixer.push("    'import fcntl, json, os\\n'\n")
+        fixer.push("    'from pathlib import Path\\n\\n'\n")
+        fixer.push("    'def update_state(state_path: Path, key: str, val: str) -> None:\\n'\n")
+        fixer.push("    '    lock_path = state_path.with_suffix(\".lock\")\\n'\n")
+        fixer.push("    '    with open(lock_path, \"a+\", encoding=\"utf-8\") as lf:\\n'\n")
+        fixer.push("    '        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\\n'\n")
+        fixer.push("    '        data = json.loads(state_path.read_text(encoding=\"utf-8\")) if state_path.exists() else {}\\n'\n")
+        fixer.push("    '        data[key] = val\\n'\n")
+        fixer.push("    '        tmp = state_path.with_suffix(\".tmp\")\\n'\n")
+        fixer.push("    '        with open(tmp, \"w\", encoding=\"utf-8\") as f:\\n'\n")
+        fixer.push("    '            json.dump(data, f)\\n'\n")
+        fixer.push("    '            f.flush()\\n'\n")
+        fixer.push("    '            os.fsync(f.fileno())\\n'\n")
+        fixer.push("    '        os.replace(tmp, state_path)\\n'\n")
+        fixer.push(")\n")
+        fixer.push("(wt / 'target_mod.py').write_text(fixed, encoding='utf-8')\n")
+        fixer.push("subprocess.run(['git', '-C', str(wt), 'add', 'target_mod.py'], check=True)\n")
+        fixer.push("subprocess.run(['git', '-C', str(wt), '-c', 'user.name=t', '-c', 'user.email=t@e.invalid', 'commit', '-q', '-m', 'harden'], check=True)\n")
+
+        let fixer_path = aux_dir.join("commit_fixer.py")?
+        std.sys.write_text(fixer_path, fixer)?
+        let out_dir = aux_dir.join("out")?
+
+        let report = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            target_file: "target_mod.py",
+            model_cmd: "python3 ${fixer_path}",
+            max_fixes: 1u64,
+            chaos_runs: 5000u64,
+            gate_cmd: "",
+            dry_run: false,
+            out_dir: out_dir.clone(),
+            timeout_ms: 30000u64,
+        })?
+
+        assert report.status == "VERIFIED_PR_READY"
+        assert report.attempts.len() == 1u64
+        assert report.attempts[0].file == "target_mod.py"
+        assert report.attempts[0].diff_non_empty
+        assert report.attempts[0].after_scan_clean
+        assert report.attempts[0].after_contract_ok
+        let patch = std.sys.Fs.read_text(std.path.join(out_dir, "fix.patch"))?
+        assert patch.contains("fcntl.flock")
+        assert patch.contains("os.fsync")
+        assert patch.contains("os.replace")
     }
 }

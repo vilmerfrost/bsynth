@@ -2,6 +2,7 @@ namespace bsynth
 
 pub struct NightwatchConfig {
     pub repo_path: str,
+    pub target_file: str,
     pub model_cmd: str,
     pub max_fixes: u64,
     pub chaos_runs: u64,
@@ -24,6 +25,7 @@ pub struct NightwatchProofPacket {
     pub snippet: str,
     pub branch: str,
     pub chaos_runs_required: u64,
+    pub other_file_hazards: Vec<str>,
     pub proof: HazardProof,
 }
 
@@ -134,9 +136,38 @@ priv fn nw_run_cmd(
     }
 }
 
-priv fn nw_build_env(overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+priv fn nw_resolve_self_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.os.argv0_bytes() else {
+        return .None
+    }
+    let arg0_opt: Option<str> = try {
+        .Some(raw.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(arg0) = arg0_opt else {
+        return .None
+    }
+    if arg0.trim().is_empty() {
+        return .None
+    }
+    let resolved_opt: Option<str> = try {
+        let p = std.sys.Fs.resolve(arg0)?
+        if std.sys.Fs.exists(p)? {
+            .Some(p)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    resolved_opt
+}
+
+priv fn nw_build_env(overrides: Vec<str>, prepend_path_dir: Option<str>) -> Vec<str> needs { std.sys.Env } {
     let out = Vec.new<str>()
     let raw_vars = std.sys.Env.vars_bytes()
+    let saw_path = false
     for entry in raw_vars {
         let k_opt: Option<str> = try {
             .Some(entry.key.to_str()?)
@@ -153,15 +184,41 @@ priv fn nw_build_env(overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
                 if k.starts_with("BSYNTH_") {
                     continue
                 }
+                if k == "PATH" {
+                    saw_path = true
+                    if prepend_path_dir is .Some(dir) {
+                        if !dir.is_empty() {
+                            out.push("PATH=${dir}:${v}")
+                            continue
+                        }
+                    }
+                }
                 out.push("${k}=${v}")
             },
             _ => {},
+        }
+    }
+    if !saw_path {
+        if prepend_path_dir is .Some(dir) {
+            if !dir.is_empty() {
+                out.push("PATH=${dir}:/usr/bin:/bin")
+            }
         }
     }
     for ov in overrides {
         out.push(ov.clone())
     }
     out
+}
+
+priv fn nw_cmd_error_tail(res: NwCmdOut) -> str {
+    if res.spawn_error is .Some(se) {
+        return se.clone()
+    }
+    if !res.stderr.trim().is_empty() {
+        return snippet(res.stderr, 160u64)
+    }
+    snippet(res.stdout, 160u64)
 }
 
 @overflow(wrap)
@@ -230,6 +287,17 @@ pub fn format_nightwatch_brief_md(p: NightwatchProofPacket) -> str {
         out.push("| ${st.step} | ${st.clock_ms} | `${st.op}` | ${st.note} |\n")
     }
     out.push("\n## Fix Guidance\n\n${p.proof.fix_recommendation}\n\n")
+    if !p.other_file_hazards.is_empty() {
+        out.push("## Other Hazards in `${p.file}` (Must Also Be Clean)\n\n")
+        for oh in p.other_file_hazards {
+            out.push("- ${oh}\n")
+        }
+        out.push("\n")
+    }
+    out.push("## Worker Execution Rules\n\n")
+    out.push("- Edit only inside `$$BSYNTH_WORKTREE` (do not touch external paths, push, or open PRs).\n")
+    out.push("- Leave your fix as working-tree edits on `${p.branch}` (do not push; staged/committed edits are also diffed against the branch base).\n")
+    out.push("- `$$BSYNTH_BIN` holds the absolute path to `bsynth` (also prepended to `PATH`) so you can run `\"$$BSYNTH_BIN\" replay ...` and `\"$$BSYNTH_BIN\" scan --repo .` directly even from a login shell.\n\n")
     out.push("## Anti-BS Proof Gate (Done When)\n\n")
     out.push("1. Before-fix chaos proof reproduces `${p.proof.invariant}` in `${p.proof.shrunk_steps}` steps.\n")
     out.push("2. Post-fix `bsynth scan` reports `0` hazards in `${p.file}` (and introduces `0` new hazards).\n")
@@ -281,15 +349,17 @@ priv fn build_draft_pr_body(
     out
 }
 
-priv fn collect_wt_touched_files(wt: str, target_file: str) -> Vec<str> needs { std.sys.Process } {
+priv fn collect_wt_touched_files(wt: str, base_head: str, target_file: str) -> (Vec<str>, Vec<str>) needs { std.sys.Process } {
     let out = Vec.new<str>()
+    let new_untracked = Vec.new<str>()
     out.push(target_file.clone())
 
-    let diff_names = nw_run_cmd("git", [
-        "-c", "core.quotepath=false",
-        "-C", wt.clone(),
-        "diff", "--name-only",
-    ], wt, .None, 15000u64)
+    let diff_args: Vec<str> = if base_head.is_empty() {
+        ["-c", "core.quotepath=false", "-C", wt.clone(), "diff", "--name-only"]
+    } else {
+        ["-c", "core.quotepath=false", "-C", wt.clone(), "diff", "--name-only", base_head.clone()]
+    }
+    let diff_names = nw_run_cmd("git", diff_args, wt, .None, 15000u64)
     if diff_names.exit_code == 0i64 {
         for line in diff_names.stdout.lines() {
             let rel = line.trim()
@@ -307,18 +377,48 @@ priv fn collect_wt_touched_files(wt: str, target_file: str) -> Vec<str> needs { 
     if untracked.exit_code == 0i64 {
         for line in untracked.stdout.lines() {
             let rel = line.trim()
-            if !rel.is_empty() && !out.contains(rel) {
-                out.push(rel)
+            if !rel.is_empty() {
+                if !new_untracked.contains(rel) {
+                    new_untracked.push(rel.clone())
+                }
+                if !out.contains(rel) {
+                    out.push(rel)
+                }
             }
         }
     }
-    out
+    (out, new_untracked)
+}
+
+priv fn collect_wt_full_diff(wt: str, base_head: str, untracked: Vec<str>) -> str needs { std.sys.Process } {
+    let diff_args: Vec<str> = if base_head.is_empty() {
+        ["-C", wt.clone(), "diff"]
+    } else {
+        ["-C", wt.clone(), "diff", base_head.clone()]
+    }
+    let diff_res = nw_run_cmd("git", diff_args, wt, .None, 15000u64)
+    let diff_text = diff_res.stdout
+    for rel in untracked {
+        let udiff = nw_run_cmd("git", [
+            "-C", wt.clone(),
+            "diff", "--no-index", "--", "/dev/null", rel.clone(),
+        ], wt, .None, 15000u64)
+        // `git diff --no-index` exits 1 when differences exist, which is expected for new files.
+        if !udiff.stdout.trim().is_empty() {
+            if !diff_text.is_empty() && !diff_text.ends_with("\n") {
+                diff_text.push("\n")
+            }
+            diff_text.push(udiff.stdout)
+        }
+    }
+    diff_text
 }
 
 priv fn run_single_attempt(
     cfg: NightwatchConfig,
     root: str,
     f: ScanFinding,
+    other_file_hazards: Vec<str>,
     attempt_idx: u64,
     multi: bool,
 ) -> NightwatchAttempt
@@ -364,6 +464,13 @@ priv fn run_single_attempt(
             path: "git checkout -b ${branch} failed: ${err_msg}",
             kind: std.sys.IoKind.Other { code: 1i32 },
         }
+    }
+
+    let base_head_res = nw_run_cmd("git", ["-C", wt.clone(), "rev-parse", "HEAD"], wt, .None, 15000u64)
+    let base_head = if base_head_res.exit_code == 0i64 {
+        base_head_res.stdout.trim()
+    } else {
+        ""
     }
 
     // Build proof packet + brief.
@@ -416,6 +523,7 @@ priv fn run_single_attempt(
         snippet: f.snippet.clone(),
         branch: branch.clone(),
         chaos_runs_required: cfg.chaos_runs,
+        other_file_hazards: other_file_hazards.clone(),
         proof: proof.clone(),
     }
 
@@ -553,7 +661,16 @@ priv fn run_single_attempt(
         .replace("{branch}", branch)
         .replace("{hazard}", f.hazard)
 
-    let fixer_env = nw_build_env([
+    let self_bin_opt = nw_resolve_self_bin()
+    let bin_dir_opt: Option<str> = match self_bin_opt {
+        .Some(bin_path) => try {
+            .Some(std.path.parent(bin_path)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        },
+        .None => .None,
+    }
+    let env_overrides: Vec<str> = [
         "BSYNTH_WORKTREE=${wt}",
         "BSYNTH_REPO=${root}",
         "BSYNTH_TARGET_FILE=${f.file}",
@@ -566,11 +683,15 @@ priv fn run_single_attempt(
         "BSYNTH_REPLAY_CMD=${proof.replay_command}",
         "BSYNTH_BRANCH=${branch}",
         "BSYNTH_CHAOS_RUNS=${cfg.chaos_runs}",
-    ])
+    ]
+    if self_bin_opt is .Some(bin_path) {
+        env_overrides.push("BSYNTH_BIN=${bin_path}")
+    }
+    let fixer_env = nw_build_env(env_overrides, bin_dir_opt)
 
     let fixer_res = nw_run_cmd("/bin/sh", ["-c", expanded_cmd], wt, .Some(fixer_env), cfg.timeout_ms)
     if fixer_res.exit_code != 0i64 {
-        let err_tail = fixer_res.spawn_error ?? snippet(fixer_res.stderr, 160u64)
+        let err_tail = nw_cmd_error_tail(fixer_res)
         return NightwatchAttempt {
             index: attempt_idx + 1u64,
             status: "REJECTED_FAKE_FIX",
@@ -611,8 +732,8 @@ priv fn run_single_attempt(
     // ------------------------------------------------------------------------
     // Gate Part (c): After Fix — Diff, Scan, Safety Contract, 50k Chaos, Gate
     // ------------------------------------------------------------------------
-    let diff_res = nw_run_cmd("git", ["-C", wt.clone(), "diff"], wt, .None, 15000u64)
-    let diff_text = diff_res.stdout
+    let (touched_files, untracked_files) = collect_wt_touched_files(wt, base_head, f.file)
+    let diff_text = collect_wt_full_diff(wt, base_head, untracked_files)
     let diff_non_empty = !diff_text.trim().is_empty()
     if !diff_non_empty {
         return NightwatchAttempt {
@@ -652,7 +773,6 @@ priv fn run_single_attempt(
         }
     }
 
-    let touched_files = collect_wt_touched_files(wt, f.file)
     let after_scan = scan_selected_files(ScanConfig {
         repo_path: wt.clone(),
         prove: false,
@@ -744,7 +864,7 @@ priv fn run_single_attempt(
         let gate_res = nw_run_cmd("/bin/sh", ["-c", cfg.gate_cmd.clone()], wt, .None, cfg.timeout_ms)
         gate_exit = gate_res.exit_code
         if gate_res.exit_code != 0i64 {
-            let err_tail = gate_res.spawn_error ?? snippet(gate_res.stderr, 160u64)
+            let err_tail = nw_cmd_error_tail(gate_res)
             return NightwatchAttempt {
                 index: attempt_idx + 1u64,
                 status: "REJECTED_FAKE_FIX",
@@ -849,13 +969,25 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
     let timer = std.time.Timer.start()
     let root = std.sys.Fs.resolve(cfg.repo_path)?
 
-    // Stage 1: strictly read-only scan + proof synthesis on caller repo.
-    let scan_rep = scan_repo(ScanConfig {
-        repo_path: root.clone(),
-        prove: true,
-        max_findings: 0u64,
-        include_tests: false,
-    })?
+    // Stage 1: strictly read-only scan + proof synthesis on caller repo (whole repo or explicit --file).
+    let scan_rep = if cfg.target_file.trim().is_empty() {
+        scan_repo(ScanConfig {
+            repo_path: root.clone(),
+            prove: true,
+            max_findings: 0u64,
+            include_tests: false,
+        })?
+    } else {
+        scan_selected_files(
+            ScanConfig {
+                repo_path: root.clone(),
+                prove: true,
+                max_findings: 0u64,
+                include_tests: false,
+            },
+            [cfg.target_file.clone()],
+        )?
+    }
 
     if scan_rep.findings.is_empty() {
         let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
@@ -903,7 +1035,16 @@ pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
     let rejected_fixes: u64 = 0u64
 
     for idx in 0..selected.len() {
-        let att = run_single_attempt(cfg, root, selected[idx], idx, multi)?
+        let primary = selected[idx]
+        let siblings = Vec.new<str>()
+        for other in scan_rep.findings {
+            if other.file == primary.file
+                && (other.hazard != primary.hazard || other.line != primary.line || other.function != primary.function)
+            {
+                siblings.push("[${other.severity}] ${other.hazard} at ${other.file}:${other.line} (fn `${other.function}`): ${other.detail}")
+            }
+        }
+        let att = run_single_attempt(cfg, root, primary, siblings, idx, multi)?
         if att.status == "VERIFIED_PR_READY" {
             verified_fixes = verified_fixes + 1u64
         } else if att.status == "REJECTED_FAKE_FIX" {
