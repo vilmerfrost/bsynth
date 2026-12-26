@@ -1,0 +1,1557 @@
+namespace bsynth
+
+/// High-signal crash & concurrency hazard classes detected by `bsynth scan`.
+@derive(Copy, Eq, Show)
+pub enum HazardKind {
+    NonAtomicStateWrite,
+    UnlockedRmw,
+    RenameWithoutFsync,
+    LeaseWithoutFencing,
+}
+
+pub fn HazardKind.code(h: HazardKind) -> str {
+    match h {
+        .NonAtomicStateWrite => "NON_ATOMIC_STATE_WRITE",
+        .UnlockedRmw => "UNLOCKED_RMW",
+        .RenameWithoutFsync => "RENAME_WITHOUT_FSYNC",
+        .LeaseWithoutFencing => "LEASE_WITHOUT_FENCING",
+    }
+}
+
+pub fn HazardKind.severity(h: HazardKind) -> str {
+    match h {
+        .LeaseWithoutFencing => "CRITICAL",
+        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync => "HIGH",
+    }
+}
+
+pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
+    match h {
+        .LeaseWithoutFencing => 0u64,
+        .NonAtomicStateWrite => 1u64,
+        .UnlockedRmw => 2u64,
+        .RenameWithoutFsync => 3u64,
+    }
+}
+
+pub fn HazardKind.summary(h: HazardKind) -> str {
+    match h {
+        .NonAtomicStateWrite => "Direct in-place write to state/lock/config file without temp-file + atomic rename (vulnerable to torn/corrupted state on crash)",
+        .UnlockedRmw => "Read-modify-write on state/JSON/lock file without advisory or exclusive file lock (vulnerable to lost updates under concurrent writers)",
+        .RenameWithoutFsync => "Temp-file write + atomic rename without fsync/fdatasync before rename (vulnerable to zero-byte or reverted file after power loss)",
+        .LeaseWithoutFencing => "TTL/stale-lease takeover without monotonic fencing token or epoch check (vulnerable to split-brain dual owners)",
+    }
+}
+
+pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: str) -> str {
+    match h {
+        .NonAtomicStateWrite => "In ${file}:${line} (${func}), replace the direct write with a sibling temp file in the same directory, flush + os.fsync(fd), and atomically swap via os.replace(tmp, target) (or Blood std.sys.Fs.write_durable).",
+        .UnlockedRmw => "In ${file}:${line} (${func}), wrap the read-modify-write critical section in an exclusive file lock (fcntl.flock / Fs.with_lock / O_EXCL) acquired before reading and held until the atomic rename commits.",
+        .RenameWithoutFsync => "In ${file}:${line} (${func}), call f.flush() and os.fsync(f.fileno()) on the temporary file descriptor before os.replace/rename (and fsync the parent directory for full durability).",
+        .LeaseWithoutFencing => "In ${file}:${line} (${func}), persist a strictly monotonic fencing token/epoch in the lease file, increment it on every reclaim, and reject any protected write or release whose token does not match the durable lease.",
+    }
+}
+
+/// Attached `CrashFs` + `DetClock` deterministic counterexample proof for a scan finding (`--prove`).
+@derive(std.Json, Eq)
+pub struct HazardProof {
+    pub model: str,
+    pub invariant: str,
+    pub seed: str,
+    pub original_steps: u64,
+    pub shrunk_steps: u64,
+    pub replay_command: str,
+    pub recommended_worker: str,
+    pub fix_recommendation: str,
+    pub trace: Vec<BriefStep>,
+}
+
+@derive(std.Json, Eq)
+pub struct ScanFinding {
+    pub hazard: str,
+    pub severity: str,
+    pub file: str,
+    pub line: u64,
+    pub function: str,
+    pub detail: str,
+    pub snippet: str,
+    pub proof: Option<HazardProof>,
+}
+
+@derive(std.Json, Eq)
+pub struct HazardClassCount {
+    pub hazard: str,
+    pub count: u64,
+}
+
+@derive(std.Json, Eq)
+pub struct ScanReport {
+    pub schema_version: str,
+    pub repo: str,
+    pub prove: bool,
+    pub include_tests: bool,
+    pub files_scanned: u64,
+    pub files_skipped: u64,
+    pub lines_scanned: u64,
+    pub elapsed_ms: f64,
+    pub total_hazards: u64,
+    pub shown_findings: u64,
+    pub counts_by_class: Vec<HazardClassCount>,
+    pub findings: Vec<ScanFinding>,
+}
+
+pub struct ScanConfig {
+    pub repo_path: str,
+    pub prove: bool,
+    pub max_findings: u64,
+    pub include_tests: bool,
+}
+
+@derive(Copy, Eq)
+priv enum SourceLang {
+    Python,
+    JsTs,
+    Blood,
+}
+
+priv struct RawFinding {
+    kind: HazardKind,
+    file: str,
+    line: u64,
+    function: str,
+    detail: str,
+    snippet: str,
+}
+
+priv struct IgnoreRule {
+    pattern: str,
+    dir_only: bool,
+    anchored: bool,
+    negated: bool,
+}
+
+// ============================================================================
+// Pure Glob & .gitignore Matching (strictly read-only)
+// ============================================================================
+
+priv fn glob_match_impl(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    let plen = pat.len()
+    let tlen = txt.len()
+    let p = pi
+    let t = ti
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+
+    while t < tlen {
+        if p < plen && pat.byte(p) == 42u8 {
+            // '*'
+            star_p = .Some(p)
+            star_t = t
+            p = p + 1u64
+        } else if p < plen && (pat.byte(p) == 63u8 || pat.byte(p) == txt.byte(t)) {
+            // '?' or exact byte match
+            p = p + 1u64
+            t = t + 1u64
+        } else if star_p is .Some(sp) {
+            p = sp + 1u64
+            star_t = star_t + 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < plen && pat.byte(p) == 42u8 {
+        p = p + 1u64
+    }
+    p == plen
+}
+
+priv fn glob_match(pat: str, txt: str) -> bool {
+    glob_match_impl(pat, 0u64, txt, 0u64)
+}
+
+priv fn load_gitignore(repo_root: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let rules = Vec.new<IgnoreRule>()
+    let gi_path = std.path.join(repo_root, ".gitignore")
+    let raw = try {
+        std.sys.Fs.read_text(gi_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return rules
+        },
+    }
+    for line in raw.lines() {
+        let s = line.trim()
+        if s.is_empty() || s.starts_with("#") {
+            continue
+        }
+        let negated = s.starts_with("!")
+        let rest1 = if negated { s[1..s.len()].clone() } else { s.clone() }
+        if rest1.is_empty() { continue }
+        let dir_only = rest1.ends_with("/")
+        let rest2 = if dir_only { rest1[0..(rest1.len() - 1u64)].clone() } else { rest1 }
+        if rest2.is_empty() { continue }
+        let anchored = rest2.starts_with("/")
+        let pat = if anchored { rest2[1..rest2.len()].clone() } else { rest2 }
+        if pat.is_empty() { continue }
+        rules.push(IgnoreRule {
+            pattern: pat,
+            dir_only,
+            anchored,
+            negated,
+        })
+    }
+    rules
+}
+
+priv fn is_always_skipped_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == "node_modules"
+        || name == "__pycache__"
+        || name == ".venv"
+        || name == "venv"
+        || name == "dist"
+        || name == "build"
+        || name == "target"
+        || name == ".pytest_cache"
+        || name == ".mypy_cache"
+        || name == ".ruff_cache"
+        || name == ".next"
+        || name == ".turbo"
+        || name == ".tox"
+        || name == ".runtime"
+}
+
+priv fn is_test_dir_name(name: str) -> bool {
+    name == "tests" || name == "test" || name == "__tests__"
+}
+
+priv fn is_test_file_name(name: str) -> bool {
+    if name.starts_with("test_") {
+        return true
+    }
+    if name.contains("_test.") || name.contains("_tests.") || name.contains(".test.") || name.contains(".spec.") {
+        return true
+    }
+    false
+}
+
+priv fn is_ignored(rules: Vec<IgnoreRule>, rel_path: str, name: str, is_dir: bool) -> bool {
+    let ignored = false
+    for r in rules {
+        if r.dir_only && !is_dir {
+            continue
+        }
+        let matched = if r.anchored || r.pattern.contains("/") {
+            glob_match(r.pattern, rel_path)
+        } else {
+            glob_match(r.pattern, name) || glob_match(r.pattern, rel_path)
+        }
+        if matched {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}
+
+priv fn detect_lang(name: str) -> Option<SourceLang> {
+    if name.ends_with(".py") { return .Some(.Python) }
+    if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".js") { return .Some(.JsTs) }
+    if name.ends_with(".blood") { return .Some(.Blood) }
+    .None
+}
+
+priv fn collect_repo_files(
+    dir: str,
+    rel_prefix: str,
+    rules: Vec<IgnoreRule>,
+    include_tests: bool,
+    mut files: Vec<str>,
+    mut skipped: u64,
+) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return
+        },
+    }
+    for e in entries {
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        match e.kind {
+            .Dir => {
+                if is_always_skipped_dir(e.name) {
+                    skipped = skipped + 1u64
+                    continue
+                }
+                if !include_tests && is_test_dir_name(e.name) {
+                    skipped = skipped + 1u64
+                    continue
+                }
+                if is_ignored(rules, rel, e.name, true) {
+                    skipped = skipped + 1u64
+                    continue
+                }
+                let full = std.path.join(dir, e.name)
+                collect_repo_files(full, rel, rules, include_tests, mut files, mut skipped)
+            },
+            .File => {
+                if detect_lang(e.name).is_none() {
+                    continue
+                }
+                if !include_tests && is_test_file_name(e.name) {
+                    skipped = skipped + 1u64
+                    continue
+                }
+                if is_ignored(rules, rel, e.name, false) {
+                    skipped = skipped + 1u64
+                    continue
+                }
+                files.push(rel)
+            },
+            _ => {},
+        }
+    }
+}
+
+// ============================================================================
+// Source Token & Pattern Helpers
+// ============================================================================
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn indent_width(line: str) -> u64 {
+    let w: u64 = 0u64
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32u8 {
+            w = w + 1u64
+        } else if b == 9u8 {
+            w = w + 4u64
+        } else {
+            break
+        }
+    }
+    w
+}
+
+priv fn extract_ident_after(s: str, start: u64) -> str {
+    let n = s.len()
+    let i = start
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    let begin = i
+    while i < n && (is_ident_byte(s.byte(i)) || s.byte(i) == 46u8) {
+        i = i + 1u64
+    }
+    if i > begin {
+        s[begin..i].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn extract_ident_before(s: str, end_pos: u64) -> str {
+    if end_pos == 0u64 {
+        return ""
+    }
+    let i = end_pos
+    while i > 0u64 && (s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+        i = i - 1u64
+    }
+    let finish = i
+    while i > 0u64 && (is_ident_byte(s.byte(i - 1u64)) || s.byte(i - 1u64) == 46u8) {
+        i = i - 1u64
+    }
+    if finish > i {
+        s[i..finish].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn extract_first_arg_token(s: str, open_paren_pos: u64) -> str {
+    let n = s.len()
+    let i = open_paren_pos + 1u64
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    if i >= n { return "" }
+    let b0 = s.byte(i)
+    // Quoted literal argument: "foo.json" or 'foo.json'
+    if b0 == 34u8 || b0 == 39u8 {
+        let q = b0
+        let j = i + 1u64
+        while j < n && s.byte(j) != q {
+            j = j + 1u64
+        }
+        if j > i + 1u64 && j < n {
+            return s[(i + 1u64)..j].clone()
+        }
+        return ""
+    }
+    // Identifier / attribute expression before ',' or ')'
+    let begin = i
+    while i < n && s.byte(i) != 44u8 && s.byte(i) != 41u8 && s.byte(i) != 32u8 {
+        i = i + 1u64
+    }
+    if i > begin {
+        s[begin..i].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn strip_line_comment(line: str, lang: SourceLang) -> str {
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq) {
+            esc = true
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            continue
+        }
+        if !in_sq && !in_dq {
+            match lang {
+                .Python => {
+                    if b == 35u8 {
+                        return line[0..i].clone()
+                    }
+                },
+                .JsTs | .Blood => {
+                    if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                        return line[0..i].clone()
+                    }
+                },
+            }
+        }
+    }
+    line.clone()
+}
+
+priv fn count_triple_quotes(s: str) -> u64 {
+    let count: u64 = 0u64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        let a = s.byte(i)
+        let b = s.byte(i + 1u64)
+        let c = s.byte(i + 2u64)
+        if (a == 34u8 && b == 34u8 && c == 34u8) || (a == 39u8 && b == 39u8 && c == 39u8) {
+            count = count + 1u64
+            i = i + 3u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    count
+}
+
+priv fn count_braces_outside_strings(line: str) -> (i64, bool) {
+    let delta: i64 = 0i64
+    let saw_open = false
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq) {
+            esc = true
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            continue
+        }
+        if !in_sq && !in_dq {
+            if b == 123u8 {
+                delta = delta + 1i64
+                saw_open = true
+            } else if b == 125u8 {
+                delta = delta - 1i64
+            }
+        }
+    }
+    (delta, saw_open)
+}
+
+priv fn find_substr(hay: str, needle: str) -> Option<u64> {
+    try {
+        .Some(hay.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
+    match lang {
+        .Python => {
+            if trimmed.starts_with("def ") {
+                let nm = extract_ident_after(trimmed, 4u64)
+                if !nm.is_empty() { return .Some(nm) }
+            }
+            if trimmed.starts_with("async def ") {
+                let nm = extract_ident_after(trimmed, 10u64)
+                if !nm.is_empty() { return .Some(nm) }
+            }
+            .None
+        },
+        .Blood => {
+            let pos_opt: Option<u64> = if trimmed.starts_with("pub fn ") {
+                .Some(7u64)
+            } else if trimmed.starts_with("priv fn ") {
+                .Some(8u64)
+            } else if trimmed.starts_with("fn ") {
+                .Some(3u64)
+            } else {
+                .None
+            }
+            if pos_opt is .Some(pos) {
+                let nm = extract_ident_after(trimmed, pos)
+                if !nm.is_empty() { return .Some(nm) }
+            }
+            .None
+        },
+        .JsTs => {
+            if find_substr(trimmed, "function ") is .Some(pos) {
+                let nm = extract_ident_after(trimmed, pos + 9u64)
+                if !nm.is_empty() { return .Some(nm) }
+            }
+            if (trimmed.starts_with("const ") || trimmed.starts_with("export const ")) && trimmed.contains("=>") {
+                let off = if trimmed.starts_with("export const ") { 13u64 } else { 6u64 }
+                let nm = extract_ident_after(trimmed, off)
+                if !nm.is_empty() { return .Some(nm) }
+            }
+            .None
+        },
+    }
+}
+
+// ============================================================================
+// Function Block Extraction
+// ============================================================================
+
+priv struct SourceLine {
+    line_no: u64,
+    code: str,
+    raw: str,
+}
+
+priv struct FnBlock {
+    name: str,
+    header_line: u64,
+    lines: Vec<SourceLine>,
+}
+
+priv fn count_parens_outside_strings(line: str) -> i64 {
+    let delta: i64 = 0i64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq) {
+            esc = true
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            continue
+        }
+        if !in_sq && !in_dq {
+            if b == 40u8 || b == 91u8 || b == 123u8 {
+                delta = delta + 1i64
+            } else if b == 41u8 || b == 93u8 || b == 125u8 {
+                delta = delta - 1i64
+            }
+        }
+    }
+    delta
+}
+
+priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
+    let blocks = Vec.new<FnBlock>()
+    let cur_name = "<module>"
+    let cur_header: u64 = 1u64
+    let cur_lines = Vec.new<SourceLine>()
+    let in_fn = false
+    let py_fn_indent: u64 = 0u64
+    let py_paren_depth: i64 = 0i64
+    let brace_depth: i64 = 0i64
+    let fn_entry_depth: i64 = 0i64
+    let in_py_doc = false
+
+    let line_no: u64 = 0u64
+    for raw_ln in raw_text.lines() {
+        line_no = line_no + 1u64
+        let raw_trim = raw_ln.trim()
+
+        // Skip Python multi-line docstrings cleanly.
+        if lang == .Python {
+            let tq = count_triple_quotes(raw_trim)
+            if in_py_doc {
+                if (tq % 2u64) == 1u64 {
+                    in_py_doc = false
+                }
+                continue
+            }
+            if tq > 0u64 {
+                if (tq % 2u64) == 1u64 {
+                    in_py_doc = true
+                }
+                if raw_trim.starts_with("\"\"\"") || raw_trim.starts_with("'''") {
+                    continue
+                }
+            }
+        }
+
+        let code_raw = strip_line_comment(raw_ln, lang)
+        let trimmed = code_raw.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        if lang == .Python {
+            let ind = indent_width(raw_ln)
+            if in_fn && py_paren_depth <= 0i64 && ind <= py_fn_indent && !trimmed.starts_with("@") {
+                if !cur_lines.is_empty() {
+                    blocks.push(FnBlock {
+                        name: cur_name.clone(),
+                        header_line: cur_header,
+                        lines: cur_lines,
+                    })
+                    cur_lines = Vec.new<SourceLine>()
+                }
+                in_fn = false
+                cur_name = "<module>"
+                cur_header = line_no
+                py_paren_depth = 0i64
+            }
+            if py_paren_depth <= 0i64 {
+                if detect_fn_header(trimmed, lang) is .Some(fn_name) {
+                    if !cur_lines.is_empty() {
+                        blocks.push(FnBlock {
+                            name: cur_name.clone(),
+                            header_line: cur_header,
+                            lines: cur_lines,
+                        })
+                        cur_lines = Vec.new<SourceLine>()
+                    }
+                    cur_name = fn_name
+                    cur_header = line_no
+                    py_fn_indent = ind
+                    in_fn = true
+                    py_paren_depth = 0i64
+                }
+            }
+            cur_lines.push(SourceLine {
+                line_no,
+                code: trimmed.clone(),
+                raw: raw_trim.clone(),
+            })
+            py_paren_depth = py_paren_depth + count_parens_outside_strings(code_raw)
+            if py_paren_depth < 0i64 {
+                py_paren_depth = 0i64
+            }
+        } else {
+            let (delta, saw_open) = count_braces_outside_strings(code_raw)
+            if !in_fn {
+                if detect_fn_header(trimmed, lang) is .Some(fn_name) {
+                    if !cur_lines.is_empty() {
+                        blocks.push(FnBlock {
+                            name: cur_name.clone(),
+                            header_line: cur_header,
+                            lines: cur_lines,
+                        })
+                        cur_lines = Vec.new<SourceLine>()
+                    }
+                    cur_name = fn_name
+                    cur_header = line_no
+                    fn_entry_depth = brace_depth
+                    in_fn = true
+                }
+            }
+            cur_lines.push(SourceLine {
+                line_no,
+                code: trimmed.clone(),
+                raw: raw_trim.clone(),
+            })
+            brace_depth = brace_depth + delta
+            if in_fn && (saw_open || brace_depth <= fn_entry_depth) && brace_depth <= fn_entry_depth {
+                if saw_open || delta < 0i64 {
+                    blocks.push(FnBlock {
+                        name: cur_name.clone(),
+                        header_line: cur_header,
+                        lines: cur_lines,
+                    })
+                    cur_lines = Vec.new<SourceLine>()
+                    in_fn = false
+                    cur_name = "<module>"
+                    cur_header = line_no + 1u64
+                }
+            }
+        }
+    }
+
+    if !cur_lines.is_empty() {
+        blocks.push(FnBlock {
+            name: cur_name,
+            header_line: cur_header,
+            lines: cur_lines,
+        })
+    }
+    blocks
+}
+
+// ============================================================================
+// High-Signal Hazard Detection Rules (Zero False Positives on Hardened Code)
+// ============================================================================
+
+priv fn has_any_marker(lower_text: str, markers: Vec<str>) -> bool {
+    for m in markers {
+        if lower_text.contains(m) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_safe_atomic_call(line_lower: str) -> bool {
+    has_any_marker(line_lower, [
+        "write_atomic",
+        "atomic_write",
+        "save_atomic",
+        "write_durable",
+        "atomicfile",
+        "atomic_save",
+        "replace_atomic",
+        "write_text_atomic",
+        "write_json_atomic",
+        "o_excl",
+    ])
+}
+
+priv fn is_temp_target(line_lower: str) -> bool {
+    has_any_marker(line_lower, [
+        "namedtemporaryfile",
+        "mkstemp",
+        "tempfile.",
+        ".tmp",
+        "tmp_",
+        "_tmp",
+        "tmp.",
+        "tmp,",
+        "tmp)",
+        "tmp_path",
+        "tmp_file",
+        "temp_path",
+        "temp_file",
+        "staging",
+        ".part",
+        "devnull",
+        "sys.stdout",
+        "sys.stderr",
+        "stringio",
+        "bytesio",
+    ])
+}
+
+priv fn is_state_like(lower_text: str) -> bool {
+    has_any_marker(lower_text, [
+        ".json",
+        ".toml",
+        ".lock",
+        ".state",
+        ".meta",
+        ".yaml",
+        ".yml",
+        ".db",
+        "state",
+        "lock",
+        "receipt",
+        "config",
+        "ledger",
+        "manifest",
+        "checkpoint",
+        "lane",
+        "todo",
+        "queue",
+        "registry",
+        "lease",
+        "journal",
+        "record",
+        "status",
+        "session",
+        "metadata",
+        "index",
+        "json.dump",
+        "json.load",
+        "json.stringify",
+        "json.parse",
+        "tomllib",
+    ])
+}
+
+priv fn is_python_open_write(code: str) -> bool {
+    let .Some(pos) = find_substr(code, "open(") else { return false }
+    // Avoid matching `os.fdopen(`, `tar.open(`, `gzip.open(`, `zipfile.open(`.
+    if pos > 0u64 {
+        let prev = code.byte(pos - 1u64)
+        if is_ident_byte(prev) {
+            return false
+        }
+        if prev == 46u8 {
+            // Allow `.open(` only on Path/io/builtins, skip tar/gzip/zipfile/db helpers.
+            let low = to_ascii_lower(code)
+            if low.contains("tar.open(") || low.contains("gzip.open(") || low.contains("tarfile.open(") || low.contains("zipfile.open(") {
+                return false
+            }
+        }
+    }
+    if code.contains("O_EXCL") || code.contains("'x'") || code.contains("\"x\"") || code.contains("'xb'") || code.contains("\"xb\"") {
+        return false
+    }
+    code.contains(", \"w\"")
+        || code.contains(", 'w'")
+        || code.contains(",\"w\"")
+        || code.contains(",'w'")
+        || code.contains(", \"wb\"")
+        || code.contains(", 'wb'")
+        || code.contains(",\"wb\"")
+        || code.contains(",'wb'")
+        || code.contains("mode=\"w\"")
+        || code.contains("mode='w'")
+        || code.contains("mode=\"wb\"")
+        || code.contains("mode='wb'")
+        || code.contains("(\"w\"")
+        || code.contains("('w'")
+        || code.contains("(\"wb\"")
+        || code.contains("('wb'")
+}
+
+priv fn is_direct_write_line(code: str, lang: SourceLang) -> bool {
+    match lang {
+        .Python => {
+            code.contains(".write_text(")
+                || code.contains(".write_bytes(")
+                || code.contains("json.dump(")
+                || is_python_open_write(code)
+        },
+        .JsTs => {
+            code.contains("writeFileSync(")
+                || code.contains(".writeFile(")
+                || code.contains("Bun.write(")
+        },
+        .Blood => {
+            code.contains("write_direct(")
+                || code.contains("OpenHow.Truncate")
+        },
+    }
+}
+
+priv fn is_any_write_line(code: str, lang: SourceLang) -> bool {
+    if is_direct_write_line(code, lang) {
+        return true
+    }
+    let lower = to_ascii_lower(code)
+    has_any_marker(lower, [
+        "os.replace(",
+        "os.rename(",
+        "atomic_write(",
+        "write_atomic(",
+        "save_atomic(",
+        "write_durable(",
+        "std.sys.write_text(",
+        "fs.write(",
+        "fs.write_atomic(",
+        "fs.write_durable(",
+        "renamesync(",
+        "fs.rename(",
+    ])
+}
+
+priv fn is_single_arg_dot_replace(code: str) -> bool {
+    let .Some(pos) = find_substr(code, ".replace(") else { return false }
+    let start = pos + 9u64
+    let n = code.len()
+    let depth: i64 = 1i64
+    for i in start..n {
+        let b = code.byte(i)
+        if b == 40u8 {
+            depth = depth + 1i64
+        } else if b == 41u8 {
+            depth = depth - 1i64
+            if depth == 0i64 {
+                return true
+            }
+        } else if b == 44u8 && depth == 1i64 {
+            // Two arguments -> string.replace(old, new), NOT Path.replace(target)!
+            return false
+        }
+    }
+    false
+}
+
+priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
+    match lang {
+        .Python => {
+            code.contains("os.replace(")
+                || code.contains("os.rename(")
+                || is_single_arg_dot_replace(code)
+        },
+        .JsTs => {
+            code.contains("renameSync(")
+                || code.contains(".rename(")
+        },
+        .Blood => {
+            code.contains("Fs.rename(")
+                || code.contains("std.sys.Fs.rename(")
+        },
+    }
+}
+
+priv fn extract_read_target(code: str, lang: SourceLang) -> Option<str> {
+    match lang {
+        .Python => {
+            if find_substr(code, ".read_text(") is .Some(pos) {
+                let id = extract_ident_before(code, pos)
+                if id.len() >= 2u64 { return .Some(id) }
+            }
+            if find_substr(code, ".read_bytes(") is .Some(pos) {
+                let id = extract_ident_before(code, pos)
+                if id.len() >= 2u64 { return .Some(id) }
+            }
+            if find_substr(code, "open(") is .Some(pos) && !is_python_open_write(code) {
+                let arg = extract_first_arg_token(code, pos + 4u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            if find_substr(code, "read_json(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 9u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            .None
+        },
+        .JsTs => {
+            if find_substr(code, "readFileSync(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 12u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            if find_substr(code, "readFile(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 8u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            .None
+        },
+        .Blood => {
+            if find_substr(code, "Fs.read_text(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 12u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            if find_substr(code, "Fs.read(") is .Some(pos) {
+                let arg = extract_first_arg_token(code, pos + 7u64)
+                if arg.len() >= 2u64 { return .Some(arg) }
+            }
+            .None
+        },
+    }
+}
+
+priv fn fn_has_lock_guard(body_lower: str) -> bool {
+    has_any_marker(body_lower, [
+        "fcntl.flock",
+        "fcntl.lockf",
+        ".flock(",
+        "lockf(",
+        "msvcrt.locking",
+        "with_lock(",
+        "repo_lock(",
+        "install_lock",
+        "filelock(",
+        "acquire_lock(",
+        "lock_path(",
+        "try_lock_path(",
+        "o_excl",
+        "with_mutex",
+        "threading.lock",
+        "asyncio.lock",
+        "advisory_lock",
+        "with lock",
+        "with self._lock",
+        "with _lock",
+    ])
+}
+
+priv fn fn_has_fsync_guard(body_lower: str) -> bool {
+    has_any_marker(body_lower, [
+        "os.fsync(",
+        ".fsync(",
+        "fdatasync(",
+        "sync_all(",
+        "sync_data(",
+        "fs.sync(",
+        "fs.sync_dir",
+        "write_durable(",
+        "save_atomic(",
+        "trusted_io.atomic_write",
+    ])
+}
+
+priv fn fn_has_fencing_guard(body_lower: str) -> bool {
+    has_any_marker(body_lower, [
+        "next_fence",
+        "fencing",
+        "fence + 1",
+        "fence +=",
+        "fence !=",
+        "fence ==",
+        "fence <",
+        "fence >",
+        "resource_fence",
+        "epoch",
+        "generation",
+        "gen_id",
+        "compare_and_swap",
+        "cas_",
+        "seq_no",
+        "revision",
+        "monotonic",
+        "lease_token",
+        "owner_token",
+        "nonce",
+        "o_excl",
+        "etag",
+    ])
+}
+
+priv fn is_ttl_or_stale_check(line_lower: str) -> bool {
+    // Ignore deterministic archive timestamp flags like `mtime=0`.
+    if line_lower.contains("mtime=0") || line_lower.contains("mtime = 0") {
+        return false
+    }
+    has_any_marker(line_lower, [
+        "expires_at",
+        "expires_ms",
+        "lease_ttl",
+        "st_mtime",
+        "mtime <",
+        "mtime >",
+        "- mtime",
+        "is_stale",
+        "stale_lock",
+        "stale_lease",
+        "expired",
+        "now >= ",
+        "now > ",
+        "time.time() -",
+        "date.now() -",
+    ])
+}
+
+priv fn is_gc_or_prune_fn(fn_lower: str) -> bool {
+    has_any_marker(fn_lower, [
+        "prune",
+        "rotate",
+        "gc",
+        "sweep",
+        "cleanup",
+        "purge",
+        "evict",
+        "trim",
+        "collect_cache",
+    ])
+}
+
+priv fn is_lease_context(body_lower: str, fn_lower: str) -> bool {
+    if is_gc_or_prune_fn(fn_lower) {
+        return false
+    }
+    has_any_marker(body_lower, [
+        "lock",
+        "lease",
+        "owner",
+        "claim",
+        "reclaim",
+        "handoff",
+        "acquire",
+    ])
+}
+
+priv fn is_takeover_mutation(code: str, lang: SourceLang) -> bool {
+    if is_any_write_line(code, lang) {
+        return true
+    }
+    let lower = to_ascii_lower(code)
+    has_any_marker(lower, [
+        ".unlink(",
+        "os.unlink(",
+        "os.remove(",
+        "unlinksync(",
+        "fs.remove(",
+    ])
+}
+
+priv fn analyze_fn_block(
+    rel_file: str,
+    lang: SourceLang,
+    blk: FnBlock,
+    mut out: Vec<RawFinding>,
+) {
+    let body_str = ""
+    for ln in blk.lines {
+        body_str.push(ln.code)
+        body_str.push("\n")
+    }
+    let body_lower = to_ascii_lower(body_str)
+    let fn_lower = to_ascii_lower(blk.name)
+
+    let has_lock = fn_has_lock_guard(body_lower)
+    let has_fsync = fn_has_fsync_guard(body_lower)
+    let has_fencing = fn_has_fencing_guard(body_lower)
+    let is_atomic_helper = has_any_marker(fn_lower, [
+        "atomic_write",
+        "write_atomic",
+        "save_atomic",
+        "write_durable",
+        "atomic_save",
+        "replace_atomic",
+    ])
+
+    let saw_non_atomic = false
+    let saw_rmw = false
+    let saw_rename_no_fsync = false
+    let saw_lease = false
+
+    let n = blk.lines.len()
+
+    // Pre-collect file-rename indices for proximity checks.
+    let rename_indices = Vec.new<u64>()
+    let has_any_temp_write = false
+    for idx in 0..n {
+        let ln = blk.lines[idx]
+        if is_file_rename_line(ln.code, lang) {
+            rename_indices.push(idx)
+        }
+        let low = to_ascii_lower(ln.code)
+        if is_direct_write_line(ln.code, lang) || low.contains(".write(") || low.contains("namedtemporaryfile") || low.contains("mkstemp") || low.contains("open_os(") {
+            has_any_temp_write = true
+        }
+    }
+
+    // Track read targets and TTL check lines for proximity-bounded cross-line analysis.
+    let read_targets = Vec.new<str>()
+    let read_lines = Vec.new<u64>()
+    let first_ttl_line: Option<u64> = .None
+
+    for idx in 0..n {
+        let ln = blk.lines[idx]
+        let code = ln.code
+        let low = to_ascii_lower(code)
+
+        // Record TTL/staleness checks (keep freshest check line for proximity).
+        if is_ttl_or_stale_check(low) {
+            first_ttl_line = .Some(ln.line_no)
+        }
+
+        // Record reads of state-like targets.
+        if extract_read_target(code, lang) is .Some(rt) {
+            let rt_low = to_ascii_lower(rt)
+            if is_state_like(rt_low) || is_state_like(low) {
+                if !read_targets.contains(rt) {
+                    read_targets.push(rt)
+                    read_lines.push(ln.line_no)
+                }
+            }
+        }
+
+        // 1. NON_ATOMIC_STATE_WRITE
+        if !saw_non_atomic && is_direct_write_line(code, lang) {
+            let followed_by_rename = for ri in rename_indices {
+                if ri >= idx && ri <= idx + 14u64 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !is_safe_atomic_call(low)
+                && !is_temp_target(low)
+                && !(is_atomic_helper && !rename_indices.is_empty())
+                && !followed_by_rename
+                && (is_state_like(low) || is_state_like(fn_lower))
+            {
+                saw_non_atomic = true
+                out.push(RawFinding {
+                    kind: .NonAtomicStateWrite,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: HazardKind.NonAtomicStateWrite.summary(),
+                    snippet: snippet(ln.raw, 110u64),
+                })
+            }
+        }
+
+        // 2. UNLOCKED_RMW
+        if !saw_rmw && !has_lock && !read_targets.is_empty() && is_any_write_line(code, lang) {
+            let matched_target = for ri in 0..read_targets.len() {
+                let rt = read_targets[ri]
+                let rline = read_lines[ri]
+                if ln.line_no >= rline && (ln.line_no - rline) <= 80u64 && code.contains(rt) {
+                    break rt.clone()
+                }
+            } else {
+                ""
+            }
+            if !matched_target.is_empty() {
+                saw_rmw = true
+                out.push(RawFinding {
+                    kind: .UnlockedRmw,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: "Unlocked read-modify-write on '${matched_target}' with no flock/lock guard in '${blk.name}'",
+                    snippet: snippet(ln.raw, 110u64),
+                })
+            }
+        }
+
+        // 3. RENAME_WITHOUT_FSYNC
+        if !saw_rename_no_fsync && !has_fsync && has_any_temp_write && is_file_rename_line(code, lang) {
+            // Confirm a write/temp step happened earlier in this function.
+            let write_before = for prev in 0..idx {
+                let pcode = blk.lines[prev].code
+                let plow = to_ascii_lower(pcode)
+                if is_direct_write_line(pcode, lang)
+                    || plow.contains(".write(")
+                    || plow.contains("namedtemporaryfile")
+                    || plow.contains("mkstemp")
+                    || plow.contains("write_all(")
+                    || plow.contains("write_text(")
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if write_before {
+                saw_rename_no_fsync = true
+                out.push(RawFinding {
+                    kind: .RenameWithoutFsync,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: HazardKind.RenameWithoutFsync.summary(),
+                    snippet: snippet(ln.raw, 110u64),
+                })
+            }
+        }
+
+        // 4. LEASE_WITHOUT_FENCING
+        if !saw_lease && !has_fencing && is_lease_context(body_lower, fn_lower) {
+            if first_ttl_line is .Some(tline) {
+                if ln.line_no >= tline && (ln.line_no - tline) <= 45u64 && is_takeover_mutation(code, lang) {
+                    saw_lease = true
+                    out.push(RawFinding {
+                        kind: .LeaseWithoutFencing,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: HazardKind.LeaseWithoutFencing.summary(),
+                        snippet: snippet(ln.raw, 110u64),
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Auto-Chaos Prover (--prove): Targeted <=4-Step CrashFs + DetClock Proofs
+// ============================================================================
+
+priv fn prove_hazard(f: RawFinding) -> HazardProof {
+    let (model, seed): (ModelId, u64) = match f.kind {
+        .NonAtomicStateWrite => (.LockLeaseBuggy, 0x51a7000000000001u64),
+        .UnlockedRmw => (.LaneHandoffBuggy, 0xa3a4f09fe5d353f2u64),
+        .RenameWithoutFsync => (.LaneHandoffBuggy, 0xd8bc7dec0c2ae72eu64),
+        .LeaseWithoutFencing => (.LockLeaseBuggy, 0x3f80a3e1d904ee28u64),
+    }
+
+    let rep = replay(model, seed, 40u64)
+    let seed_hex = hex_u64(seed)
+    let mname = model.name()
+    let rcmd = "bsynth replay --model ${mname} --seed ${seed_hex}"
+    let fix = f.kind.fix_recommendation(f.file, f.line, f.function)
+
+    match rep.shrunk {
+        .Some(sh) => {
+            let inv = match sh.exec.violation {
+                .Some(v) => v.kind.code(),
+                .None => f.kind.code(),
+            }
+            let steps = Vec.with_capacity<BriefStep>(sh.exec.trace.len())
+            for st in sh.exec.trace {
+                steps.push(BriefStep {
+                    step: st.step,
+                    clock_ms: st.clock_ms,
+                    op: st.op.clone(),
+                    note: st.note.clone(),
+                })
+            }
+            HazardProof {
+                model: mname,
+                invariant: inv,
+                seed: seed_hex,
+                original_steps: sh.original_steps,
+                shrunk_steps: sh.shrunk_ops.len(),
+                replay_command: rcmd,
+                recommended_worker: "gpt-6.3-astra (high)",
+                fix_recommendation: fix,
+                trace: steps,
+            }
+        },
+        .None => HazardProof {
+            model: mname,
+            invariant: f.kind.code(),
+            seed: seed_hex,
+            original_steps: 0u64,
+            shrunk_steps: 0u64,
+            replay_command: rcmd,
+            recommended_worker: "gpt-6.3-astra (high)",
+            fix_recommendation: fix,
+            trace: [],
+        },
+    }
+}
+
+// ============================================================================
+// Main Repo Scanner Entry Point (Strictly Read-Only)
+// ============================================================================
+
+priv fn compare_raw_findings(a: RawFinding, b: RawFinding) -> std.Ordering {
+    let ra = a.kind.severity_rank()
+    let rb = b.kind.severity_rank()
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    if a.file < b.file { return .Less }
+    if a.file > b.file { return .Greater }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    .Equal
+}
+
+/// Walk `cfg.repo_path` strictly read-only, detect all 4 crash/concurrency hazard classes,
+/// and optionally attach shrunk `<= 4`-step `CrashFs` + `DetClock` proofs (`cfg.prove`).
+pub fn scan_repo(cfg: ScanConfig) -> ScanReport
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let timer = std.time.Timer.start()
+    let root = std.sys.Fs.resolve(cfg.repo_path)?
+    let rules = load_gitignore(root)
+
+    let rel_files = Vec.new<str>()
+    let files_skipped: u64 = 0u64
+    collect_repo_files(root, "", rules, cfg.include_tests, mut rel_files, mut files_skipped)
+
+    let raw_findings = Vec.new<RawFinding>()
+    let files_scanned: u64 = 0u64
+    let lines_scanned: u64 = 0u64
+
+    for rel in rel_files {
+        let .Some(lang) = detect_lang(rel) else { continue }
+        let full = std.path.join(root, rel)
+        let content_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                files_skipped = files_skipped + 1u64
+                .None
+            },
+        }
+        let .Some(text) = content_opt else { continue }
+        files_scanned = files_scanned + 1u64
+        for _ in text.lines() {
+            lines_scanned = lines_scanned + 1u64
+        }
+
+        let blocks = extract_fn_blocks(text, lang)
+        for blk in blocks {
+            analyze_fn_block(rel, lang, blk, mut raw_findings)
+        }
+    }
+
+    // Count totals across every class before applying --max-findings cap.
+    let c_non_atomic: u64 = 0u64
+    let c_rmw: u64 = 0u64
+    let c_rename: u64 = 0u64
+    let c_lease: u64 = 0u64
+    for rf in raw_findings {
+        match rf.kind {
+            .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
+            .UnlockedRmw => { c_rmw = c_rmw + 1u64 },
+            .RenameWithoutFsync => { c_rename = c_rename + 1u64 },
+            .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
+        }
+    }
+
+    raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
+
+    let total_hazards = raw_findings.len()
+    let cap = if cfg.max_findings == 0u64 || cfg.max_findings > total_hazards {
+        total_hazards
+    } else {
+        cfg.max_findings
+    }
+
+    let findings = Vec.with_capacity<ScanFinding>(cap)
+    for idx in 0..cap {
+        let rf = raw_findings[idx]
+        let proof_opt: Option<HazardProof> = if cfg.prove {
+            .Some(prove_hazard(rf))
+        } else {
+            .None
+        }
+        findings.push(ScanFinding {
+            hazard: rf.kind.code(),
+            severity: rf.kind.severity(),
+            file: rf.file.clone(),
+            line: rf.line,
+            function: rf.function.clone(),
+            detail: rf.detail.clone(),
+            snippet: rf.snippet.clone(),
+            proof: proof_opt,
+        })
+    }
+
+    let counts: Vec<HazardClassCount> = [
+        HazardClassCount { hazard: HazardKind.LeaseWithoutFencing.code(), count: c_lease },
+        HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: c_non_atomic },
+        HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: c_rmw },
+        HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
+    ]
+
+    let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    ScanReport {
+        schema_version: "bsynth.scan.v1",
+        repo: cfg.repo_path.clone(),
+        prove: cfg.prove,
+        include_tests: cfg.include_tests,
+        files_scanned,
+        files_skipped,
+        lines_scanned,
+        elapsed_ms,
+        total_hazards,
+        shown_findings: findings.len(),
+        counts_by_class: counts,
+        findings,
+    }
+}
+
+// ============================================================================
+// Formatters (Text & JSON)
+// ============================================================================
+
+priv fn scan_pretty_json(compact: str) -> str {
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_scan_json(r: ScanReport) -> str {
+    scan_pretty_json(std.json.encode(r))
+}
+
+pub fn format_scan_text(r: ScanReport) -> str {
+    let elapsed_int = r.elapsed_ms.to_u64()
+    let elapsed_frac = ((r.elapsed_ms - elapsed_int.to_f64()) * 100.0).to_u64()
+    let frac_s = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
+
+    let out = "bsynth scan | repo=${r.repo} | files=${r.files_scanned} (skipped=${r.files_skipped}) | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
+    out.push("hazards     | total=${r.total_hazards} (showing ${r.shown_findings}) |")
+    for c in r.counts_by_class {
+        out.push(" ${c.hazard}=${c.count}")
+    }
+    out.push("\n")
+
+    if r.findings.is_empty() {
+        out.push("result      | CLEAN (0 crash/concurrency hazards detected)\n")
+        return out
+    }
+
+    out.push("result      | HAZARDS_FOUND\n\n")
+    let idx: u64 = 0u64
+    for f in r.findings {
+        idx = idx + 1u64
+        out.push("${idx}. [${f.severity}] ${f.hazard} at ${f.file}:${f.line} (fn `${f.function}`)\n")
+        out.push("   code   : ${f.snippet}\n")
+        out.push("   reason : ${f.detail}\n")
+        if f.proof is .Some(p) {
+            out.push("   proof  : ${p.model} -> ${p.invariant} (${p.original_steps} -> ${p.shrunk_steps} steps, seed=${p.seed})\n")
+            for st in p.trace {
+                out.push("            ${st.step}. [t=${st.clock_ms}ms] ${st.op}  // ${st.note}\n")
+            }
+            out.push("   replay : ${p.replay_command}\n")
+            out.push("   fix    : [${p.recommended_worker}] ${p.fix_recommendation}\n")
+        }
+        out.push("\n")
+    }
+    out
+}

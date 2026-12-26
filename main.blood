@@ -6,7 +6,7 @@ pub fn version() -> str {
 
 priv fn usage_text() -> str {
     let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt   --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief  --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth models [--json]\n  bsynth --version | --help\n"
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt   --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief  --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan   --repo PATH [--prove] [--max-findings N] [--include-tests] [--json]\n  bsynth models [--json]\n  bsynth --version | --help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -539,6 +539,94 @@ priv fn cmd_target(args: Vec<str>) -> u8
     }
 }
 
+priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let repo_opt: Option<str> = .None
+    let prove = false
+    let max_findings: u64 = 50u64
+    let include_tests = false
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" || a == "-r" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: ${a} requires a directory path")
+                return 2u8
+            }
+            repo_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--max-findings" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --max-findings requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --max-findings '${args[i + 1u64]}'")
+                return 2u8
+            }
+            max_findings = v
+            i = i + 2u64
+        } else if a == "--prove" {
+            prove = true
+            i = i + 1u64
+        } else if a == "--include-tests" {
+            include_tests = true
+            i = i + 1u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth scan`")
+            return 2u8
+        }
+    }
+
+    let .Some(repo_path) = repo_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth scan` requires --repo PATH")
+        return 2u8
+    }
+
+    let exists = try {
+        std.sys.Fs.exists(repo_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        std.sys.Stdio.eprintln("error: repo path '${repo_path}' does not exist")
+        return 2u8
+    }
+
+    let report = try {
+        scan_repo(ScanConfig {
+            repo_path,
+            prove,
+            max_findings,
+            include_tests,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: scan I/O failure (${kind.message()}): ${path}")
+            return 1u8
+        },
+    }
+
+    let out = if as_json {
+        format_scan_json(report)
+    } else {
+        format_scan_text(report)
+    }
+    let io_rc = write_line(out)
+    if io_rc != 0u8 {
+        return io_rc
+    }
+    if report.total_hazards > 0u64 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
 pub fn run_cli(args: Vec<str>) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
@@ -568,6 +656,9 @@ pub fn run_cli(args: Vec<str>) -> u8
     }
     if sub == "target" {
         return cmd_target(args)
+    }
+    if sub == "scan" {
+        return cmd_scan(args)
     }
     std.sys.Stdio.eprintln("error: unknown subcommand '${sub}' (run `bsynth --help`)")
     2u8

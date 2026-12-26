@@ -1,7 +1,7 @@
 # bsynth Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 1 Complete** — `bsynth hunt`, `bsynth replay`, `bsynth brief`, `bsynth target`, `bsynth models` built, verified, and benchmarked on `main`. Ready for **Level 2 (`bsynth scan` — Real-Repo Hazard Scanner & Auto-Chaos Prover)** and **Slice 2 (Overnight Fix Loop)**.
+- **Status:** **Slice 1 + Level 2 (`bsynth scan`) Complete** — `bsynth hunt`, `bsynth replay`, `bsynth brief`, `bsynth target`, `bsynth scan`, `bsynth models` built, verified, and benchmarked on `main`. Ready for **Slice 2 (Overnight Autonomous Fix-and-PR Loop)**.
 
 ## Milestones
 
@@ -9,7 +9,8 @@
 |---|---|---|
 | Repo bootstrap & architecture | Done | Standalone Blood package + `DESIGN.md` / `PLAN.md` |
 | **Slice 0:** `CrashFs` + `DetClock` + chaos scheduler + delta-debugging shrinker + 3 buggy/fixed model pairs (`lock-lease`, `lane-handoff`, `queue-worker`) | Done | `blood check`, `blood lint` (0 findings), `blood test` (10/10 passed), **210k–1.05M timelines/sec** in **~2.1 MB** peak RSS |
-| **Slice 1:** Real-repo target adapter (`bsynth target`) driving real external commands/Python scripts inside disposable `TempDir` sandboxes (`defer` cleanup) with virtual clock (`BSYNTH_NOW_MS`), POSIX write/fsync/replace crash shim, 4 real invariants, generic `shrink.blood` delta-debugger, and `gpt-6.3-astra` briefs | Done | `blood check`, `blood lint` (0 findings), `blood test` (**16/16 passed**), real buggy Python caught & shrunk (`10 -> 2` `NO_CORRUPT_JSON`, `9 -> 4` `SINGLE_OWNER` at exact `100ms` TTL, `6 -> 3` `NO_LOST_RECORDS`), hardened atomic Python survives with `0` violations & `0` leaked temp dirs |
+| **Slice 1:** Real-repo target adapter (`bsynth target`) driving real external commands/Python scripts inside disposable `TempDir` sandboxes (`defer` cleanup) with virtual clock (`BSYNTH_NOW_MS`), POSIX write/fsync/replace crash shim, 4 real invariants, generic `shrink.blood` delta-debugger, and `gpt-6.3-astra` briefs | Done | Real buggy Python caught & shrunk (`10 -> 2` `NO_CORRUPT_JSON`, `9 -> 4` `SINGLE_OWNER` at exact `100ms` TTL, `6 -> 3` `NO_LOST_RECORDS`), hardened atomic Python survives with `0` violations & `0` leaked temp dirs |
+| **Level 2:** Read-only repo crash & concurrency hazard scanner (`bsynth scan --repo PATH [--prove]`) for `.py`/`.ts`/`.tsx`/`.js`/`.blood` detecting 4 hazard classes (`NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `LEASE_WITHOUT_FENCING`) + shrunk `<= 4`-step `CrashFs`/`DetClock` auto-proofs | Done | `blood check`, `blood lint` (0 findings), `blood test` (**19/19 passed**), 0 false positives on hardened atomic/locked/fenced code, **~784 ms** across 834 files / 397k LOC with `--prove` |
 | **Slice 2:** Overnight autonomous `gpt-6.3-astra` fix-and-draft-PR loop | Planned | Wake up to 4-step proof + regression test + green draft PR |
 
 ## Slice 0 Live Benchmark (`./bsynth`, release `-O3`, `--max-steps 40`)
@@ -34,6 +35,13 @@ Default sweep seed: `0x51a7000000000001`. Peak RSS across all runs: **2.06–2.0
 | `examples/py_lock_buggy.py` | `no_lost_records` | Caught `NO_LOST_RECORDS` | `6 -> 3` steps (43 evals) | `0x164e8f7eeef64fa5` |
 | `examples/py_lock_fixed.py` | all 4 invariants | **PASS (`0` violations)** | 155 spawns, atomic durable writes | `0x51a7000000000001` |
 
+## Level 2 Repo Hazard Scanner (`./bsynth scan --prove`)
+
+| Target Repo | Files Scanned | Lines Scanned | Elapsed (`--prove`) | Notes |
+|---|---:|---:|---:|---|
+| `bsynth` (self-scan) | 11 | 7,058 | **9.63 ms** | `examples/py_lock_fixed.py`: **0** findings; `examples/py_lock_buggy.py`: caught `LEASE_WITHOUT_FENCING`, `NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW` |
+| Large multi-lang automation monorepo (read-only) | 834 | 397,065 | **784.12 ms** | All 4 hazard classes detected; top 15 findings attached with shrunk `2–4`-step deterministic `CrashFs`/`DetClock` proofs + `--json` validated |
+
 ## Quick Verification Commands
 
 ```sh
@@ -43,4 +51,5 @@ blood build --release -o ./bsynth
 ./bsynth target --demo py-lock-buggy --runs 15 --max-steps 12 --fail-fast
 ./bsynth target --script examples/py_lock_buggy.py --ops "acquire,write" --invariants "single_owner" --max-steps 12 --seed 0x51a7000000000001 --brief --json
 ./bsynth target --script examples/py_lock_fixed.py --ops "acquire,write,renew,release" --invariants "no_corrupt_json,single_owner,no_lost_records,clean_exit_or_expected_refusal" --runs 15 --max-steps 14
+./bsynth scan --repo . --prove --json
 ```

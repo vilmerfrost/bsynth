@@ -1,0 +1,201 @@
+namespace bsynth
+
+test "scan_clean_hardened_code_produces_zero_false_positives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-clean-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let py_clean = "import fcntl, json, os, time\n"
+        py_clean.push("from pathlib import Path\n\n")
+        py_clean.push("# Comment mentioning lock_path.write_text() must be ignored\n")
+        py_clean.push("def atomic_save_json(path: Path, payload: dict) -> None:\n")
+        py_clean.push("    \"\"\"Docstring mentioning state_path.write_text() and os.replace()\"\"\"\n")
+        py_clean.push("    tmp = path.parent / f'.{path.name}.tmp.{os.getpid()}'\n")
+        py_clean.push("    with open(tmp, 'w', encoding='utf-8') as f:\n")
+        py_clean.push("        f.write(json.dumps(payload))\n")
+        py_clean.push("        f.flush()\n")
+        py_clean.push("        os.fsync(f.fileno())\n")
+        py_clean.push("    os.replace(tmp, path)\n\n")
+        py_clean.push("def update_state_locked(state_path: Path, lock_path: Path, worker: str) -> None:\n")
+        py_clean.push("    with open(lock_path, 'a+') as lf:\n")
+        py_clean.push("        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n")
+        py_clean.push("        data = json.loads(state_path.read_text(encoding='utf-8'))\n")
+        py_clean.push("        data['worker'] = worker.replace('-', '_')\n")
+        py_clean.push("        atomic_save_json(state_path, data)\n\n")
+        py_clean.push("def reclaim_lease_fenced(lock_path: Path, now_ms: int, worker: str) -> None:\n")
+        py_clean.push("    lock = json.loads(lock_path.read_text(encoding='utf-8'))\n")
+        py_clean.push("    if now_ms >= lock['expires_ms']:\n")
+        py_clean.push("        next_fence = lock['fence'] + 1\n")
+        py_clean.push("        if next_fence > lock['fence']:\n")
+        py_clean.push("            atomic_save_json(lock_path, {'owner': worker, 'expires_ms': now_ms + 100, 'fence': next_fence})\n")
+
+        let ts_clean = "import fs from 'node:fs'\n"
+        ts_clean.push("export function saveStateAtomic(statePath: string, data: object): void {\n")
+        ts_clean.push("  const tmpPath = statePath + '.tmp'\n")
+        ts_clean.push("  const fd = fs.openSync(tmpPath, 'w')\n")
+        ts_clean.push("  fs.writeSync(fd, JSON.stringify(data))\n")
+        ts_clean.push("  fs.fsyncSync(fd)\n")
+        ts_clean.push("  fs.closeSync(fd)\n")
+        ts_clean.push("  fs.renameSync(tmpPath, statePath)\n")
+        ts_clean.push("}\n")
+
+        let blood_clean = "namespace clean\n"
+        blood_clean.push("pub fn save_config(cfg_path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {\n")
+        blood_clean.push("    std.sys.Fs.with_lock(cfg_path, .Exclusive) { =>\n")
+        blood_clean.push("        let cur = std.sys.Fs.read_text(cfg_path)?\n")
+        blood_clean.push("        std.sys.write_text(cfg_path, cur)?\n")
+        blood_clean.push("    }?\n")
+        blood_clean.push("}\n")
+
+        std.sys.write_text(dir.join("hardened.py")?, py_clean)?
+        std.sys.write_text(dir.join("hardened.ts")?, ts_clean)?
+        std.sys.write_text(dir.join("hardened.blood")?, blood_clean)?
+
+        let report = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        assert report.files_scanned == 3u64
+        assert report.total_hazards == 0u64
+        assert report.findings.is_empty()
+    }
+}
+
+test "scan_catches_all_four_hazard_classes_with_exact_file_line_fn_and_proves_le_4_steps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-buggy-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. Python file containing all 4 distinct hazard classes in named functions.
+        let py_buggy = "import json, os, time\n"                     // line 1
+        py_buggy.push("from pathlib import Path\n\n")                // line 2-3
+        py_buggy.push("def write_receipt_direct(receipt_path: Path, data: dict) -> None:\n") // line 4
+        py_buggy.push("    receipt_path.write_text(json.dumps(data))\n\n")                   // line 5: NON_ATOMIC_STATE_WRITE
+        py_buggy.push("def increment_ledger_unlocked(ledger_path: Path) -> None:\n")         // line 7
+        py_buggy.push("    obj = json.loads(ledger_path.read_text())\n")                     // line 8
+        py_buggy.push("    obj['n'] = obj.get('n', 0) + 1\n")                                // line 9
+        py_buggy.push("    atomic_write(ledger_path, json.dumps(obj))\n\n")                  // line 10: UNLOCKED_RMW
+        py_buggy.push("def replace_without_fsync(state_path: Path, text: str) -> None:\n")   // line 12
+        py_buggy.push("    tmp_path = state_path.with_suffix('.tmp')\n")                     // line 13
+        py_buggy.push("    tmp_path.write_text(text)\n")                                     // line 14
+        py_buggy.push("    os.replace(tmp_path, state_path)\n\n")                            // line 15: RENAME_WITHOUT_FSYNC
+        py_buggy.push("def reclaim_stale_lock(lock_path: Path, worker: str) -> None:\n")     // line 17
+        py_buggy.push("    if time.time() - lock_path.stat().st_mtime > 30:\n")              // line 18
+        py_buggy.push("        lock_path.unlink()\n")                                        // line 19: LEASE_WITHOUT_FENCING
+
+        // 2. TypeScript file with NON_ATOMIC_STATE_WRITE.
+        let ts_buggy = "import fs from 'node:fs'\n"                  // line 1
+        ts_buggy.push("export function saveSessionState(stateFile: string, body: string): void {\n") // line 2
+        ts_buggy.push("  fs.writeFileSync(stateFile, body)\n")       // line 3: NON_ATOMIC_STATE_WRITE
+        ts_buggy.push("}\n")
+
+        std.sys.write_text(dir.join("hazards.py")?, py_buggy)?
+        std.sys.write_text(dir.join("session.ts")?, ts_buggy)?
+
+        let report = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        assert report.files_scanned == 2u64
+        assert report.total_hazards >= 5u64
+
+        let saw_non_atomic_py = false
+        let saw_non_atomic_ts = false
+        let saw_rmw = false
+        let saw_rename = false
+        let saw_lease = false
+
+        for f in report.findings {
+            // Every finding with --prove MUST carry a shrunk <=4-step CrashFs/DetClock proof + seed.
+            let .Some(p) = f.proof else {
+                assert false
+                return
+            }
+            assert p.shrunk_steps >= 1u64
+            assert p.shrunk_steps <= 4u64
+            assert p.trace.len() == p.shrunk_steps
+            assert p.seed.starts_with("0x")
+            assert p.replay_command.contains("bsynth replay")
+            assert p.recommended_worker.contains("gpt-6.3-astra")
+            assert p.fix_recommendation.contains(f.file)
+
+            if f.hazard == "NON_ATOMIC_STATE_WRITE" && f.file == "hazards.py" && f.line == 5u64 && f.function == "write_receipt_direct" {
+                saw_non_atomic_py = true
+            }
+            if f.hazard == "NON_ATOMIC_STATE_WRITE" && f.file == "session.ts" && f.line == 3u64 && f.function == "saveSessionState" {
+                saw_non_atomic_ts = true
+            }
+            if f.hazard == "UNLOCKED_RMW" && f.file == "hazards.py" && f.line == 10u64 && f.function == "increment_ledger_unlocked" {
+                saw_rmw = true
+            }
+            if f.hazard == "RENAME_WITHOUT_FSYNC" && f.file == "hazards.py" && f.line == 15u64 && f.function == "replace_without_fsync" {
+                saw_rename = true
+            }
+            if f.hazard == "LEASE_WITHOUT_FENCING" && f.file == "hazards.py" && f.line == 19u64 && f.function == "reclaim_stale_lock" {
+                saw_lease = true
+            }
+        }
+
+        assert saw_non_atomic_py
+        assert saw_non_atomic_ts
+        assert saw_rmw
+        assert saw_rename
+        assert saw_lease
+    }
+}
+
+test "scan_respects_gitignore_skips_tests_by_default_and_roundtrips_json_readonly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-ignore-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.Fs.make_dir_all(dir.join("ignored_dir")?)?
+        std.sys.Fs.make_dir_all(dir.join("tests")?)?
+        std.sys.Fs.make_dir_all(dir.join("node_modules/pkg")?)?
+
+        let buggy = "def save_state(state_path, data):\n    state_path.write_text(data)\n"
+        std.sys.write_text(dir.join(".gitignore")?, "ignored_dir/\n*.gen.py\n")?
+        std.sys.write_text(dir.join("ignored_dir/skip.py")?, buggy)?
+        std.sys.write_text(dir.join("auto.gen.py")?, buggy)?
+        std.sys.write_text(dir.join("node_modules/pkg/index.js")?, "function f(stateFile, b) { fs.writeFileSync(stateFile, b) }\n")?
+        std.sys.write_text(dir.join("tests/test_state.py")?, buggy)?
+        std.sys.write_text(dir.join("prod.py")?, buggy)?
+
+        // Snapshot directory entries before scan to verify strict read-only behavior.
+        let before_entries = std.sys.Fs.list(dir.path())?
+
+        let rep_default = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 10u64,
+            include_tests: false,
+        })?
+        assert rep_default.files_scanned == 1u64
+        assert rep_default.total_hazards == 1u64
+        assert rep_default.findings[0].file == "prod.py"
+
+        // --include-tests picks up tests/test_state.py while still honoring .gitignore and node_modules.
+        let rep_with_tests = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 10u64,
+            include_tests: true,
+        })?
+        assert rep_with_tests.files_scanned == 2u64
+        assert rep_with_tests.total_hazards == 2u64
+
+        // JSON round-trip check.
+        let json_str = format_scan_json(rep_default)
+        let decoded = std.json.decode<ScanReport>(json_str)?
+        assert decoded == rep_default
+
+        // Confirm zero mutations to target repo directory.
+        let after_entries = std.sys.Fs.list(dir.path())?
+        assert after_entries.len() == before_entries.len()
+        assert std.sys.Fs.read_text(dir.join("prod.py")?)? == buggy
+    }
+}
