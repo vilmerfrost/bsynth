@@ -4,15 +4,307 @@ pub fn version() -> str {
     "0.1.0"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("bsynth 0.1.0 — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n")?
-    } catch {
-        _ => return 1
-    }
-    0
+priv fn usage_text() -> str {
+    let v = version()
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt   --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief  --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth models [--json]\n  bsynth --version | --help\n"
 }
 
-test "version_nonempty" {
-    assert(version() == "0.1.0")
+priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        if !text.ends_with("\n") {
+            std.sys.Stdio.write_out("\n")?
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+priv fn parse_u64_flag(val: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(val)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn cmd_hunt(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let model_opt: Option<ModelId> = .None
+    let runs: u64 = 10000u64
+    let max_steps: u64 = 40u64
+    let base_seed: u64 = 0x51a7000000000001u64
+    let fail_fast = false
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--model" || a == "-m" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --model requires a value")
+                return 2u8
+            }
+            let .Some(m) = ModelId.parse(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: unknown model '${args[i + 1u64]}' (run `bsynth models`)")
+                return 2u8
+            }
+            model_opt = .Some(m)
+            i = i + 2u64
+        } else if a == "--runs" || a == "-n" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --runs requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --runs '${args[i + 1u64]}'")
+                return 2u8
+            }
+            runs = v
+            i = i + 2u64
+        } else if a == "--max-steps" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --max-steps requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
+                return 2u8
+            }
+            max_steps = v
+            i = i + 2u64
+        } else if a == "--seed" || a == "-s" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --seed requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_seed(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
+                return 2u8
+            }
+            base_seed = v
+            i = i + 2u64
+        } else if a == "--fail-fast" {
+            fail_fast = true
+            i = i + 1u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth hunt`")
+            return 2u8
+        }
+    }
+
+    let .Some(model) = model_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth hunt` requires --model NAME (run `bsynth models`)")
+        return 2u8
+    }
+    if runs == 0u64 || max_steps == 0u64 {
+        std.sys.Stdio.eprintln("error: --runs and --max-steps must be > 0")
+        return 2u8
+    }
+
+    let report = hunt(HuntConfig {
+        model,
+        runs,
+        max_steps,
+        base_seed,
+        fail_fast,
+    })
+    let out = if as_json {
+        format_hunt_json(report)
+    } else {
+        format_hunt_text(report)
+    }
+    let io_rc = write_line(out)
+    if io_rc != 0u8 {
+        return io_rc
+    }
+    if report.violations_found > 0u64 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn cmd_replay(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let model_opt: Option<ModelId> = .None
+    let seed_opt: Option<u64> = .None
+    let max_steps: u64 = 40u64
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--model" || a == "-m" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --model requires a value")
+                return 2u8
+            }
+            let .Some(m) = ModelId.parse(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: unknown model '${args[i + 1u64]}'")
+                return 2u8
+            }
+            model_opt = .Some(m)
+            i = i + 2u64
+        } else if a == "--seed" || a == "-s" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --seed requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_seed(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
+                return 2u8
+            }
+            seed_opt = .Some(v)
+            i = i + 2u64
+        } else if a == "--max-steps" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --max-steps requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
+                return 2u8
+            }
+            max_steps = v
+            i = i + 2u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth replay`")
+            return 2u8
+        }
+    }
+
+    let .Some(model) = model_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth replay` requires --model NAME")
+        return 2u8
+    }
+    let .Some(seed) = seed_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth replay` requires --seed HEX")
+        return 2u8
+    }
+
+    let rep = replay(model, seed, max_steps)
+    let out = if as_json {
+        format_replay_json(rep)
+    } else {
+        format_replay_text(rep)
+    }
+    let io_rc = write_line(out)
+    if io_rc != 0u8 {
+        return io_rc
+    }
+    if rep.reproduced { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_brief(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let model_opt: Option<ModelId> = .None
+    let seed_opt: Option<u64> = .None
+    let max_steps: u64 = 40u64
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--model" || a == "-m" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --model requires a value")
+                return 2u8
+            }
+            let .Some(m) = ModelId.parse(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: unknown model '${args[i + 1u64]}'")
+                return 2u8
+            }
+            model_opt = .Some(m)
+            i = i + 2u64
+        } else if a == "--seed" || a == "-s" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --seed requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_seed(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
+                return 2u8
+            }
+            seed_opt = .Some(v)
+            i = i + 2u64
+        } else if a == "--max-steps" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --max-steps requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
+                return 2u8
+            }
+            max_steps = v
+            i = i + 2u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth brief`")
+            return 2u8
+        }
+    }
+
+    let .Some(model) = model_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth brief` requires --model NAME")
+        return 2u8
+    }
+    let .Some(seed) = seed_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth brief` requires --seed HEX")
+        return 2u8
+    }
+
+    let .Some(brief) = build_brief(model, seed, max_steps) else {
+        std.sys.Stdio.eprintln("error: seed ${hex_u64(seed)} produced no violation on model '${model.name()}'")
+        return 1u8
+    }
+    let out = if as_json {
+        format_brief_json(brief)
+    } else {
+        format_brief_markdown(brief)
+    }
+    write_line(out)
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() {
+        return write_line(usage_text())
+    }
+    let sub = args[0]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        return write_line(usage_text())
+    }
+    if sub == "--version" || sub == "-V" || sub == "version" {
+        return write_line("bsynth ${version()}")
+    }
+    if sub == "models" {
+        let as_json = args.len() > 1u64 && args[1] == "--json"
+        let out = if as_json { format_models_json() } else { format_models_text() }
+        return write_line(out)
+    }
+    if sub == "hunt" {
+        return cmd_hunt(args)
+    }
+    if sub == "replay" {
+        return cmd_replay(args)
+    }
+    if sub == "brief" {
+        return cmd_brief(args)
+    }
+    std.sys.Stdio.eprintln("error: unknown subcommand '${sub}' (run `bsynth --help`)")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
 }

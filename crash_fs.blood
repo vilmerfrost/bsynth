@@ -1,0 +1,224 @@
+namespace bsynth
+
+/// Deterministic virtual monotonic clock supporting zero-cost forward jumps.
+@derive(Copy, Eq, Show)
+pub struct DetClock {
+    pub now_ms: u64,
+}
+
+pub fn DetClock.new() -> DetClock {
+    DetClock.at(0u64)
+}
+
+pub fn DetClock.at(start_ms: u64) -> DetClock {
+    DetClock { now_ms: start_ms }
+}
+
+pub fn DetClock.now(c: DetClock) -> u64 {
+    c.now_ms
+}
+
+pub fn DetClock.advance(mut c: DetClock, delta_ms: u64) -> u64 {
+    c.jump_to(c.now_ms + delta_ms)
+}
+
+pub fn DetClock.jump_to(mut c: DetClock, target_ms: u64) -> u64 {
+    if target_ms > c.now_ms {
+        c.now_ms = target_ms
+    }
+    c.now_ms
+}
+
+/// Fault model applied during a simulated crash.
+@derive(Copy, Eq, Show)
+pub enum CrashMode {
+    /// Unflushed writes/unlinks vanish; state reverts to last fsync'd durable state.
+    DropUnflushed,
+    /// In-flight non-atomic direct overwrites tear into a truncated prefix on disk;
+    /// buffered/unlinked unflushed changes revert to durable state.
+    TruncateDirect,
+}
+
+pub fn CrashMode.label(m: CrashMode) -> str {
+    match m {
+        .DropUnflushed => "drop-unflushed",
+        .TruncateDirect => "truncate-direct",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileDirtyState {
+    Clean,
+    Buffered,
+    DirectInFlight,
+    Unlinked,
+}
+
+priv struct FileSlot {
+    path: str,
+    durable: Option<str>,
+    pending: Option<str>,
+    dirty: FileDirtyState,
+}
+
+/// Crash-injectable in-memory filesystem separating durable (fsync'd) state
+/// from pending (unflushed / in-flight) state.
+pub struct CrashFs {
+    priv slots: Vec<FileSlot>,
+    pub crash_count: u64,
+}
+
+pub fn CrashFs.new() -> CrashFs {
+    CrashFs {
+        slots: Vec.with_capacity<FileSlot>(8u64),
+        crash_count: 0u64,
+    }
+}
+
+priv fn find_slot(slots: Vec<FileSlot>, path: str) -> Option<u64> {
+    let n = slots.len()
+    for i in 0..n {
+        if slots[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Non-atomic direct overwrite (vulnerable to partial truncation or loss on crash).
+pub fn CrashFs.write_direct(mut fs: CrashFs, path: str, content: str) {
+    match find_slot(fs.slots, path) {
+        .Some(idx) => {
+            fs.slots[idx].pending = .Some(content.clone())
+            fs.slots[idx].dirty = .DirectInFlight
+        },
+        .None => {
+            fs.slots.push(FileSlot {
+                path: path.clone(),
+                durable: .None,
+                pending: .Some(content.clone()),
+                dirty: .DirectInFlight,
+            })
+        },
+    }
+}
+
+/// Buffered unflushed write (reverts to durable state if crash occurs before fsync).
+pub fn CrashFs.write_buffered(mut fs: CrashFs, path: str, content: str) {
+    match find_slot(fs.slots, path) {
+        .Some(idx) => {
+            fs.slots[idx].pending = .Some(content.clone())
+            fs.slots[idx].dirty = .Buffered
+        },
+        .None => {
+            fs.slots.push(FileSlot {
+                path: path.clone(),
+                durable: .None,
+                pending: .Some(content.clone()),
+                dirty: .Buffered,
+            })
+        },
+    }
+}
+
+/// Atomic write (temp file + fsync + atomic rename + dir fsync).
+/// Immediately durable and immune to partial truncation or loss on crash.
+pub fn CrashFs.write_atomic(mut fs: CrashFs, path: str, content: str) {
+    fs.write_buffered(path, content)
+    fs.fsync(path)
+}
+
+/// Flush a single file's pending state to durable storage.
+pub fn CrashFs.fsync(mut fs: CrashFs, path: str) {
+    if find_slot(fs.slots, path) is .Some(idx) {
+        match fs.slots[idx].dirty {
+            .Clean => {},
+            .Buffered | .DirectInFlight => {
+                fs.slots[idx].durable = fs.slots[idx].pending.clone()
+                fs.slots[idx].dirty = .Clean
+            },
+            .Unlinked => {
+                fs.slots[idx].durable = .None
+                fs.slots[idx].pending = .None
+                fs.slots[idx].dirty = .Clean
+            },
+        }
+    }
+}
+
+/// Read the currently visible (pending) contents of a file.
+pub fn CrashFs.read(fs: CrashFs, path: str) -> Option<str> {
+    if find_slot(fs.slots, path) is .Some(idx) {
+        return fs.slots[idx].pending.clone()
+    }
+    .None
+}
+
+/// Read the durable (fsync'd) contents of a file.
+pub fn CrashFs.read_durable(fs: CrashFs, path: str) -> Option<str> {
+    if find_slot(fs.slots, path) is .Some(idx) {
+        return fs.slots[idx].durable.clone()
+    }
+    .None
+}
+
+/// Unlink a file in the pending view (unflushed until fsync; reverts on crash).
+pub fn CrashFs.unlink(mut fs: CrashFs, path: str) {
+    if find_slot(fs.slots, path) is .Some(idx) {
+        fs.slots[idx].pending = .None
+        fs.slots[idx].dirty = .Unlinked
+    }
+}
+
+/// Return a deterministic truncated prefix of `s` simulating a torn direct write.
+priv fn truncate_torn(s: str) -> str {
+    let len = s.len()
+    if len <= 1u64 {
+        return ""
+    }
+    let half = len / 2u64
+    let cut = s.floor_char_boundary(half)
+    if cut == 0u64 {
+        return ""
+    }
+    s[0..cut].clone()
+}
+
+/// Simulate a sudden power-loss crash using the specified fault mode.
+pub fn CrashFs.crash_with(mut fs: CrashFs, mode: CrashMode) {
+    fs.crash_count = fs.crash_count + 1u64
+    let n = fs.slots.len()
+    for i in 0..n {
+        match fs.slots[i].dirty {
+            .Clean => {
+                fs.slots[i].pending = fs.slots[i].durable.clone()
+            },
+            .Buffered | .Unlinked => {
+                fs.slots[i].pending = fs.slots[i].durable.clone()
+                fs.slots[i].dirty = .Clean
+            },
+            .DirectInFlight => {
+                match mode {
+                    .DropUnflushed => {
+                        fs.slots[i].pending = fs.slots[i].durable.clone()
+                        fs.slots[i].dirty = .Clean
+                    },
+                    .TruncateDirect => {
+                        let torn = match fs.slots[i].pending {
+                            .Some(ref_s) => truncate_torn(ref_s),
+                            .None => "",
+                        }
+                        fs.slots[i].durable = .Some(torn.clone())
+                        fs.slots[i].pending = .Some(torn)
+                        fs.slots[i].dirty = .Clean
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Default crash: tears in-flight direct writes and drops buffered/unlinked changes.
+pub fn CrashFs.crash(mut fs: CrashFs) {
+    fs.crash_with(.TruncateDirect)
+}

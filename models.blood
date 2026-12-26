@@ -1,0 +1,1270 @@
+namespace bsynth
+
+/// Built-in chaos models: 3 realistic buggy vs. hardened reference pairs.
+@derive(Copy, Eq, Show)
+pub enum ModelId {
+    LockLeaseBuggy,
+    LockLeaseFixed,
+    LaneHandoffBuggy,
+    LaneHandoffFixed,
+    QueueWorkerBuggy,
+    QueueWorkerFixed,
+}
+
+pub fn ModelId.name(m: ModelId) -> str {
+    match m {
+        .LockLeaseBuggy => "lock-lease-buggy",
+        .LockLeaseFixed => "lock-lease-fixed",
+        .LaneHandoffBuggy => "lane-handoff-buggy",
+        .LaneHandoffFixed => "lane-handoff-fixed",
+        .QueueWorkerBuggy => "queue-worker-buggy",
+        .QueueWorkerFixed => "queue-worker-fixed",
+    }
+}
+
+pub fn ModelId.parse(s: str) -> Option<ModelId> {
+    if s == "lock-lease-buggy" { return .Some(.LockLeaseBuggy) }
+    if s == "lock-lease-fixed" { return .Some(.LockLeaseFixed) }
+    if s == "lane-handoff-buggy" { return .Some(.LaneHandoffBuggy) }
+    if s == "lane-handoff-fixed" { return .Some(.LaneHandoffFixed) }
+    if s == "queue-worker-buggy" { return .Some(.QueueWorkerBuggy) }
+    if s == "queue-worker-fixed" { return .Some(.QueueWorkerFixed) }
+    .None
+}
+
+pub fn ModelId.all() -> Vec<ModelId> {
+    let out: Vec<ModelId> = [
+        .LockLeaseBuggy,
+        .LockLeaseFixed,
+        .LaneHandoffBuggy,
+        .LaneHandoffFixed,
+        .QueueWorkerBuggy,
+        .QueueWorkerFixed,
+    ]
+    out
+}
+
+pub fn ModelId.description(m: ModelId) -> str {
+    match m {
+        .LockLeaseBuggy => "Distributed lock with non-atomic writes and no fencing token (vulnerable to dual owners & crash truncation)",
+        .LockLeaseFixed => "Hardened distributed lock with atomic writes and monotonic fencing tokens",
+        .LaneHandoffBuggy => "Two-phase lane handoff releasing before durable adoption (vulnerable to orphaned lanes & split-brain)",
+        .LaneHandoffFixed => "Hardened lane handoff with single-file atomic CAS adoption and epoch fencing",
+        .QueueWorkerBuggy => "At-least-once queue worker with check-then-write dedup (vulnerable to duplicate side effects & crash loss)",
+        .QueueWorkerFixed => "Hardened queue worker with atomic durable dedup key and transactional commit",
+    }
+}
+
+pub fn ModelId.target_hint(m: ModelId) -> str {
+    match m {
+        .LockLeaseBuggy | .LockLeaseFixed => "lock manager (lock.meta lease state + protected resource fencing)",
+        .LaneHandoffBuggy | .LaneHandoffFixed => "lane coordinator (two-phase handoff adoption & epoch recovery)",
+        .QueueWorkerBuggy | .QueueWorkerFixed => "queue worker (at-least-once delivery dedup & side-effect commit)",
+    }
+}
+
+pub fn ModelId.fix_guidance(m: ModelId) -> str {
+    match m {
+        .LockLeaseBuggy => "Replace direct lock overwrites with temp+fsync+rename atomic writes; persist a strictly monotonic fencing token across releases/crashes and reject any protected write whose token does not match the durable active lease.",
+        .LockLeaseFixed => "Hardened reference model (no fix required).",
+        .LaneHandoffBuggy => "Unify owner and pending-handoff into a single atomically written state record with a monotonic epoch; never clear owner before adoption completes, and fence every active work commit against the durable owner+epoch.",
+        .LaneHandoffFixed => "Hardened reference model (no fix required).",
+        .QueueWorkerBuggy => "Perform dedup check and durable dedup marker commit atomically inside the same boundary as the side effect using atomic write+fsync so duplicate deliveries and post-crash retries become idempotent no-ops.",
+        .QueueWorkerFixed => "Hardened reference model (no fix required).",
+    }
+}
+
+/// Named safety invariant violations checked by the chaos engine.
+@derive(Copy, Eq, Show)
+pub enum ViolationKind {
+    DualLockOwner,
+    CorruptedLockState,
+    OrphanedLane,
+    SplitBrainOwner,
+    CorruptedLaneState,
+    DoubleAppliedSideEffect,
+    CorruptedLedgerState,
+}
+
+pub fn ViolationKind.code(k: ViolationKind) -> str {
+    match k {
+        .DualLockOwner => "DUAL_LOCK_OWNER",
+        .CorruptedLockState => "CORRUPTED_LOCK_STATE",
+        .OrphanedLane => "ORPHANED_LANE",
+        .SplitBrainOwner => "SPLIT_BRAIN_OWNER",
+        .CorruptedLaneState => "CORRUPTED_LANE_STATE",
+        .DoubleAppliedSideEffect => "DOUBLE_APPLIED_SIDE_EFFECT",
+        .CorruptedLedgerState => "CORRUPTED_LEDGER_STATE",
+    }
+}
+
+pub struct Violation {
+    pub kind: ViolationKind,
+    pub step_index: u64,
+    pub clock_ms: u64,
+    pub detail: str,
+}
+
+/// Compact Copy chaos operation for zero-allocation schedule generation and shrinking.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Tick { delta_ms: u64 },
+    Crash { mode: CrashMode },
+    LockAcquire { worker: u8 },
+    LockRenew { worker: u8 },
+    LockWriteProtected { worker: u8 },
+    LockRelease { worker: u8 },
+    LanePrepareHandoff { from: u8, to: u8 },
+    LaneReleaseOld { agent: u8 },
+    LaneAdoptNew { agent: u8 },
+    LaneCommitWork { agent: u8 },
+    LaneRecover { agent: u8 },
+    QueueEnqueue { job: u8 },
+    QueueDeliver { worker: u8, job: u8 },
+    QueueExecute { worker: u8 },
+    QueueRedeliver { job: u8 },
+}
+
+pub fn describe_op(op: Op) -> str {
+    match op {
+        .Tick { delta_ms } => "Tick(+${delta_ms}ms)",
+        .Crash { mode } => "Crash(${mode.label()})",
+        .LockAcquire { worker } => "LockAcquire(worker=${worker})",
+        .LockRenew { worker } => "LockRenew(worker=${worker})",
+        .LockWriteProtected { worker } => "LockWriteProtected(worker=${worker})",
+        .LockRelease { worker } => "LockRelease(worker=${worker})",
+        .LanePrepareHandoff { from, to } => "LanePrepareHandoff(from=${from}, to=${to})",
+        .LaneReleaseOld { agent } => "LaneReleaseOld(agent=${agent})",
+        .LaneAdoptNew { agent } => "LaneAdoptNew(agent=${agent})",
+        .LaneCommitWork { agent } => "LaneCommitWork(agent=${agent})",
+        .LaneRecover { agent } => "LaneRecover(agent=${agent})",
+        .QueueEnqueue { job } => "QueueEnqueue(job=${job})",
+        .QueueDeliver { worker, job } => "QueueDeliver(worker=${worker}, job=${job})",
+        .QueueExecute { worker } => "QueueExecute(worker=${worker})",
+        .QueueRedeliver { job } => "QueueRedeliver(job=${job})",
+    }
+}
+
+pub struct TraceStep {
+    pub step: u64,
+    pub clock_ms: u64,
+    pub op: str,
+    pub note: str,
+}
+
+pub struct ExecResult {
+    pub violation: Option<Violation>,
+    pub steps_executed: u64,
+    pub final_clock_ms: u64,
+    pub work_completed: u64,
+    pub trace: Vec<TraceStep>,
+}
+
+// ============================================================================
+// Schedule generation (model-specific adversarial operation mixes)
+// ============================================================================
+
+priv fn pick_tick_ms(mut rng: Rng) -> u64 {
+    let bucket = rng.next_u64() % 10u64
+    if bucket < 3u64 {
+        10u64 + (rng.next_u64() % 40u64)
+    } else if bucket < 7u64 {
+        50u64 + (rng.next_u64() % 80u64)
+    } else {
+        100u64 + (rng.next_u64() % 200u64)
+    }
+}
+
+priv fn pick_crash_mode(mut rng: Rng) -> CrashMode {
+    if (rng.next_u64() & 1u64) == 0u64 {
+        .DropUnflushed
+    } else {
+        .TruncateDirect
+    }
+}
+
+pub fn generate_schedule(model: ModelId, seed: u64, max_steps: u64) -> Vec<Op> {
+    let rng = Rng.new(seed)
+    let ops = Vec.with_capacity<Op>(max_steps)
+    for _ in 0..max_steps {
+        let roll = rng.next_u64() % 100u64
+        let op = match model {
+            .LockLeaseBuggy | .LockLeaseFixed => {
+                let w = (rng.next_u64() % 3u64).to_u8()
+                if roll < 26u64 {
+                    Op.LockAcquire { worker: w }
+                } else if roll < 48u64 {
+                    Op.LockWriteProtected { worker: w }
+                } else if roll < 62u64 {
+                    Op.LockRenew { worker: w }
+                } else if roll < 74u64 {
+                    Op.LockRelease { worker: w }
+                } else if roll < 90u64 {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                } else {
+                    Op.Crash { mode: pick_crash_mode(mut rng) }
+                }
+            },
+            .LaneHandoffBuggy | .LaneHandoffFixed => {
+                let a = (rng.next_u64() % 3u64).to_u8()
+                let b = ((a.to_u64() + 1u64 + (rng.next_u64() % 2u64)) % 3u64).to_u8()
+                if roll < 24u64 {
+                    Op.LanePrepareHandoff { from: a, to: b }
+                } else if roll < 42u64 {
+                    Op.LaneAdoptNew { agent: a }
+                } else if roll < 58u64 {
+                    Op.LaneReleaseOld { agent: a }
+                } else if roll < 74u64 {
+                    Op.LaneCommitWork { agent: a }
+                } else if roll < 86u64 {
+                    Op.LaneRecover { agent: a }
+                } else if roll < 93u64 {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                } else {
+                    Op.Crash { mode: pick_crash_mode(mut rng) }
+                }
+            },
+            .QueueWorkerBuggy | .QueueWorkerFixed => {
+                let w = (rng.next_u64() % 2u64).to_u8()
+                let j = (rng.next_u64() % 3u64).to_u8()
+                if roll < 12u64 {
+                    Op.QueueEnqueue { job: j }
+                } else if roll < 42u64 {
+                    Op.QueueDeliver { worker: w, job: j }
+                } else if roll < 68u64 {
+                    Op.QueueExecute { worker: w }
+                } else if roll < 80u64 {
+                    Op.QueueRedeliver { job: j }
+                } else if roll < 91u64 {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                } else {
+                    Op.Crash { mode: pick_crash_mode(mut rng) }
+                }
+            },
+        }
+        ops.push(op)
+    }
+    ops
+}
+
+// ============================================================================
+// Lightweight deterministic file parsers (strict sentinel validation)
+// ============================================================================
+
+priv fn parse_opt_agent(tok: str) -> Option<Option<u8>> {
+    if tok == "N" { return .Some(.None) }
+    if tok == "0" { return .Some(.Some(0u8)) }
+    if tok == "1" { return .Some(.Some(1u8)) }
+    if tok == "2" { return .Some(.Some(2u8)) }
+    .None
+}
+
+priv fn parse_agent(tok: str) -> Option<u8> {
+    if tok == "0" { return .Some(0u8) }
+    if tok == "1" { return .Some(1u8) }
+    if tok == "2" { return .Some(2u8) }
+    .None
+}
+
+priv fn parse_u64_strict(tok: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(tok)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn opt_agent_str(a: Option<u8>) -> str {
+    match a {
+        .None => "N",
+        .Some(id) => "${id}",
+    }
+}
+
+// ============================================================================
+// Model 1: Distributed Lock with Lease TTL Expiry + Reclaim + Crash
+// Format: "L:<owner|N>:<expires_ms>:<fence>:E"
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ParsedLock {
+    Absent,
+    Corrupted,
+    Valid { owner: Option<u8>, expires_ms: u64, fence: u64 },
+}
+
+priv fn parse_lock_file(raw: Option<str>) -> ParsedLock {
+    let .Some(s) = raw else { return .Absent }
+    let parts = s.split(":")
+    if parts.len() != 5u64 { return .Corrupted }
+    if parts[0] != "L" || parts[4] != "E" { return .Corrupted }
+    let .Some(owner) = parse_opt_agent(parts[1]) else { return .Corrupted }
+    let .Some(expires_ms) = parse_u64_strict(parts[2]) else { return .Corrupted }
+    let .Some(fence) = parse_u64_strict(parts[3]) else { return .Corrupted }
+    .Valid { owner, expires_ms, fence }
+}
+
+priv fn encode_lock_file(owner: Option<u8>, expires_ms: u64, fence: u64) -> str {
+    let o = opt_agent_str(owner)
+    "L:${o}:${expires_ms}:${fence}:E"
+}
+
+priv fn exec_lock_lease(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    let holds = [false, false, false]
+    let my_fence = [0u64, 0u64, 0u64]
+    let resource_fence: u64 = 0u64
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+    let lease_ttl: u64 = 100u64
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                // Check durable lock metadata integrity immediately after storage crash.
+                let parsed = parse_lock_file(fs.read_durable("lock.meta"))
+                match parsed {
+                    .Corrupted => {
+                        let raw = fs.read("lock.meta") ?? ""
+                        found = .Some(Violation {
+                            kind: .CorruptedLockState,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "lock.meta truncated/corrupted after ${mode.label()} crash: '${raw}'",
+                        })
+                        if record_trace { note = "VIOLATION: lock.meta corrupted ('${raw}')" }
+                    },
+                    .Absent | .Valid { .. } => {
+                        if record_trace { note = "storage crash (${mode.label()}); remote workers keep local view" }
+                    },
+                }
+            },
+            .LockAcquire { worker } => {
+                let wi = worker.to_u64()
+                let parsed = parse_lock_file(fs.read("lock.meta"))
+                match parsed {
+                    .Corrupted => {
+                        let raw = fs.read("lock.meta") ?? ""
+                        found = .Some(Violation {
+                            kind: .CorruptedLockState,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "worker ${worker} read corrupted lock.meta: '${raw}'",
+                        })
+                        if record_trace { note = "VIOLATION: corrupted lock.meta" }
+                    },
+                    .Absent => {
+                        let exp = clock.now() + lease_ttl
+                        if fixed {
+                            let next_f = 1u64
+                            fs.write_atomic("lock.meta", encode_lock_file(.Some(worker), exp, next_f))
+                            holds[wi] = true
+                            my_fence[wi] = next_f
+                            if record_trace { note = "acquired lock atomically (fence=${next_f}, exp=${exp}ms)" }
+                        } else {
+                            fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
+                            holds[wi] = true
+                            my_fence[wi] = 0u64
+                            if record_trace { note = "acquired lock via direct write (no fence, exp=${exp}ms)" }
+                        }
+                    },
+                    .Valid { owner, expires_ms, fence } => {
+                        let can_claim = match owner {
+                            .None => true,
+                            .Some(cur) => cur == worker || clock.now() >= expires_ms,
+                        }
+                        if can_claim {
+                            let exp = clock.now() + lease_ttl
+                            if fixed {
+                                let next_f = fence + 1u64
+                                fs.write_atomic("lock.meta", encode_lock_file(.Some(worker), exp, next_f))
+                                holds[wi] = true
+                                my_fence[wi] = next_f
+                                if record_trace { note = "reclaimed/acquired atomically (fence=${next_f}, exp=${exp}ms)" }
+                            } else {
+                                fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
+                                holds[wi] = true
+                                my_fence[wi] = 0u64
+                                if record_trace { note = "reclaimed via direct write (no fence, exp=${exp}ms)" }
+                            }
+                        } else {
+                            if record_trace { note = "blocked (active lease held until ${expires_ms}ms)" }
+                        }
+                    },
+                }
+            },
+            .LockRenew { worker } => {
+                let wi = worker.to_u64()
+                if holds[wi] {
+                    let parsed = parse_lock_file(fs.read("lock.meta"))
+                    match parsed {
+                        .Corrupted => {
+                            found = .Some(Violation {
+                                kind: .CorruptedLockState,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "worker ${worker} saw corrupted lock.meta during renew",
+                            })
+                        },
+                        .Absent => {
+                            if fixed {
+                                holds[wi] = false
+                                if record_trace { note = "renew rejected (lock absent)" }
+                            } else {
+                                let exp = clock.now() + lease_ttl
+                                fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
+                                if record_trace { note = "renewed absent lock via direct write (exp=${exp}ms)" }
+                            }
+                        },
+                        .Valid { owner, expires_ms, fence } => {
+                            if fixed {
+                                if owner == .Some(worker) && fence == my_fence[wi] && clock.now() < expires_ms {
+                                    let exp = clock.now() + lease_ttl
+                                    fs.write_atomic("lock.meta", encode_lock_file(.Some(worker), exp, fence))
+                                    if record_trace { note = "renewed atomically (fence=${fence}, exp=${exp}ms)" }
+                                } else {
+                                    holds[wi] = false
+                                    if record_trace { note = "renew fenced out (stale lease/fence)" }
+                                }
+                            } else {
+                                let exp = clock.now() + lease_ttl
+                                fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
+                                if record_trace { note = "blind direct renew (exp=${exp}ms)" }
+                            }
+                        },
+                    }
+                } else {
+                    if record_trace { note = "no-op (worker ${worker} does not hold lock)" }
+                }
+            },
+            .LockWriteProtected { worker } => {
+                let wi = worker.to_u64()
+                if holds[wi] {
+                    let parsed = parse_lock_file(fs.read("lock.meta"))
+                    match parsed {
+                        .Corrupted => {
+                            found = .Some(Violation {
+                                kind: .CorruptedLockState,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "worker ${worker} encountered corrupted lock.meta on protected write",
+                            })
+                        },
+                        .Absent => {
+                            if fixed {
+                                holds[wi] = false
+                                if record_trace { note = "protected write rejected (lock absent)" }
+                            } else {
+                                work_done = work_done + 1u64
+                                if record_trace { note = "wrote protected resource without durable lock" }
+                            }
+                        },
+                        .Valid { owner, expires_ms, fence } => {
+                            if fixed {
+                                if owner == .Some(worker) && fence == my_fence[wi] && clock.now() < expires_ms && fence >= resource_fence {
+                                    resource_fence = fence
+                                    fs.write_atomic("resource.val", "R:${worker}:${fence}:E")
+                                    work_done = work_done + 1u64
+                                    if record_trace { note = "fenced protected write committed (fence=${fence})" }
+                                } else {
+                                    holds[wi] = false
+                                    if record_trace { note = "stale protected write rejected by fencing token" }
+                                }
+                            } else {
+                                // Buggy: no fencing token check! Write succeeds even if another worker actively owns the lock.
+                                match owner {
+                                    .Some(cur) if cur != worker && clock.now() < expires_ms => {
+                                        found = .Some(Violation {
+                                            kind: .DualLockOwner,
+                                            step_index: step,
+                                            clock_ms: clock.now(),
+                                            detail: "stale worker ${worker} wrote protected resource while worker ${cur} holds active lease (exp=${expires_ms}ms)",
+                                        })
+                                        if record_trace { note = "VIOLATION: DUAL_LOCK_OWNER (worker ${worker} vs active owner ${cur})" }
+                                    },
+                                    _ => {
+                                        work_done = work_done + 1u64
+                                        if record_trace { note = "unfenced protected write committed" }
+                                    },
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    if record_trace { note = "no-op (worker ${worker} does not hold lock)" }
+                }
+            },
+            .LockRelease { worker } => {
+                let wi = worker.to_u64()
+                if holds[wi] {
+                    if fixed {
+                        let parsed = parse_lock_file(fs.read("lock.meta"))
+                        if parsed is .Valid { owner, expires_ms: _, fence } {
+                            if owner == .Some(worker) && fence == my_fence[wi] {
+                                fs.write_atomic("lock.meta", encode_lock_file(.None, 0u64, fence))
+                                if record_trace { note = "released atomically (preserved fence=${fence})" }
+                            } else {
+                                if record_trace { note = "release skipped (no longer owner)" }
+                            }
+                        }
+                        holds[wi] = false
+                    } else {
+                        fs.unlink("lock.meta")
+                        holds[wi] = false
+                        if record_trace { note = "unlinked lock.meta blindly (unflushed)" }
+                    }
+                } else {
+                    if record_trace { note = "no-op (worker ${worker} does not hold lock)" }
+                }
+            },
+            _ => {},
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
+// ============================================================================
+// Model 2: Two-Phase Lane Owner Handoff + Mid-Transfer Crash
+// Buggy files: "lane.owner" ("O:<owner|N>:E") + "lane.handoff" ("H:<from>:<to>:E")
+// Fixed file:  "lane.state" ("S:<owner>:<pending|N>:<epoch>:E")
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ParsedBuggyOwner {
+    Absent,
+    Corrupted,
+    Valid { owner: Option<u8> },
+}
+
+@derive(Copy, Eq)
+priv enum ParsedBuggyHandoff {
+    Absent,
+    Corrupted,
+    Valid { from: u8, to: u8 },
+}
+
+@derive(Copy, Eq)
+priv enum ParsedFixedLane {
+    Absent,
+    Corrupted,
+    Valid { owner: u8, pending: Option<u8>, epoch: u64 },
+}
+
+priv fn parse_buggy_owner(raw: Option<str>) -> ParsedBuggyOwner {
+    let .Some(s) = raw else { return .Absent }
+    let parts = s.split(":")
+    if parts.len() != 3u64 { return .Corrupted }
+    if parts[0] != "O" || parts[2] != "E" { return .Corrupted }
+    let .Some(owner) = parse_opt_agent(parts[1]) else { return .Corrupted }
+    .Valid { owner }
+}
+
+priv fn parse_buggy_handoff(raw: Option<str>) -> ParsedBuggyHandoff {
+    let .Some(s) = raw else { return .Absent }
+    let parts = s.split(":")
+    if parts.len() != 4u64 { return .Corrupted }
+    if parts[0] != "H" || parts[3] != "E" { return .Corrupted }
+    let .Some(from) = parse_agent(parts[1]) else { return .Corrupted }
+    let .Some(to) = parse_agent(parts[2]) else { return .Corrupted }
+    .Valid { from, to }
+}
+
+priv fn parse_fixed_lane(raw: Option<str>) -> ParsedFixedLane {
+    let .Some(s) = raw else { return .Absent }
+    let parts = s.split(":")
+    if parts.len() != 5u64 { return .Corrupted }
+    if parts[0] != "S" || parts[4] != "E" { return .Corrupted }
+    let .Some(owner) = parse_agent(parts[1]) else { return .Corrupted }
+    let .Some(pending) = parse_opt_agent(parts[2]) else { return .Corrupted }
+    let .Some(epoch) = parse_u64_strict(parts[3]) else { return .Corrupted }
+    .Valid { owner, pending, epoch }
+}
+
+priv fn encode_fixed_lane(owner: u8, pending: Option<u8>, epoch: u64) -> str {
+    let p = opt_agent_str(pending)
+    "S:${owner}:${p}:${epoch}:E"
+}
+
+priv fn exec_lane_handoff_buggy(ops: Vec<Op>, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    // Initially agent 0 durably owns the lane.
+    fs.write_atomic("lane.owner", "O:0:E")
+    let local_active = [true, false, false]
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                let po = parse_buggy_owner(fs.read_durable("lane.owner"))
+                let ph = parse_buggy_handoff(fs.read_durable("lane.handoff"))
+                if po is .Corrupted {
+                    let raw = fs.read("lane.owner") ?? ""
+                    found = .Some(Violation {
+                        kind: .CorruptedLaneState,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "lane.owner corrupted after ${mode.label()} crash: '${raw}'",
+                    })
+                    if record_trace { note = "VIOLATION: lane.owner corrupted ('${raw}')" }
+                } else if ph is .Corrupted {
+                    let raw = fs.read("lane.handoff") ?? ""
+                    found = .Some(Violation {
+                        kind: .CorruptedLaneState,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "lane.handoff corrupted after ${mode.label()} crash: '${raw}'",
+                    })
+                    if record_trace { note = "VIOLATION: lane.handoff corrupted ('${raw}')" }
+                } else {
+                    // Check if crash orphaned the lane (no owner and no durable handoff).
+                    let no_owner = match po {
+                        .Absent => true,
+                        .Valid { owner } => owner is .None,
+                        .Corrupted => false,
+                    }
+                    if no_owner && (ph is .Absent) {
+                        found = .Some(Violation {
+                            kind: .OrphanedLane,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "crash (${mode.label()}) dropped pending handoff after old owner released lane.owner -> lane has no recoverable owner",
+                        })
+                        if record_trace { note = "VIOLATION: ORPHANED_LANE (no owner, no handoff after crash)" }
+                    } else {
+                        if record_trace { note = "crash (${mode.label()}) applied" }
+                    }
+                }
+            },
+            .LanePrepareHandoff { from, to } => {
+                let fi = from.to_u64()
+                if from != to && local_active[fi] {
+                    fs.write_direct("lane.handoff", "H:${from}:${to}:E")
+                    if record_trace { note = "wrote pending handoff ${from}->${to} via direct write" }
+                } else {
+                    if record_trace { note = "no-op (agent ${from} not active owner)" }
+                }
+            },
+            .LaneReleaseOld { agent } => {
+                let ai = agent.to_u64()
+                let ph = parse_buggy_handoff(fs.read("lane.handoff"))
+                if local_active[ai] && (ph is .Valid { from, to: _ } && from == agent) {
+                    // Bug: releases durable owner BEFORE new owner has durably adopted!
+                    fs.write_atomic("lane.owner", "O:N:E")
+                    local_active[ai] = false
+                    if record_trace { note = "old owner ${agent} released lane.owner before adoption" }
+                } else {
+                    if record_trace { note = "no-op (no matching handoff for agent ${agent})" }
+                }
+            },
+            .LaneAdoptNew { agent } => {
+                let ai = agent.to_u64()
+                let ph = parse_buggy_handoff(fs.read("lane.handoff"))
+                match ph {
+                    .Corrupted => {
+                        found = .Some(Violation {
+                            kind: .CorruptedLaneState,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "agent ${agent} read corrupted lane.handoff",
+                        })
+                    },
+                    .Valid { from, to } if to == agent => {
+                        // Bug: adopts via direct write without atomically fencing out old owner!
+                        fs.write_direct("lane.owner", "O:${agent}:E")
+                        local_active[ai] = true
+                        let fi = from.to_u64()
+                        if local_active[fi] && from != agent {
+                            found = .Some(Violation {
+                                kind: .SplitBrainOwner,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "agent ${agent} adopted lane while old owner ${from} is still actively holding ownership",
+                            })
+                            if record_trace { note = "VIOLATION: SPLIT_BRAIN_OWNER (agents ${from} and ${agent} both active)" }
+                        } else {
+                            if record_trace { note = "agent ${agent} adopted lane via direct write" }
+                        }
+                    },
+                    _ => {
+                        if record_trace { note = "no-op (no pending handoff targeting agent ${agent})" }
+                    },
+                }
+            },
+            .LaneCommitWork { agent } => {
+                let ai = agent.to_u64()
+                if local_active[ai] {
+                    // Check if any other agent is also active or owns durable lane.owner.
+                    let active_count: u64 = 0u64
+                    for k in 0..3u64 {
+                        if local_active[k] { active_count = active_count + 1u64 }
+                    }
+                    if active_count > 1u64 {
+                        found = .Some(Violation {
+                            kind: .SplitBrainOwner,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "agent ${agent} committed work while multiple agents believe they own the lane",
+                        })
+                        if record_trace { note = "VIOLATION: SPLIT_BRAIN_OWNER on commit" }
+                    } else {
+                        work_done = work_done + 1u64
+                        if record_trace { note = "agent ${agent} committed lane work" }
+                    }
+                } else {
+                    if record_trace { note = "no-op (agent ${agent} not active)" }
+                }
+            },
+            .LaneRecover { agent } => {
+                let po = parse_buggy_owner(fs.read("lane.owner"))
+                let ph = parse_buggy_handoff(fs.read("lane.handoff"))
+                if po is .Corrupted || ph is .Corrupted {
+                    found = .Some(Violation {
+                        kind: .CorruptedLaneState,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "recovery observed corrupted lane metadata",
+                    })
+                } else {
+                    let has_owner = match po {
+                        .Valid { owner } => owner.is_some(),
+                        _ => false,
+                    }
+                    if !has_owner && (ph is .Absent) {
+                        found = .Some(Violation {
+                            kind: .OrphanedLane,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "recovery found no owner and no handoff record -> orphaned lane",
+                        })
+                        if record_trace { note = "VIOLATION: ORPHANED_LANE during recovery" }
+                    } else if po is .Valid { owner } && owner == .Some(agent) {
+                        local_active[agent.to_u64()] = true
+                        if record_trace { note = "agent ${agent} recovered ownership from lane.owner" }
+                    } else {
+                        if record_trace { note = "recovery checked lane state" }
+                    }
+                }
+            },
+            _ => {},
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
+priv fn exec_lane_handoff_fixed(ops: Vec<Op>, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    fs.write_atomic("lane.state", encode_fixed_lane(0u8, .None, 1u64))
+    let local_active = [true, false, false]
+    let local_epoch = [1u64, 0u64, 0u64]
+    let last_commit_epoch: u64 = 0u64
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                if record_trace { note = "crash (${mode.label()}); single-file atomic lane.state intact" }
+            },
+            .LanePrepareHandoff { from, to } => {
+                let fi = from.to_u64()
+                if parse_fixed_lane(fs.read("lane.state")) is .Valid { owner, pending, epoch } {
+                    if from != to && local_active[fi] && owner == from && local_epoch[fi] == epoch && (pending is .None) {
+                        let next_ep = epoch + 1u64
+                        fs.write_atomic("lane.state", encode_fixed_lane(from, .Some(to), next_ep))
+                        local_epoch[fi] = next_ep
+                        if record_trace { note = "atomic CAS prepare ${from}->${to} (epoch=${next_ep})" }
+                    } else {
+                        if record_trace { note = "prepare skipped (CAS guard)" }
+                    }
+                }
+            },
+            .LaneAdoptNew { agent } => {
+                let ai = agent.to_u64()
+                if parse_fixed_lane(fs.read("lane.state")) is .Valid { owner: _, pending, epoch } {
+                    if pending == .Some(agent) {
+                        let next_ep = epoch + 1u64
+                        fs.write_atomic("lane.state", encode_fixed_lane(agent, .None, next_ep))
+                        local_active[ai] = true
+                        local_epoch[ai] = next_ep
+                        if record_trace { note = "atomic CAS adopt by agent ${agent} (epoch=${next_ep})" }
+                    } else {
+                        if record_trace { note = "adopt skipped (not pending target)" }
+                    }
+                }
+            },
+            .LaneReleaseOld { agent } => {
+                let ai = agent.to_u64()
+                if parse_fixed_lane(fs.read("lane.state")) is .Valid { owner, pending, epoch } {
+                    if owner != agent {
+                        local_active[ai] = false
+                        if record_trace { note = "old agent ${agent} dropped local claim after durable adoption" }
+                    } else if local_active[ai] && local_epoch[ai] == epoch && pending.is_some() {
+                        // Cancel pending handoff safely without ever clearing owner.
+                        let next_ep = epoch + 1u64
+                        fs.write_atomic("lane.state", encode_fixed_lane(agent, .None, next_ep))
+                        local_epoch[ai] = next_ep
+                        if record_trace { note = "atomic CAS cancel pending handoff (epoch=${next_ep})" }
+                    } else {
+                        if record_trace { note = "release skipped (still durable owner)" }
+                    }
+                }
+            },
+            .LaneCommitWork { agent } => {
+                let ai = agent.to_u64()
+                if local_active[ai] {
+                    if parse_fixed_lane(fs.read("lane.state")) is .Valid { owner, pending: _, epoch } {
+                        if owner == agent && local_epoch[ai] == epoch && epoch >= last_commit_epoch {
+                            last_commit_epoch = epoch
+                            work_done = work_done + 1u64
+                            if record_trace { note = "epoch-fenced commit by agent ${agent} (epoch=${epoch})" }
+                        } else {
+                            // Stale pre-handoff owner is fenced out by epoch!
+                            local_active[ai] = false
+                            if record_trace { note = "stale agent ${agent} fenced out on commit" }
+                        }
+                    }
+                } else {
+                    if record_trace { note = "no-op (agent ${agent} not active)" }
+                }
+            },
+            .LaneRecover { agent } => {
+                let ai = agent.to_u64()
+                if parse_fixed_lane(fs.read("lane.state")) is .Valid { owner, pending, epoch } {
+                    if owner == agent {
+                        local_active[ai] = true
+                        local_epoch[ai] = epoch
+                        if record_trace { note = "agent ${agent} idempotently resumed ownership (epoch=${epoch})" }
+                    } else if pending == .Some(agent) {
+                        let next_ep = epoch + 1u64
+                        fs.write_atomic("lane.state", encode_fixed_lane(agent, .None, next_ep))
+                        local_active[ai] = true
+                        local_epoch[ai] = next_ep
+                        if record_trace { note = "agent ${agent} idempotently finished adoption (epoch=${next_ep})" }
+                    } else {
+                        local_active[ai] = false
+                        if record_trace { note = "recovery saw durable owner=${owner} (epoch=${epoch})" }
+                    }
+                }
+            },
+            _ => {},
+        }
+
+        // Invariant check after every step on fixed model:
+        match parse_fixed_lane(fs.read_durable("lane.state")) {
+            .Absent => {
+                found = .Some(Violation {
+                    kind: .OrphanedLane,
+                    step_index: step,
+                    clock_ms: clock.now(),
+                    detail: "lane.state missing",
+                })
+            },
+            .Corrupted => {
+                found = .Some(Violation {
+                    kind: .CorruptedLaneState,
+                    step_index: step,
+                    clock_ms: clock.now(),
+                    detail: "lane.state corrupted",
+                })
+            },
+            .Valid { owner, pending: _, epoch } => {
+                // Count agents with authoritative (non-stale) active claim.
+                let auth_count: u64 = 0u64
+                for k in 0..3u64 {
+                    if local_active[k] && local_epoch[k] == epoch && k == owner.to_u64() {
+                        auth_count = auth_count + 1u64
+                    }
+                }
+                if auth_count > 1u64 {
+                    found = .Some(Violation {
+                        kind: .SplitBrainOwner,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "multiple authoritative owners at epoch ${epoch}",
+                    })
+                }
+            },
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
+// ============================================================================
+// Model 3: At-Least-Once Queue Delivery + Crash + Retry + Idempotent Commit
+// Dedup files: "done.0", "done.1", "done.2" -> "D:<job>:1:E"
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ParsedDedup {
+    Absent,
+    Corrupted,
+    Committed,
+}
+
+priv fn dedup_path(job: u8) -> str {
+    if job == 0u8 { return "done.0" }
+    if job == 1u8 { return "done.1" }
+    "done.2"
+}
+
+priv fn parse_dedup(raw: Option<str>, job: u8) -> ParsedDedup {
+    let .Some(s) = raw else { return .Absent }
+    let expected = "D:${job}:1:E"
+    if s == expected {
+        return .Committed
+    }
+    .Corrupted
+}
+
+priv fn exec_queue_worker(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    // Start with 3 jobs queued in the at-least-once broker.
+    let enqueued = [true, true, true]
+    let visible_at = [0u64, 0u64, 0u64]
+    let applied = [0u64, 0u64, 0u64]
+    let worker_job: [Option<u8>; 2] = [.None, .None]
+    let vis_timeout: u64 = 50u64
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                // On crash, workers restart and broker redelivers any unacked/previously queued jobs.
+                worker_job[0] = .None
+                worker_job[1] = .None
+                for j in 0..3u64 {
+                    let ju = j.to_u8()
+                    let p = dedup_path(ju)
+                    let pd = parse_dedup(fs.read_durable(p), ju)
+                    if pd is .Corrupted {
+                        let raw = fs.read(p) ?? ""
+                        found = .Some(Violation {
+                            kind: .CorruptedLedgerState,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "${p} truncated/corrupted after ${mode.label()} crash: '${raw}'",
+                        })
+                        if record_trace { note = "VIOLATION: ${p} corrupted ('${raw}')" }
+                    }
+                    // At-least-once broker may redeliver any job that was ever processed if ack raced with crash.
+                    if applied[j] > 0u64 {
+                        enqueued[j] = true
+                        visible_at[j] = clock.now()
+                    }
+                }
+                if found is .None && record_trace {
+                    note = "crash (${mode.label()}); workers restarted & unacked jobs visible"
+                }
+            },
+            .QueueEnqueue { job } => {
+                let ji = job.to_u64()
+                if !enqueued[ji] {
+                    enqueued[ji] = true
+                    visible_at[ji] = clock.now()
+                    if record_trace { note = "enqueued job ${job}" }
+                } else {
+                    if record_trace { note = "job ${job} already in queue" }
+                }
+            },
+            .QueueRedeliver { job } => {
+                let ji = job.to_u64()
+                if enqueued[ji] || applied[ji] > 0u64 {
+                    enqueued[ji] = true
+                    visible_at[ji] = clock.now()
+                    if record_trace { note = "at-least-once duplicate redelivery unlocked for job ${job}" }
+                } else {
+                    if record_trace { note = "no-op (job ${job} never enqueued)" }
+                }
+            },
+            .QueueDeliver { worker, job } => {
+                let wi = worker.to_u64()
+                let ji = job.to_u64()
+                if (worker_job[wi] is .None) && enqueued[ji] && clock.now() >= visible_at[ji] {
+                    let p = dedup_path(job)
+                    let pd = parse_dedup(fs.read(p), job)
+                    match pd {
+                        .Corrupted => {
+                            found = .Some(Violation {
+                                kind: .CorruptedLedgerState,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "worker ${worker} read corrupted dedup file ${p}",
+                            })
+                        },
+                        .Committed => {
+                            // Already durably committed: ack without re-running.
+                            enqueued[ji] = false
+                            if record_trace { note = "dedup hit for job ${job} on delivery -> acked" }
+                        },
+                        .Absent => {
+                            worker_job[wi] = .Some(job)
+                            visible_at[ji] = clock.now() + vis_timeout
+                            if record_trace { note = "delivered job ${job} to worker ${worker} (vis_timeout=${visible_at[ji]}ms)" }
+                        },
+                    }
+                } else {
+                    if record_trace { note = "no-op (worker busy or job ${job} not visible)" }
+                }
+            },
+            .QueueExecute { worker } => {
+                let wi = worker.to_u64()
+                if worker_job[wi] is .Some(job) {
+                    let ji = job.to_u64()
+                    let p = dedup_path(job)
+                    if fixed {
+                        // Transactional atomic dedup check + commit!
+                        let pd = parse_dedup(fs.read(p), job)
+                        match pd {
+                            .Corrupted => {
+                                found = .Some(Violation {
+                                    kind: .CorruptedLedgerState,
+                                    step_index: step,
+                                    clock_ms: clock.now(),
+                                    detail: "corrupted dedup file ${p} during transactional commit",
+                                })
+                            },
+                            .Committed => {
+                                enqueued[ji] = false
+                                worker_job[wi] = .None
+                                if record_trace { note = "atomic dedup hit for job ${job} -> idempotent skip" }
+                            },
+                            .Absent => {
+                                fs.write_atomic(p, "D:${job}:1:E")
+                                applied[ji] = applied[ji] + 1u64
+                                work_done = work_done + 1u64
+                                enqueued[ji] = false
+                                worker_job[wi] = .None
+                                if record_trace { note = "atomically committed dedup ${p} + applied job ${job} (count=${applied[ji]})" }
+                            },
+                        }
+                    } else {
+                        // Buggy: non-atomic check-then-write (already checked on deliver, applies blindly + direct write).
+                        applied[ji] = applied[ji] + 1u64
+                        work_done = work_done + 1u64
+                        fs.write_direct(p, "D:${job}:1:E")
+                        enqueued[ji] = false
+                        worker_job[wi] = .None
+                        if applied[ji] > 1u64 {
+                            found = .Some(Violation {
+                                kind: .DoubleAppliedSideEffect,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "job ${job} side effect applied ${applied[ji]} times (worker ${worker} bypassed missing/unflushed dedup)",
+                            })
+                            if record_trace { note = "VIOLATION: DOUBLE_APPLIED_SIDE_EFFECT (job ${job} applied ${applied[ji]}x)" }
+                        } else {
+                            if record_trace { note = "applied job ${job} + direct-wrote ${p} (count=${applied[ji]})" }
+                        }
+                    }
+                } else {
+                    if record_trace { note = "no-op (worker ${worker} idle)" }
+                }
+            },
+            _ => {},
+        }
+
+        if found is .None {
+            for j in 0..3u64 {
+                if applied[j] > 1u64 {
+                    found = .Some(Violation {
+                        kind: .DoubleAppliedSideEffect,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "job ${j} side effect applied ${applied[j]} times",
+                    })
+                }
+            }
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
+/// Execute an operation trace on a model. Set `record_trace = false` in hot chaos sweeps.
+pub fn exec_trace(model: ModelId, ops: Vec<Op>, record_trace: bool) -> ExecResult {
+    match model {
+        .LockLeaseBuggy => exec_lock_lease(ops, false, record_trace),
+        .LockLeaseFixed => exec_lock_lease(ops, true, record_trace),
+        .LaneHandoffBuggy => exec_lane_handoff_buggy(ops, record_trace),
+        .LaneHandoffFixed => exec_lane_handoff_fixed(ops, record_trace),
+        .QueueWorkerBuggy => exec_queue_worker(ops, false, record_trace),
+        .QueueWorkerFixed => exec_queue_worker(ops, true, record_trace),
+    }
+}

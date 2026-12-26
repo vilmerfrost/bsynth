@@ -1,0 +1,321 @@
+namespace bsynth
+
+test "det_clock_monotonic_jumps" {
+    let c = DetClock.new()
+    assert c.now() == 0u64
+    assert c.advance(25u64) == 25u64
+    assert c.advance(1000000u64) == 1000025u64
+    assert c.jump_to(500u64) == 1000025u64
+    assert c.jump_to(2000000u64) == 2000000u64
+    let c2 = DetClock.at(42u64)
+    assert c2.now() == 42u64
+}
+
+test "crash_fs_direct_truncation_and_drop_semantics" {
+    // 1. Direct write torn/truncated on default crash (TruncateDirect)
+    let fs = CrashFs.new()
+    fs.write_direct("lock.meta", "L:0:100:0:E")
+    assert fs.read("lock.meta") == .Some("L:0:100:0:E")
+    assert fs.read_durable("lock.meta") == .None
+    fs.crash()
+    let .Some(torn) = fs.read("lock.meta") else {
+        assert false
+        return
+    }
+    assert torn.len() < "L:0:100:0:E".len()
+    assert !torn.ends_with(":E")
+    assert fs.read_durable("lock.meta") == .Some(torn)
+    assert fs.crash_count == 1u64
+
+    // 2. Direct write reverts to previous durable value on DropUnflushed crash
+    let fs2 = CrashFs.new()
+    fs2.write_atomic("state.txt", "durable-v1")
+    fs2.write_direct("state.txt", "unflushed-v2")
+    assert fs2.read("state.txt") == .Some("unflushed-v2")
+    fs2.crash_with(.DropUnflushed)
+    assert fs2.read("state.txt") == .Some("durable-v1")
+    assert fs2.read_durable("state.txt") == .Some("durable-v1")
+
+    // 3. Buffered write lost unless fsync'd
+    let fs3 = CrashFs.new()
+    fs3.write_buffered("log.txt", "entry-1")
+    fs3.crash()
+    assert fs3.read("log.txt") == .None
+    fs3.write_buffered("log.txt", "entry-2")
+    fs3.fsync("log.txt")
+    fs3.crash()
+    assert fs3.read("log.txt") == .Some("entry-2")
+
+    // 4. Atomic write survives both crash modes untouched
+    let fs4 = CrashFs.new()
+    fs4.write_atomic("lane.state", "S:1:N:7:E")
+    fs4.crash_with(.TruncateDirect)
+    fs4.crash_with(.DropUnflushed)
+    assert fs4.read("lane.state") == .Some("S:1:N:7:E")
+    assert fs4.read_durable("lane.state") == .Some("S:1:N:7:E")
+
+    // 5. Unflushed unlink reverts on crash; fsync persists removal
+    fs4.unlink("lane.state")
+    assert fs4.read("lane.state") == .None
+    fs4.crash()
+    assert fs4.read("lane.state") == .Some("S:1:N:7:E")
+    fs4.unlink("lane.state")
+    fs4.fsync("lane.state")
+    fs4.crash()
+    assert fs4.read("lane.state") == .None
+}
+
+test "seed_hex_and_parse_roundtrip" {
+    let s1: u64 = 0x51a7000000000001u64
+    let h1 = hex_u64(s1)
+    assert h1 == "0x51a7000000000001"
+    assert parse_seed(h1) == .Some(s1)
+    assert parse_seed("51a7000000000001") == .Some(s1)
+    assert parse_seed("42") == .Some(42u64)
+    assert parse_seed("0x0") == .Some(0u64)
+    assert parse_seed("") == .None
+    assert parse_seed("0xzzzz") == .None
+    assert mix_seed(s1, 0u64) == s1
+    assert mix_seed(s1, 1u64) != s1
+    assert mix_seed(s1, 1u64) != mix_seed(s1, 2u64)
+}
+
+test "shrinker_reduces_35_step_noisy_lock_trace_and_tightens_ttl" {
+    // Embed a 4-step DUAL_LOCK_OWNER race inside 35 noisy steps with oversized clock jumps.
+    let ops: Vec<Op> = [
+        Op.Tick { delta_ms: 17u64 },
+        Op.LockRelease { worker: 2u8 },
+        Op.LockWriteProtected { worker: 1u8 },
+        Op.LockAcquire { worker: 0u8 },
+        Op.LockRelease { worker: 2u8 },
+        Op.Tick { delta_ms: 23u64 },
+        Op.LockWriteProtected { worker: 0u8 },
+        Op.Tick { delta_ms: 31u64 },
+        Op.LockRelease { worker: 1u8 },
+        Op.Tick { delta_ms: 49u64 },
+        Op.Tick { delta_ms: 88u64 },
+        Op.LockRelease { worker: 2u8 },
+        Op.LockWriteProtected { worker: 2u8 },
+        Op.Tick { delta_ms: 200u64 },
+        Op.LockAcquire { worker: 1u8 },
+        Op.LockRelease { worker: 2u8 },
+        Op.Tick { delta_ms: 5u64 },
+        Op.LockWriteProtected { worker: 1u8 },
+        Op.LockRelease { worker: 2u8 },
+        Op.LockWriteProtected { worker: 2u8 },
+        Op.LockWriteProtected { worker: 0u8 },
+        Op.Tick { delta_ms: 12u64 },
+        Op.LockRelease { worker: 1u8 },
+        Op.LockRelease { worker: 0u8 },
+        Op.LockAcquire { worker: 2u8 },
+        Op.Tick { delta_ms: 15u64 },
+        Op.LockWriteProtected { worker: 2u8 },
+        Op.LockRelease { worker: 2u8 },
+        Op.Tick { delta_ms: 25u64 },
+        Op.LockAcquire { worker: 0u8 },
+        Op.LockRelease { worker: 0u8 },
+        Op.Tick { delta_ms: 30u64 },
+        Op.LockAcquire { worker: 1u8 },
+        Op.LockRelease { worker: 1u8 },
+        Op.Tick { delta_ms: 40u64 },
+    ]
+    assert ops.len() == 35u64
+    let shrunk = shrink_trace(.LockLeaseBuggy, ops, .DualLockOwner)
+    assert shrunk.shrunk_ops.len() <= 4u64
+    assert shrunk.exec.violation is .Some(_)
+    if shrunk.exec.violation is .Some(v) {
+        assert v.kind == .DualLockOwner
+    }
+    // Verify clock jump was tightened right down to exact lease TTL (100ms)!
+    let saw_exact_ttl = false
+    for op in shrunk.shrunk_ops {
+        if op is .Tick { delta_ms } && delta_ms == 100u64 {
+            saw_exact_ttl = true
+        }
+    }
+    assert saw_exact_ttl
+}
+
+test "all_three_buggy_models_caught_and_shrunk_to_le_5_steps" {
+    provide { std.sys.Clock.Fixed } {
+        let models: Vec<ModelId> = [
+            .LockLeaseBuggy,
+            .LaneHandoffBuggy,
+            .QueueWorkerBuggy,
+        ]
+        for m in models {
+            let report = hunt(HuntConfig {
+                model: m,
+                runs: 2000u64,
+                max_steps: 40u64,
+                base_seed: 0x51a7000000000001u64,
+                fail_fast: false,
+            })
+            assert report.violations_found > 0u64
+            let .Some(sh) = report.shrunk else {
+                assert false
+                return
+            }
+            assert sh.shrunk_ops.len() >= 1u64
+            assert sh.shrunk_ops.len() <= 5u64
+            assert sh.exec.violation.is_some()
+        }
+    }
+}
+
+test "specific_invariants_reachable_and_shrunk_across_all_three_models" {
+    // 1. LockLeaseBuggy -> CorruptedLockState (2 steps)
+    let lock_corrupt = shrink_trace(.LockLeaseBuggy, [
+        Op.Tick { delta_ms: 15u64 },
+        Op.LockAcquire { worker: 0u8 },
+        Op.Tick { delta_ms: 10u64 },
+        Op.Crash { mode: .TruncateDirect },
+    ], .CorruptedLockState)
+    assert lock_corrupt.shrunk_ops.len() == 2u64
+
+    // 2. LaneHandoffBuggy -> OrphanedLane (3 steps) & SplitBrainOwner (2 steps)
+    let lane_orphan = shrink_trace(.LaneHandoffBuggy, [
+        Op.Tick { delta_ms: 50u64 },
+        Op.LanePrepareHandoff { from: 0u8, to: 1u8 },
+        Op.Tick { delta_ms: 20u64 },
+        Op.LaneReleaseOld { agent: 0u8 },
+        Op.Crash { mode: .DropUnflushed },
+        Op.LaneRecover { agent: 1u8 },
+    ], .OrphanedLane)
+    assert lane_orphan.shrunk_ops.len() <= 4u64
+
+    let lane_split = shrink_trace(.LaneHandoffBuggy, [
+        Op.Tick { delta_ms: 10u64 },
+        Op.LanePrepareHandoff { from: 0u8, to: 1u8 },
+        Op.Tick { delta_ms: 5u64 },
+        Op.LaneAdoptNew { agent: 1u8 },
+        Op.LaneCommitWork { agent: 0u8 },
+    ], .SplitBrainOwner)
+    assert lane_split.shrunk_ops.len() <= 3u64
+
+    // 3. QueueWorkerBuggy -> DoubleAppliedSideEffect via visibility timeout (5 steps) & crash-retry (5 steps)
+    let q_toctou = shrink_trace(.QueueWorkerBuggy, [
+        Op.Tick { delta_ms: 33u64 },
+        Op.QueueDeliver { worker: 0u8, job: 0u8 },
+        Op.Tick { delta_ms: 210u64 },
+        Op.QueueDeliver { worker: 1u8, job: 0u8 },
+        Op.QueueExecute { worker: 0u8 },
+        Op.QueueExecute { worker: 1u8 },
+    ], .DoubleAppliedSideEffect)
+    assert q_toctou.shrunk_ops.len() <= 5u64
+    let saw_exact_vis = false
+    for op in q_toctou.shrunk_ops {
+        if op is .Tick { delta_ms } && delta_ms == 50u64 {
+            saw_exact_vis = true
+        }
+    }
+    assert saw_exact_vis
+
+    let q_crash_retry = shrink_trace(.QueueWorkerBuggy, [
+        Op.QueueDeliver { worker: 0u8, job: 0u8 },
+        Op.QueueExecute { worker: 0u8 },
+        Op.Crash { mode: .DropUnflushed },
+        Op.QueueDeliver { worker: 0u8, job: 0u8 },
+        Op.QueueExecute { worker: 0u8 },
+    ], .DoubleAppliedSideEffect)
+    assert q_crash_retry.shrunk_ops.len() == 5u64
+}
+
+test "deterministic_replay_100_of_100_across_all_buggy_models" {
+    provide { std.sys.Clock.Fixed } {
+        let models: Vec<ModelId> = [
+            .LockLeaseBuggy,
+            .LaneHandoffBuggy,
+            .QueueWorkerBuggy,
+        ]
+        for m in models {
+            let report = hunt(HuntConfig {
+                model: m,
+                runs: 1000u64,
+                max_steps: 40u64,
+                base_seed: 0x123456789abcdef0u64,
+                fail_fast: true,
+            })
+            let .Some(seed) = report.first_failure_seed else {
+                assert false
+                return
+            }
+            let baseline = replay(m, seed, 40u64)
+            assert baseline.reproduced
+            let baseline_json = format_replay_json(baseline)
+
+            for _ in 0..100u64 {
+                let again = replay(m, seed, 40u64)
+                assert again.reproduced
+                assert format_replay_json(again) == baseline_json
+            }
+        }
+    }
+}
+
+test "all_three_fixed_models_survive_chaos_and_make_progress" {
+    provide { std.sys.Clock.Fixed } {
+        let models: Vec<ModelId> = [
+            .LockLeaseFixed,
+            .LaneHandoffFixed,
+            .QueueWorkerFixed,
+        ]
+        for m in models {
+            let report = hunt(HuntConfig {
+                model: m,
+                runs: 2000u64,
+                max_steps: 40u64,
+                base_seed: 0x51a7000000000001u64,
+                fail_fast: false,
+            })
+            assert report.violations_found == 0u64
+            assert report.shrunk is .None
+            // Confirm fixed models actually execute real work under chaos (not no-ops).
+            assert report.total_work_completed > 100u64
+        }
+    }
+}
+
+test "brief_json_roundtrip_and_markdown_export" {
+    provide { std.sys.Clock.Fixed } {
+        let report = hunt(HuntConfig {
+            model: .QueueWorkerBuggy,
+            runs: 500u64,
+            max_steps: 40u64,
+            base_seed: 0x9999u64,
+            fail_fast: true,
+        })
+        let .Some(seed) = report.first_failure_seed else {
+            assert false
+            return
+        }
+        let .Some(brief) = build_brief(.QueueWorkerBuggy, seed, 40u64) else {
+            assert false
+            return
+        }
+        assert brief.schema_version == "bsynth.brief.v1"
+        assert brief.shrunk_steps <= 5u64
+        assert brief.trace.len() == brief.shrunk_steps
+
+        let json_text = format_brief_json(brief)
+        let decoded = std.json.decode<FixBrief>(json_text)?
+        assert decoded == brief
+
+        let md = format_brief_markdown(brief)
+        assert md.contains("# bsynth Autonomous Fix Brief")
+        assert md.contains("queue-worker-buggy")
+        assert md.contains(brief.replay_command)
+        assert md.contains("gpt-6.3-astra")
+    }
+}
+
+test "cli_subcommands_end_to_end" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        assert run_cli(["--version"]) == 0u8
+        assert run_cli(["models", "--json"]) == 0u8
+        assert run_cli(["hunt", "--model", "lock-lease-fixed", "--runs", "50", "--json"]) == 0u8
+        assert run_cli(["hunt", "--model", "lock-lease-buggy", "--runs", "200", "--fail-fast", "--json"]) == 1u8
+        assert run_cli(["hunt", "--model", "does-not-exist"]) == 2u8
+        assert run_cli(["unknown-cmd"]) == 2u8
+    }
+}

@@ -1,0 +1,370 @@
+namespace bsynth
+
+@derive(std.Json, Eq)
+pub struct BriefStep {
+    pub step: u64,
+    pub clock_ms: u64,
+    pub op: str,
+    pub note: str,
+}
+
+@derive(std.Json, Eq)
+pub struct FixBrief {
+    pub schema_version: str,
+    pub model: str,
+    pub invariant: str,
+    pub detail: str,
+    pub seed: str,
+    pub max_steps: u64,
+    pub original_steps: u64,
+    pub shrunk_steps: u64,
+    pub shrink_evals: u64,
+    pub replay_command: str,
+    pub target_component: str,
+    pub fix_guidance: str,
+    pub recommended_worker: str,
+    pub trace: Vec<BriefStep>,
+}
+
+@derive(std.Json, Eq)
+pub struct ViolationSummaryJson {
+    pub invariant: str,
+    pub count: u64,
+    pub first_seed: str,
+}
+
+@derive(std.Json, Eq)
+pub struct HuntJsonReport {
+    pub model: str,
+    pub status: str,
+    pub runs_requested: u64,
+    pub runs_executed: u64,
+    pub max_steps: u64,
+    pub base_seed: str,
+    pub elapsed_ms: f64,
+    pub timelines_per_sec: u64,
+    pub violations_found: u64,
+    pub total_work_completed: u64,
+    pub violation_breakdown: Vec<ViolationSummaryJson>,
+    pub first_failure_seed: str,
+    pub invariant: str,
+    pub detail: str,
+    pub original_steps: u64,
+    pub shrunk_steps: u64,
+    pub shrink_evals: u64,
+    pub replay_command: str,
+    pub brief_command: str,
+    pub trace: Vec<BriefStep>,
+}
+
+@derive(std.Json, Eq)
+pub struct ReplayJsonReport {
+    pub model: str,
+    pub seed: str,
+    pub max_steps: u64,
+    pub reproduced: bool,
+    pub invariant: str,
+    pub detail: str,
+    pub original_steps: u64,
+    pub shrunk_steps: u64,
+    pub shrink_evals: u64,
+    pub trace: Vec<BriefStep>,
+}
+
+@derive(std.Json, Eq)
+pub struct ModelInfoJson {
+    pub name: str,
+    pub description: str,
+    pub target_component: str,
+}
+
+priv fn convert_trace(steps: Vec<TraceStep>) -> Vec<BriefStep> {
+    let out = Vec.with_capacity<BriefStep>(steps.len())
+    for s in steps {
+        out.push(BriefStep {
+            step: s.step,
+            clock_ms: s.clock_ms,
+            op: s.op.clone(),
+            note: s.note.clone(),
+        })
+    }
+    out
+}
+
+priv fn replay_cmd(model: ModelId, seed: u64, max_steps: u64) -> str {
+    let hex = hex_u64(seed)
+    let mname = model.name()
+    if max_steps == 40u64 {
+        "bsynth replay --model ${mname} --seed ${hex}"
+    } else {
+        "bsynth replay --model ${mname} --seed ${hex} --max-steps ${max_steps}"
+    }
+}
+
+priv fn brief_cmd(model: ModelId, seed: u64, max_steps: u64) -> str {
+    let hex = hex_u64(seed)
+    let mname = model.name()
+    if max_steps == 40u64 {
+        "bsynth brief --model ${mname} --seed ${hex}"
+    } else {
+        "bsynth brief --model ${mname} --seed ${hex} --max-steps ${max_steps}"
+    }
+}
+
+/// Build a structured fix packet from a deterministic seed replay.
+pub fn build_brief(model: ModelId, seed: u64, max_steps: u64) -> Option<FixBrief> {
+    let rep = replay(model, seed, max_steps)
+    let .Some(sh) = rep.shrunk else { return .None }
+    let .Some(v) = sh.exec.violation else { return .None }
+    .Some(FixBrief {
+        schema_version: "bsynth.brief.v1",
+        model: model.name(),
+        invariant: v.kind.code(),
+        detail: v.detail.clone(),
+        seed: hex_u64(seed),
+        max_steps,
+        original_steps: sh.original_steps,
+        shrunk_steps: sh.shrunk_ops.len(),
+        shrink_evals: sh.shrink_evals,
+        replay_command: replay_cmd(model, seed, max_steps),
+        target_component: model.target_hint(),
+        fix_guidance: model.fix_guidance(),
+        recommended_worker: "gpt-6.3-astra (high)",
+        trace: convert_trace(sh.exec.trace),
+    })
+}
+
+priv fn pretty_json_str(compact: str) -> str {
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_brief_json(b: FixBrief) -> str {
+    pretty_json_str(std.json.encode(b))
+}
+
+pub fn format_brief_markdown(b: FixBrief) -> str {
+    let out = "# bsynth Autonomous Fix Brief\n\n"
+    out.push("- **Model:** `${b.model}`\n")
+    out.push("- **Violated Invariant:** `${b.invariant}`\n")
+    out.push("- **Failure Detail:** ${b.detail}\n")
+    out.push("- **Deterministic Seed:** `${b.seed}`\n")
+    out.push("- **Counterexample Shrinking:** ${b.original_steps} steps -> **${b.shrunk_steps} minimal steps** (${b.shrink_evals} shrink evals)\n")
+    out.push("- **Target Component:** ${b.target_component}\n")
+    out.push("- **Recommended Fix Worker:** `${b.recommended_worker}`\n\n")
+    out.push("## Deterministic Replay\n\n```sh\n${b.replay_command}\n```\n\n")
+    out.push("## Minimal Counterexample Trace\n\n")
+    out.push("| Step | Clock (ms) | Operation | Observation |\n")
+    out.push("|---:|---:|---|---|\n")
+    for t in b.trace {
+        out.push("| ${t.step} | ${t.clock_ms} | `${t.op}` | ${t.note} |\n")
+    }
+    out.push("\n## Recommended Fix Direction\n\n")
+    out.push("${b.fix_guidance}\n\n")
+    out.push("## Verification Checklist (Done When)\n\n")
+    out.push("1. Add a unit regression test encoding the ${b.shrunk_steps}-step trace above and confirm it fails before the fix.\n")
+    out.push("2. Apply the minimal atomic/fencing fix to `${b.target_component}`.\n")
+    out.push("3. Confirm `${b.replay_command}` no longer violates `${b.invariant}`.\n")
+    out.push("4. Run `bsynth hunt --model ${b.model} --runs 50000` and prove `0` invariant violations.\n")
+    out
+}
+
+pub fn build_hunt_json(r: HuntReport) -> HuntJsonReport {
+    let breakdown = Vec.with_capacity<ViolationSummaryJson>(r.violation_breakdown.len())
+    for b in r.violation_breakdown {
+        breakdown.push(ViolationSummaryJson {
+            invariant: b.kind.code(),
+            count: b.count,
+            first_seed: hex_u64(b.first_seed),
+        })
+    }
+    let elapsed_ms = r.elapsed_ns.to_f64() / 1000000.0
+    match (r.first_failure_seed, r.shrunk) {
+        (.Some(seed), .Some(sh)) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.kind.code(), v.detail.clone()),
+                .None => ("", ""),
+            }
+            HuntJsonReport {
+                model: r.model.name(),
+                status: "VIOLATION_FOUND",
+                runs_requested: r.runs_requested,
+                runs_executed: r.runs_executed,
+                max_steps: r.max_steps,
+                base_seed: hex_u64(r.base_seed),
+                elapsed_ms,
+                timelines_per_sec: r.timelines_per_sec,
+                violations_found: r.violations_found,
+                total_work_completed: r.total_work_completed,
+                violation_breakdown: breakdown,
+                first_failure_seed: hex_u64(seed),
+                invariant: inv,
+                detail: det,
+                original_steps: sh.original_steps,
+                shrunk_steps: sh.shrunk_ops.len(),
+                shrink_evals: sh.shrink_evals,
+                replay_command: replay_cmd(r.model, seed, r.max_steps),
+                brief_command: brief_cmd(r.model, seed, r.max_steps),
+                trace: convert_trace(sh.exec.trace),
+            }
+        },
+        _ => HuntJsonReport {
+            model: r.model.name(),
+            status: "PASS",
+            runs_requested: r.runs_requested,
+            runs_executed: r.runs_executed,
+            max_steps: r.max_steps,
+            base_seed: hex_u64(r.base_seed),
+            elapsed_ms,
+            timelines_per_sec: r.timelines_per_sec,
+            violations_found: 0u64,
+            total_work_completed: r.total_work_completed,
+            violation_breakdown: breakdown,
+            first_failure_seed: "",
+            invariant: "",
+            detail: "",
+            original_steps: 0u64,
+            shrunk_steps: 0u64,
+            shrink_evals: 0u64,
+            replay_command: "",
+            brief_command: "",
+            trace: [],
+        },
+    }
+}
+
+pub fn format_hunt_json(r: HuntReport) -> str {
+    pretty_json_str(std.json.encode(build_hunt_json(r)))
+}
+
+pub fn format_hunt_text(r: HuntReport) -> str {
+    let elapsed_ms_int = r.elapsed_ns / 1000000u64
+    let elapsed_frac = (r.elapsed_ns % 1000000u64) / 10000u64
+    let elapsed_frac_str = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
+    let mname = r.model.name()
+    let base_hex = hex_u64(r.base_seed)
+
+    let out = "bsynth hunt | model=${mname} | runs=${r.runs_executed}/${r.runs_requested} | max_steps=${r.max_steps} | seed=${base_hex}\n"
+    out.push("throughput  | ${r.timelines_per_sec} timelines/sec (${elapsed_ms_int}.${elapsed_frac_str} ms) | work_ops=${r.total_work_completed}\n")
+
+    match (r.first_failure_seed, r.shrunk) {
+        (.Some(seed), .Some(sh)) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.kind.code(), v.detail.clone()),
+                .None => ("UNKNOWN", ""),
+            }
+            let seed_hex = hex_u64(seed)
+            out.push("result      | VIOLATION_FOUND (${r.violations_found}/${r.runs_executed} failing timelines)\n")
+            out.push("invariant   | ${inv}: ${det}\n")
+            out.push("shrunk      | ${sh.original_steps} -> ${sh.shrunk_ops.len()} steps (${sh.shrink_evals} evals)\n")
+            if r.violation_breakdown.len() > 1u64 {
+                out.push("breakdown   |")
+                for b in r.violation_breakdown {
+                    let bcode = b.kind.code()
+                    let bseed = hex_u64(b.first_seed)
+                    out.push(" ${bcode}=${b.count} (seed=${bseed});")
+                }
+                out.push("\n")
+            }
+            out.push("\nMinimal Counterexample (seed=${seed_hex}):\n")
+            for t in sh.exec.trace {
+                out.push("  ${t.step}. [t=${t.clock_ms}ms] ${t.op}  // ${t.note}\n")
+            }
+            let rcmd = replay_cmd(r.model, seed, r.max_steps)
+            let bcmd = brief_cmd(r.model, seed, r.max_steps)
+            out.push("\nReplay : ${rcmd}\n")
+            out.push("Brief  : ${bcmd}\n")
+        },
+        _ => {
+            out.push("result      | PASS (0 violations across ${r.runs_executed} chaos timelines)\n")
+        },
+    }
+
+    out
+}
+
+pub fn build_replay_json(r: ReplayReport) -> ReplayJsonReport {
+    match r.shrunk {
+        .Some(sh) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.kind.code(), v.detail.clone()),
+                .None => ("", ""),
+            }
+            ReplayJsonReport {
+                model: r.model.name(),
+                seed: hex_u64(r.seed),
+                max_steps: r.max_steps,
+                reproduced: true,
+                invariant: inv,
+                detail: det,
+                original_steps: sh.original_steps,
+                shrunk_steps: sh.shrunk_ops.len(),
+                shrink_evals: sh.shrink_evals,
+                trace: convert_trace(sh.exec.trace),
+            }
+        },
+        .None => ReplayJsonReport {
+            model: r.model.name(),
+            seed: hex_u64(r.seed),
+            max_steps: r.max_steps,
+            reproduced: false,
+            invariant: "",
+            detail: "",
+            original_steps: r.clean_steps,
+            shrunk_steps: 0u64,
+            shrink_evals: 0u64,
+            trace: [],
+        },
+    }
+}
+
+pub fn format_replay_json(r: ReplayReport) -> str {
+    pretty_json_str(std.json.encode(build_replay_json(r)))
+}
+
+pub fn format_replay_text(r: ReplayReport) -> str {
+    let mname = r.model.name()
+    let seed_hex = hex_u64(r.seed)
+    let out = "bsynth replay | model=${mname} | seed=${seed_hex} | max_steps=${r.max_steps}\n"
+    match r.shrunk {
+        .Some(sh) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.kind.code(), v.detail.clone()),
+                .None => ("UNKNOWN", ""),
+            }
+            out.push("status        | REPRODUCED (${inv})\n")
+            out.push("detail        | ${det}\n")
+            out.push("shrunk        | ${sh.original_steps} -> ${sh.shrunk_ops.len()} steps (${sh.shrink_evals} evals)\n\n")
+            for t in sh.exec.trace {
+                out.push("  ${t.step}. [t=${t.clock_ms}ms] ${t.op}  // ${t.note}\n")
+            }
+        },
+        .None => {
+            out.push("status        | CLEAN (0 violations in ${r.clean_steps} steps)\n")
+        },
+    }
+    out
+}
+
+pub fn format_models_text() -> str {
+    let out = "Built-in bsynth models:\n"
+    for m in ModelId.all() {
+        out.push("  - ${m.name()}: ${m.description()}\n")
+    }
+    out
+}
+
+pub fn format_models_json() -> str {
+    let list = Vec.new<ModelInfoJson>()
+    for m in ModelId.all() {
+        list.push(ModelInfoJson {
+            name: m.name(),
+            description: m.description(),
+            target_component: m.target_hint(),
+        })
+    }
+    pretty_json_str(std.json.encode(list))
+}

@@ -1,0 +1,241 @@
+namespace bsynth
+
+/// Deterministic SplitMix64 PRNG (zero-allocation, portable across platforms).
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    pub state: u64,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    let z1 = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Derive a deterministic per-timeline seed from `(base_seed, run_index)`.
+/// Preserves `mix_seed(base_seed, 0) == base_seed` so single-run hunts match replay directly.
+@overflow(wrap)
+pub fn mix_seed(base_seed: u64, run_index: u64) -> u64 {
+    if run_index == 0u64 {
+        return base_seed
+    }
+    let x = base_seed ^ (run_index * 0x9e3779b97f4a7c15u64)
+    let r = Rng.new(x)
+    r.next_u64()
+}
+
+/// Format a u64 seed as canonical 16-digit lowercase hex with `0x` prefix.
+pub fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(18u64)
+    out.push_str("0x")
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 15u64
+        out.push_byte(digits.byte(nib))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "0x0000000000000000",
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u64())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 87u8).to_u64())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 55u8).to_u64())
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let .Some(d) = hex_val(s.byte(i)) else { return .None }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+/// Parse a CLI seed in hex (`0x...` or containing `a-f`) or decimal (`12345`).
+pub fn parse_seed(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let tail = s[2..s.len()]
+        return parse_hex_u64(tail)
+    }
+    // Check if any hex letter a-f / A-F is present.
+    let has_hex_letter = for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_hex_letter {
+        return parse_hex_u64(s)
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct HuntConfig {
+    pub model: ModelId,
+    pub runs: u64,
+    pub max_steps: u64,
+    pub base_seed: u64,
+    pub fail_fast: bool,
+}
+
+@derive(Copy, Eq)
+pub struct ViolationCount {
+    pub kind: ViolationKind,
+    pub count: u64,
+    pub first_seed: u64,
+}
+
+pub struct HuntReport {
+    pub model: ModelId,
+    pub runs_requested: u64,
+    pub runs_executed: u64,
+    pub max_steps: u64,
+    pub base_seed: u64,
+    pub elapsed_ns: u64,
+    pub timelines_per_sec: u64,
+    pub violations_found: u64,
+    pub total_work_completed: u64,
+    pub violation_breakdown: Vec<ViolationCount>,
+    pub first_failure_seed: Option<u64>,
+    pub shrunk: Option<ShrinkResult>,
+}
+
+pub struct ReplayReport {
+    pub model: ModelId,
+    pub seed: u64,
+    pub max_steps: u64,
+    pub reproduced: bool,
+    pub shrunk: Option<ShrinkResult>,
+    pub clean_steps: u64,
+}
+
+priv fn record_violation_count(mut counts: Vec<ViolationCount>, kind: ViolationKind, seed: u64) {
+    let n = counts.len()
+    for i in 0..n {
+        if counts[i].kind == kind {
+            counts[i].count = counts[i].count + 1u64
+            return
+        }
+    }
+    counts.push(ViolationCount { kind, count: 1u64, first_seed: seed })
+}
+
+/// Explore `cfg.runs` deterministic chaos timelines and automatically delta-debug
+/// the first discovered invariant violation down to a minimal proof.
+pub fn hunt(cfg: HuntConfig) -> HuntReport needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let runs_executed: u64 = 0u64
+    let violations_found: u64 = 0u64
+    let total_work: u64 = 0u64
+    let breakdown = Vec.new<ViolationCount>()
+    let first_seed: Option<u64> = .None
+    let first_kind: Option<ViolationKind> = .None
+    let first_ops: Vec<Op> = []
+
+    for i in 0..cfg.runs {
+        let seed = mix_seed(cfg.base_seed, i)
+        let ops = generate_schedule(cfg.model, seed, cfg.max_steps)
+        let res = exec_trace(cfg.model, ops, false)
+        runs_executed = runs_executed + 1u64
+        total_work = total_work + res.work_completed
+
+        if res.violation is .Some(v) {
+            violations_found = violations_found + 1u64
+            record_violation_count(mut breakdown, v.kind, seed)
+            if first_seed is .None {
+                first_seed = .Some(seed)
+                first_kind = .Some(v.kind)
+                first_ops = ops
+                if cfg.fail_fast {
+                    break
+                }
+            }
+        }
+    }
+
+    let elapsed_ns = timer.elapsed_ns()
+    let denom = if elapsed_ns == 0u64 { 1u64 } else { elapsed_ns }
+    // Avoid overflow: runs_executed <= 10^9, multiply cleanly in f64 then convert.
+    let rate_f = (runs_executed.to_f64() * 1000000000.0) / denom.to_f64()
+    let timelines_per_sec = rate_f.to_u64()
+
+    let shrunk: Option<ShrinkResult> = match first_kind {
+        .Some(kind) => .Some(shrink_trace(cfg.model, first_ops, kind)),
+        .None => .None,
+    }
+
+    HuntReport {
+        model: cfg.model,
+        runs_requested: cfg.runs,
+        runs_executed,
+        max_steps: cfg.max_steps,
+        base_seed: cfg.base_seed,
+        elapsed_ns,
+        timelines_per_sec,
+        violations_found,
+        total_work_completed: total_work,
+        violation_breakdown: breakdown,
+        first_failure_seed: first_seed,
+        shrunk,
+    }
+}
+
+/// Deterministically replay a single seed and reproduce the exact shrunk counterexample.
+pub fn replay(model: ModelId, seed: u64, max_steps: u64) -> ReplayReport {
+    let ops = generate_schedule(model, seed, max_steps)
+    let res = exec_trace(model, ops, false)
+    match res.violation {
+        .Some(v) => {
+            let shrunk = shrink_trace(model, ops, v.kind)
+            ReplayReport {
+                model,
+                seed,
+                max_steps,
+                reproduced: true,
+                shrunk: .Some(shrunk),
+                clean_steps: 0u64,
+            }
+        },
+        .None => ReplayReport {
+            model,
+            seed,
+            max_steps,
+            reproduced: false,
+            shrunk: .None,
+            clean_steps: res.steps_executed,
+        },
+    }
+}
