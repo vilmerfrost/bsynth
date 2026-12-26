@@ -1,0 +1,363 @@
+namespace bsynth
+
+/// Failure policy controlling when `bsynth pr-check` exits non-zero.
+@derive(Copy, Eq, Show)
+pub enum FailOnPolicy {
+    Critical,
+    High,
+    None,
+}
+
+pub fn FailOnPolicy.parse(raw: str) -> Option<FailOnPolicy> {
+    let s = raw.trim()
+    if s == "critical" || s == "CRITICAL" { return .Some(.Critical) }
+    if s == "high" || s == "HIGH" { return .Some(.High) }
+    if s == "none" || s == "NONE" { return .Some(.None) }
+    .None
+}
+
+pub fn FailOnPolicy.label(p: FailOnPolicy) -> str {
+    match p {
+        .Critical => "critical",
+        .High => "high",
+        .None => "none",
+    }
+}
+
+pub struct PrCheckConfig {
+    pub repo_path: str,
+    pub base_ref: str,
+    pub head_ref: str,
+    pub include_dirty: bool,
+    pub prove: bool,
+    pub max_findings: u64,
+    pub fail_on: FailOnPolicy,
+    pub include_tests: bool,
+}
+
+@derive(std.Json, Eq)
+pub struct PrCheckReport {
+    pub schema_version: str,
+    pub status: str,
+    pub bypassed: bool,
+    pub repo: str,
+    pub base_ref: str,
+    pub head_ref: str,
+    pub include_dirty: bool,
+    pub prove: bool,
+    pub fail_on: str,
+    pub changed_files_total: u64,
+    pub files_scanned: u64,
+    pub files_skipped: u64,
+    pub lines_scanned: u64,
+    pub elapsed_ms: f64,
+    pub total_hazards: u64,
+    pub critical_hazards: u64,
+    pub high_hazards: u64,
+    pub shown_findings: u64,
+    pub should_fail: bool,
+    pub changed_files: Vec<str>,
+    pub counts_by_class: Vec<HazardClassCount>,
+    pub findings: Vec<ScanFinding>,
+}
+
+/// Returns true when `BSYNTH_OFF=1` (or `true`/`yes`) is set in the environment.
+pub fn is_bsynth_off() -> bool needs { std.sys.Env } {
+    let val = std.sys.Env.var("BSYNTH_OFF") ?? ""
+    let trimmed = val.trim()
+    trimmed == "1" || trimmed == "true" || trimmed == "TRUE" || trimmed == "yes" || trimmed == "YES"
+}
+
+priv struct GitReadResult {
+    ok: bool,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn run_git_readonly(repo_root: str, git_args: Vec<str>) -> GitReadResult
+    needs { std.sys.Process }
+{
+    let argv = Vec.with_capacity<str>(git_args.len() + 4u64)
+    argv.push("-c")
+    argv.push("core.quotepath=false")
+    argv.push("-C")
+    argv.push(repo_root.clone())
+    for a in git_args {
+        argv.push(a.clone())
+    }
+
+    let cmd = std.sys.Command {
+        program: "git",
+        args: argv,
+        cwd: repo_root.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15000000000u64,
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        GitReadResult {
+            ok: true,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    } catch {
+        std.sys.Nonzero { output } => GitReadResult {
+            ok: false,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        },
+        std.sys.IoError { path, kind } => GitReadResult {
+            ok: false,
+            stdout: "",
+            stderr: "git io error (${kind.message()}): ${path}",
+        },
+    }
+}
+
+priv fn strip_surrounding_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1..(t.len() - 1u64)].clone()
+    }
+    t
+}
+
+priv fn collect_pr_changed_files(
+    repo_root: str,
+    base_ref: str,
+    head_ref: str,
+    include_dirty: bool,
+) -> Vec<str>
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let files = Vec.new<str>()
+
+    // Primary PR diff: merge-base three-dot diff (<base>...<head>), strictly Added/Copied/Modified/Renamed.
+    let triple_range = "${base_ref}...${head_ref}"
+    let diff_res = run_git_readonly(repo_root, [
+        "diff",
+        "--name-only",
+        "--diff-filter=ACMR",
+        triple_range,
+    ])
+    let effective_diff = if diff_res.ok {
+        diff_res
+    } else {
+        // Fallback to direct two-ref diff if there is no common merge-base (e.g. shallow/orphan ref).
+        let double_range = "${base_ref}..${head_ref}"
+        run_git_readonly(repo_root, [
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMR",
+            double_range,
+        ])
+    }
+
+    if !effective_diff.ok {
+        fail std.sys.IoError {
+            path: "git diff ${base_ref}...${head_ref}: ${effective_diff.stderr.trim()}",
+            kind: std.sys.IoKind.Other { code: 1i32 },
+        }
+    }
+
+    for line in effective_diff.stdout.lines() {
+        let rel = strip_surrounding_quotes(line)
+        if !rel.is_empty() && !files.contains(rel) {
+            files.push(rel)
+        }
+    }
+
+    if include_dirty {
+        let st_res = run_git_readonly(repo_root, [
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ])
+        if !st_res.ok {
+            fail std.sys.IoError {
+                path: "git status --porcelain: ${st_res.stderr.trim()}",
+                kind: std.sys.IoKind.Other { code: 1i32 },
+            }
+        }
+        for line in st_res.stdout.lines() {
+            if line.len() < 4u64 {
+                continue
+            }
+            let x = line.byte(0u64)
+            let y = line.byte(1u64)
+            // Skip deleted ('D' = 68) or ignored ('!' = 33) entries.
+            if x == 68u8 || y == 68u8 || x == 33u8 {
+                continue
+            }
+            let payload = line[3..line.len()].trim()
+            let rel_raw = if find_substr(payload, " -> ") is .Some(arrow_pos) {
+                payload[(arrow_pos + 4u64)..payload.len()].clone()
+            } else {
+                payload
+            }
+            let rel = strip_surrounding_quotes(rel_raw)
+            if !rel.is_empty() && !files.contains(rel) {
+                files.push(rel)
+            }
+        }
+    }
+
+    files
+}
+
+priv fn zero_class_counts() -> Vec<HazardClassCount> {
+    [
+        HazardClassCount { hazard: HazardKind.LeaseWithoutFencing.code(), count: 0u64 },
+        HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: 0u64 },
+        HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: 0u64 },
+        HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: 0u64 },
+    ]
+}
+
+/// Strictly read-only PR chaos guard: scans ONLY files added/modified between `<base>...<head>`
+/// (plus dirty files when `include_dirty` is true) and optionally attaches shrunk 2-4 step proofs.
+/// Honors `BSYNTH_OFF=1` with an instant zero-I/O no-op bypass.
+pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let timer = std.time.Timer.start()
+    if is_bsynth_off() {
+        let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+        return PrCheckReport {
+            schema_version: "bsynth.pr_check.v1",
+            status: "BYPASSED",
+            bypassed: true,
+            repo: cfg.repo_path.clone(),
+            base_ref: cfg.base_ref.clone(),
+            head_ref: cfg.head_ref.clone(),
+            include_dirty: cfg.include_dirty,
+            prove: cfg.prove,
+            fail_on: cfg.fail_on.label(),
+            changed_files_total: 0u64,
+            files_scanned: 0u64,
+            files_skipped: 0u64,
+            lines_scanned: 0u64,
+            elapsed_ms,
+            total_hazards: 0u64,
+            critical_hazards: 0u64,
+            high_hazards: 0u64,
+            shown_findings: 0u64,
+            should_fail: false,
+            changed_files: [],
+            counts_by_class: zero_class_counts(),
+            findings: [],
+        }
+    }
+
+    let root = std.sys.Fs.resolve(cfg.repo_path)?
+    let changed = collect_pr_changed_files(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty)?
+    let scan_rep = scan_selected_files(
+        ScanConfig {
+            repo_path: root,
+            prove: cfg.prove,
+            max_findings: cfg.max_findings,
+            include_tests: cfg.include_tests,
+        },
+        changed,
+    )?
+
+    let critical_hazards: u64 = 0u64
+    let high_hazards: u64 = 0u64
+    for c in scan_rep.counts_by_class {
+        if c.hazard == HazardKind.LeaseWithoutFencing.code() {
+            critical_hazards = critical_hazards + c.count
+        } else {
+            high_hazards = high_hazards + c.count
+        }
+    }
+
+    let should_fail = match cfg.fail_on {
+        .Critical => critical_hazards > 0u64,
+        .High => (critical_hazards + high_hazards) > 0u64,
+        .None => false,
+    }
+    let status = if should_fail {
+        "FAIL"
+    } else if scan_rep.total_hazards > 0u64 {
+        "ADVISORY"
+    } else {
+        "PASS"
+    }
+
+    let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    PrCheckReport {
+        schema_version: "bsynth.pr_check.v1",
+        status,
+        bypassed: false,
+        repo: cfg.repo_path.clone(),
+        base_ref: cfg.base_ref.clone(),
+        head_ref: cfg.head_ref.clone(),
+        include_dirty: cfg.include_dirty,
+        prove: cfg.prove,
+        fail_on: cfg.fail_on.label(),
+        changed_files_total: changed.len(),
+        files_scanned: scan_rep.files_scanned,
+        files_skipped: scan_rep.files_skipped,
+        lines_scanned: scan_rep.lines_scanned,
+        elapsed_ms,
+        total_hazards: scan_rep.total_hazards,
+        critical_hazards,
+        high_hazards,
+        shown_findings: scan_rep.shown_findings,
+        should_fail,
+        changed_files: changed,
+        counts_by_class: scan_rep.counts_by_class,
+        findings: scan_rep.findings,
+    }
+}
+
+priv fn pr_check_pretty_json(compact: str) -> str {
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_pr_check_json(r: PrCheckReport) -> str {
+    pr_check_pretty_json(std.json.encode(r))
+}
+
+pub fn format_pr_check_text(r: PrCheckReport) -> str {
+    if r.bypassed {
+        return "bsynth pr-check | status=BYPASSED (BSYNTH_OFF=1 no-op)\n"
+    }
+    let elapsed_int = r.elapsed_ms.to_u64()
+    let elapsed_frac = ((r.elapsed_ms - elapsed_int.to_f64()) * 100.0).to_u64()
+    let frac_s = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
+
+    let out = "bsynth pr-check | repo=${r.repo} | diff=${r.base_ref}...${r.head_ref} | changed=${r.changed_files_total} | scanned=${r.files_scanned} | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
+    out.push("hazards         | total=${r.total_hazards} (critical=${r.critical_hazards}, high=${r.high_hazards}, fail_on=${r.fail_on})\n")
+    out.push("result          | ${r.status}\n")
+
+    if r.findings.is_empty() {
+        return out
+    }
+    out.push("\n")
+    let idx: u64 = 0u64
+    for f in r.findings {
+        idx = idx + 1u64
+        out.push("${idx}. [${f.severity}] ${f.hazard} at ${f.file}:${f.line} (fn `${f.function}`)\n")
+        out.push("   code   : ${f.snippet}\n")
+        out.push("   reason : ${f.detail}\n")
+        if f.proof is .Some(p) {
+            out.push("   proof  : ${p.model} -> ${p.invariant} (${p.original_steps} -> ${p.shrunk_steps} steps, seed=${p.seed})\n")
+            for st in p.trace {
+                out.push("            ${st.step}. [t=${st.clock_ms}ms] ${st.op}  // ${st.note}\n")
+            }
+            out.push("   replay : ${p.replay_command}\n")
+            out.push("   fix    : [${p.recommended_worker}] ${p.fix_recommendation}\n")
+        }
+        out.push("\n")
+    }
+    out
+}

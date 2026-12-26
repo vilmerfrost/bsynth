@@ -18,6 +18,24 @@ pub fn HazardKind.code(h: HazardKind) -> str {
     }
 }
 
+pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
+    if code == "NON_ATOMIC_STATE_WRITE" { return .Some(.NonAtomicStateWrite) }
+    if code == "UNLOCKED_RMW" { return .Some(.UnlockedRmw) }
+    if code == "RENAME_WITHOUT_FSYNC" { return .Some(.RenameWithoutFsync) }
+    if code == "LEASE_WITHOUT_FENCING" { return .Some(.LeaseWithoutFencing) }
+    .None
+}
+
+/// Canonical `(buggy_model, fixed_model, deterministic_proof_seed)` pair for each hazard class.
+pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
+    match h {
+        .NonAtomicStateWrite => (.LockLeaseBuggy, .LockLeaseFixed, 0x51a7000000000001u64),
+        .UnlockedRmw => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64),
+        .RenameWithoutFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
+        .LeaseWithoutFencing => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
+    }
+}
+
 pub fn HazardKind.severity(h: HazardKind) -> str {
     match h {
         .LeaseWithoutFencing => "CRITICAL",
@@ -1325,12 +1343,7 @@ priv fn analyze_fn_block(
 // ============================================================================
 
 priv fn prove_hazard(f: RawFinding) -> HazardProof {
-    let (model, seed): (ModelId, u64) = match f.kind {
-        .NonAtomicStateWrite => (.LockLeaseBuggy, 0x51a7000000000001u64),
-        .UnlockedRmw => (.LaneHandoffBuggy, 0xa3a4f09fe5d353f2u64),
-        .RenameWithoutFsync => (.LaneHandoffBuggy, 0xd8bc7dec0c2ae72eu64),
-        .LeaseWithoutFencing => (.LockLeaseBuggy, 0x3f80a3e1d904ee28u64),
-    }
+    let (model, _, seed) = f.kind.chaos_models()
 
     let rep = replay(model, seed, 40u64)
     let seed_hex = hex_u64(seed)
@@ -1395,6 +1408,294 @@ priv fn compare_raw_findings(a: RawFinding, b: RawFinding) -> std.Ordering {
     .Equal
 }
 
+priv fn path_basename(rel: str) -> str {
+    let parts = rel.split("/")
+    if parts.is_empty() {
+        return rel.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn normalize_rel_path(raw: str) -> str {
+    let s = raw.trim()
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    s
+}
+
+priv fn should_skip_selected_rel(rel: str, rules: Vec<IgnoreRule>, include_tests: bool) -> bool {
+    if rel.is_empty() {
+        return true
+    }
+    let parts = rel.split("/")
+    let n = parts.len()
+    if n == 0u64 {
+        return true
+    }
+    let prefix = ""
+    for i in 0..(n - 1u64) {
+        let dir_name = parts[i]
+        if dir_name.is_empty() { continue }
+        prefix = if prefix.is_empty() { dir_name.clone() } else { "${prefix}/${dir_name}" }
+        if is_always_skipped_dir(dir_name) {
+            return true
+        }
+        if !include_tests && is_test_dir_name(dir_name) {
+            return true
+        }
+        if is_ignored(rules, prefix, dir_name, true) {
+            return true
+        }
+    }
+    let base = parts[n - 1u64]
+    if detect_lang(base).is_none() {
+        return true
+    }
+    if !include_tests && is_test_file_name(base) {
+        return true
+    }
+    if is_ignored(rules, rel, base, false) {
+        return true
+    }
+    false
+}
+
+priv fn finalize_scan_report(
+    repo_path: str,
+    prove: bool,
+    include_tests: bool,
+    max_findings: u64,
+    files_scanned: u64,
+    files_skipped: u64,
+    lines_scanned: u64,
+    mut raw_findings: Vec<RawFinding>,
+    elapsed_ms: f64,
+) -> ScanReport {
+    // Count totals across every class before applying --max-findings cap.
+    let c_non_atomic: u64 = 0u64
+    let c_rmw: u64 = 0u64
+    let c_rename: u64 = 0u64
+    let c_lease: u64 = 0u64
+    for rf in raw_findings {
+        match rf.kind {
+            .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
+            .UnlockedRmw => { c_rmw = c_rmw + 1u64 },
+            .RenameWithoutFsync => { c_rename = c_rename + 1u64 },
+            .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
+        }
+    }
+
+    raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
+
+    let total_hazards = raw_findings.len()
+    let cap = if max_findings == 0u64 || max_findings > total_hazards {
+        total_hazards
+    } else {
+        max_findings
+    }
+
+    let findings = Vec.with_capacity<ScanFinding>(cap)
+    for idx in 0..cap {
+        let rf = raw_findings[idx]
+        let proof_opt: Option<HazardProof> = if prove {
+            .Some(prove_hazard(rf))
+        } else {
+            .None
+        }
+        findings.push(ScanFinding {
+            hazard: rf.kind.code(),
+            severity: rf.kind.severity(),
+            file: rf.file.clone(),
+            line: rf.line,
+            function: rf.function.clone(),
+            detail: rf.detail.clone(),
+            snippet: rf.snippet.clone(),
+            proof: proof_opt,
+        })
+    }
+
+    let counts: Vec<HazardClassCount> = [
+        HazardClassCount { hazard: HazardKind.LeaseWithoutFencing.code(), count: c_lease },
+        HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: c_non_atomic },
+        HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: c_rmw },
+        HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
+    ]
+
+    ScanReport {
+        schema_version: "bsynth.scan.v1",
+        repo: repo_path.clone(),
+        prove,
+        include_tests,
+        files_scanned,
+        files_skipped,
+        lines_scanned,
+        elapsed_ms,
+        total_hazards,
+        shown_findings: findings.len(),
+        counts_by_class: counts,
+        findings,
+    }
+}
+
+/// Strictly read-only scan restricted to an explicit list of repo-relative paths.
+/// Used by `bsynth pr-check` (diff-only gating) and `bsynth nightwatch` (post-fix verification).
+pub fn scan_selected_files(
+    cfg: ScanConfig,
+    rel_files: Vec<str>,
+) -> ScanReport
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let timer = std.time.Timer.start()
+    let root = std.sys.Fs.resolve(cfg.repo_path)?
+    let rules = load_gitignore(root)
+
+    let seen = Vec.new<str>()
+    let raw_findings = Vec.new<RawFinding>()
+    let files_scanned: u64 = 0u64
+    let files_skipped: u64 = 0u64
+    let lines_scanned: u64 = 0u64
+
+    for raw_rel in rel_files {
+        let rel = normalize_rel_path(raw_rel)
+        if rel.is_empty() || seen.contains(rel) {
+            continue
+        }
+        seen.push(rel.clone())
+        if should_skip_selected_rel(rel, rules, cfg.include_tests) {
+            files_skipped = files_skipped + 1u64
+            continue
+        }
+        let base = path_basename(rel)
+        let .Some(lang) = detect_lang(base) else {
+            files_skipped = files_skipped + 1u64
+            continue
+        }
+        let full = std.path.join(root, rel)
+        let exists = try {
+            std.sys.Fs.exists(full)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            files_skipped = files_skipped + 1u64
+            continue
+        }
+        let content_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                files_skipped = files_skipped + 1u64
+                .None
+            },
+        }
+        let .Some(text) = content_opt else { continue }
+        files_scanned = files_scanned + 1u64
+        for _ in text.lines() {
+            lines_scanned = lines_scanned + 1u64
+        }
+        let blocks = extract_fn_blocks(text, lang)
+        for blk in blocks {
+            analyze_fn_block(rel, lang, blk, mut raw_findings)
+        }
+    }
+
+    let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    finalize_scan_report(
+        cfg.repo_path,
+        cfg.prove,
+        cfg.include_tests,
+        cfg.max_findings,
+        files_scanned,
+        files_skipped,
+        lines_scanned,
+        mut raw_findings,
+        elapsed_ms,
+    )
+}
+
+/// Anti-BS post-fix safety contract check for `bsynth nightwatch`.
+/// Verifies that after a fixer modifies `rel_file`:
+/// 1. The file is non-empty and still defines `target_fn` (if named),
+/// 2. Zero crash/concurrency hazards remain anywhere in the file,
+/// 3. The required durability/concurrency hardening mechanism for `kind` is genuinely present.
+pub fn verify_hardened_file_contract(
+    text: str,
+    rel_file: str,
+    target_fn: str,
+    kind: HazardKind,
+) -> (bool, str) {
+    if text.trim().is_empty() {
+        return (false, "post-fix file '${rel_file}' is empty")
+    }
+    let base = path_basename(rel_file)
+    let .Some(lang) = detect_lang(base) else {
+        return (false, "unsupported file language for '${rel_file}'")
+    }
+
+    let blocks = extract_fn_blocks(text, lang)
+    let found_fn = target_fn == "<module>" || target_fn.is_empty()
+    let raw_findings = Vec.new<RawFinding>()
+    let code_all = ""
+    let has_atomic_rename = false
+
+    for blk in blocks {
+        if blk.name == target_fn {
+            found_fn = true
+        }
+        for ln in blk.lines {
+            code_all.push(ln.code)
+            code_all.push("\n")
+            if is_file_rename_line(ln.code, lang) {
+                has_atomic_rename = true
+            }
+        }
+        analyze_fn_block(rel_file, lang, blk, mut raw_findings)
+    }
+
+    if !found_fn {
+        return (false, "target function '${target_fn}' was removed from '${rel_file}' (refusing destructive deletion)")
+    }
+    if !raw_findings.is_empty() {
+        let first = raw_findings[0]
+        return (false, "post-fix scan still found ${raw_findings.len()} hazard(s): ${first.kind.code()} at ${first.file}:${first.line} (${first.function})")
+    }
+
+    let lower_all = to_ascii_lower(code_all)
+    match kind {
+        .NonAtomicStateWrite => {
+            let has_atomic = has_atomic_rename || is_safe_atomic_call(lower_all)
+            let has_fsync = fn_has_fsync_guard(lower_all)
+            if !has_atomic {
+                return (false, "post-fix '${rel_file}' lacks atomic temp-file + rename/replace hardening")
+            }
+            if !has_fsync {
+                return (false, "post-fix '${rel_file}' lacks fsync/durable flush before atomic rename")
+            }
+            (true, "verified atomic temp-file + fsync + replace hardening with 0 remaining hazards")
+        },
+        .RenameWithoutFsync => {
+            if !fn_has_fsync_guard(lower_all) {
+                return (false, "post-fix '${rel_file}' still lacks fsync/fdatasync durability guard")
+            }
+            (true, "verified fsync durability guard with 0 remaining hazards")
+        },
+        .UnlockedRmw => {
+            if !fn_has_lock_guard(lower_all) {
+                return (false, "post-fix '${rel_file}' still lacks exclusive file-lock guard")
+            }
+            (true, "verified exclusive lock guard around RMW with 0 remaining hazards")
+        },
+        .LeaseWithoutFencing => {
+            if !fn_has_fencing_guard(lower_all) {
+                return (false, "post-fix '${rel_file}' still lacks monotonic fencing token/epoch check")
+            }
+            (true, "verified monotonic fencing token/epoch guard with 0 remaining hazards")
+        },
+    }
+}
+
 /// Walk `cfg.repo_path` strictly read-only, detect all 4 crash/concurrency hazard classes,
 /// and optionally attach shrunk `<= 4`-step `CrashFs` + `DetClock` proofs (`cfg.prove`).
 pub fn scan_repo(cfg: ScanConfig) -> ScanReport
@@ -1436,71 +1737,18 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
         }
     }
 
-    // Count totals across every class before applying --max-findings cap.
-    let c_non_atomic: u64 = 0u64
-    let c_rmw: u64 = 0u64
-    let c_rename: u64 = 0u64
-    let c_lease: u64 = 0u64
-    for rf in raw_findings {
-        match rf.kind {
-            .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
-            .UnlockedRmw => { c_rmw = c_rmw + 1u64 },
-            .RenameWithoutFsync => { c_rename = c_rename + 1u64 },
-            .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
-        }
-    }
-
-    raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
-
-    let total_hazards = raw_findings.len()
-    let cap = if cfg.max_findings == 0u64 || cfg.max_findings > total_hazards {
-        total_hazards
-    } else {
-        cfg.max_findings
-    }
-
-    let findings = Vec.with_capacity<ScanFinding>(cap)
-    for idx in 0..cap {
-        let rf = raw_findings[idx]
-        let proof_opt: Option<HazardProof> = if cfg.prove {
-            .Some(prove_hazard(rf))
-        } else {
-            .None
-        }
-        findings.push(ScanFinding {
-            hazard: rf.kind.code(),
-            severity: rf.kind.severity(),
-            file: rf.file.clone(),
-            line: rf.line,
-            function: rf.function.clone(),
-            detail: rf.detail.clone(),
-            snippet: rf.snippet.clone(),
-            proof: proof_opt,
-        })
-    }
-
-    let counts: Vec<HazardClassCount> = [
-        HazardClassCount { hazard: HazardKind.LeaseWithoutFencing.code(), count: c_lease },
-        HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: c_non_atomic },
-        HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: c_rmw },
-        HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
-    ]
-
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
-    ScanReport {
-        schema_version: "bsynth.scan.v1",
-        repo: cfg.repo_path.clone(),
-        prove: cfg.prove,
-        include_tests: cfg.include_tests,
+    finalize_scan_report(
+        cfg.repo_path,
+        cfg.prove,
+        cfg.include_tests,
+        cfg.max_findings,
         files_scanned,
         files_skipped,
         lines_scanned,
+        mut raw_findings,
         elapsed_ms,
-        total_hazards,
-        shown_findings: findings.len(),
-        counts_by_class: counts,
-        findings,
-    }
+    )
 }
 
 // ============================================================================

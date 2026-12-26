@@ -6,7 +6,7 @@ pub fn version() -> str {
 
 priv fn usage_text() -> str {
     let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt   --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief  --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan   --repo PATH [--prove] [--max-findings N] [--include-tests] [--json]\n  bsynth models [--json]\n  bsynth --version | --help\n"
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json]\n  bsynth nightwatch --repo PATH [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -627,6 +627,304 @@ priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
     }
 }
 
+priv fn cmd_pr_check(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let repo_opt: Option<str> = .None
+    let base_ref = "main"
+    let head_ref = "HEAD"
+    let include_dirty = false
+    let prove = false
+    let max_findings: u64 = 50u64
+    let fail_on = FailOnPolicy.High
+    let include_tests = false
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" || a == "-r" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: ${a} requires a directory path")
+                return 2u8
+            }
+            repo_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--base" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --base requires a git ref")
+                return 2u8
+            }
+            base_ref = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--head" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --head requires a git ref")
+                return 2u8
+            }
+            head_ref = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--max-findings" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --max-findings requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --max-findings '${args[i + 1u64]}'")
+                return 2u8
+            }
+            max_findings = v
+            i = i + 2u64
+        } else if a == "--fail-on" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --fail-on requires critical|high|none")
+                return 2u8
+            }
+            let .Some(p) = FailOnPolicy.parse(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --fail-on '${args[i + 1u64]}' (expected critical, high, or none)")
+                return 2u8
+            }
+            fail_on = p
+            i = i + 2u64
+        } else if a == "--include-dirty" {
+            include_dirty = true
+            i = i + 1u64
+        } else if a == "--prove" {
+            prove = true
+            i = i + 1u64
+        } else if a == "--include-tests" {
+            include_tests = true
+            i = i + 1u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth pr-check`")
+            return 2u8
+        }
+    }
+
+    // Honor BSYNTH_OFF=1 as an instant zero-I/O exit 0 no-op.
+    if is_bsynth_off() {
+        let rep = try {
+            run_pr_check(PrCheckConfig {
+                repo_path: repo_opt ?? ".",
+                base_ref,
+                head_ref,
+                include_dirty,
+                prove,
+                max_findings,
+                fail_on,
+                include_tests,
+            })?
+        } catch {
+            std.sys.IoError { .. } => {
+                return 0u8
+            },
+        }
+        let out = if as_json {
+            format_pr_check_json(rep)
+        } else {
+            format_pr_check_text(rep)
+        }
+        return write_line(out)
+    }
+
+    let .Some(repo_path) = repo_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth pr-check` requires --repo PATH")
+        return 2u8
+    }
+
+    let exists = try {
+        std.sys.Fs.exists(repo_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        std.sys.Stdio.eprintln("error: repo path '${repo_path}' does not exist")
+        return 2u8
+    }
+
+    let report = try {
+        run_pr_check(PrCheckConfig {
+            repo_path,
+            base_ref,
+            head_ref,
+            include_dirty,
+            prove,
+            max_findings,
+            fail_on,
+            include_tests,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: pr-check failure (${kind.message()}): ${path}")
+            return 1u8
+        },
+    }
+
+    let out = if as_json {
+        format_pr_check_json(report)
+    } else {
+        format_pr_check_text(report)
+    }
+    let io_rc = write_line(out)
+    if io_rc != 0u8 {
+        return io_rc
+    }
+    if report.should_fail {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn cmd_nightwatch(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let repo_opt: Option<str> = .None
+    let model_cmd = ""
+    let max_fixes: u64 = 1u64
+    let chaos_runs: u64 = 50000u64
+    let gate_cmd = ""
+    let dry_run = false
+    let out_dir = ""
+    let timeout_ms: u64 = 120000u64
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" || a == "-r" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: ${a} requires a directory path")
+                return 2u8
+            }
+            repo_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--model-cmd" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --model-cmd requires a command string")
+                return 2u8
+            }
+            model_cmd = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--max-fixes" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --max-fixes requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --max-fixes '${args[i + 1u64]}'")
+                return 2u8
+            }
+            max_fixes = v
+            i = i + 2u64
+        } else if a == "--chaos-runs" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --chaos-runs requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --chaos-runs '${args[i + 1u64]}'")
+                return 2u8
+            }
+            chaos_runs = v
+            i = i + 2u64
+        } else if a == "--gate-cmd" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --gate-cmd requires a command string")
+                return 2u8
+            }
+            gate_cmd = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--out-dir" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --out-dir requires a directory path")
+                return 2u8
+            }
+            out_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--timeout-ms" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --timeout-ms requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --timeout-ms '${args[i + 1u64]}'")
+                return 2u8
+            }
+            timeout_ms = v
+            i = i + 2u64
+        } else if a == "--dry-run" {
+            dry_run = true
+            i = i + 1u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth nightwatch`")
+            return 2u8
+        }
+    }
+
+    let .Some(repo_path) = repo_opt else {
+        std.sys.Stdio.eprintln("error: `bsynth nightwatch` requires --repo PATH")
+        return 2u8
+    }
+    if !dry_run && model_cmd.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: `bsynth nightwatch` requires --model-cmd CMD (or pass --dry-run)")
+        return 2u8
+    }
+    if max_fixes == 0u64 || chaos_runs == 0u64 {
+        std.sys.Stdio.eprintln("error: --max-fixes and --chaos-runs must be > 0")
+        return 2u8
+    }
+
+    let exists = try {
+        std.sys.Fs.exists(repo_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        std.sys.Stdio.eprintln("error: repo path '${repo_path}' does not exist")
+        return 2u8
+    }
+
+    let report = try {
+        run_nightwatch(NightwatchConfig {
+            repo_path,
+            model_cmd,
+            max_fixes,
+            chaos_runs,
+            gate_cmd,
+            dry_run,
+            out_dir,
+            timeout_ms,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: nightwatch failure (${kind.message()}): ${path}")
+            return 1u8
+        },
+    }
+
+    let out = if as_json {
+        format_nightwatch_json(report)
+    } else {
+        format_nightwatch_text(report)
+    }
+    let io_rc = write_line(out)
+    if io_rc != 0u8 {
+        return io_rc
+    }
+    if report.status == "REJECTED_FAKE_FIX" || report.status == "PARTIAL_VERIFIED" {
+        1u8
+    } else {
+        0u8
+    }
+}
+
 pub fn run_cli(args: Vec<str>) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
@@ -659,6 +957,12 @@ pub fn run_cli(args: Vec<str>) -> u8
     }
     if sub == "scan" {
         return cmd_scan(args)
+    }
+    if sub == "pr-check" {
+        return cmd_pr_check(args)
+    }
+    if sub == "nightwatch" {
+        return cmd_nightwatch(args)
     }
     std.sys.Stdio.eprintln("error: unknown subcommand '${sub}' (run `bsynth --help`)")
     2u8

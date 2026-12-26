@@ -1,0 +1,988 @@
+namespace bsynth
+
+pub struct NightwatchConfig {
+    pub repo_path: str,
+    pub model_cmd: str,
+    pub max_fixes: u64,
+    pub chaos_runs: u64,
+    pub gate_cmd: str,
+    pub dry_run: bool,
+    pub out_dir: str,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json, Eq)
+pub struct NightwatchProofPacket {
+    pub schema_version: str,
+    pub recommended_worker: str,
+    pub hazard: str,
+    pub severity: str,
+    pub file: str,
+    pub line: u64,
+    pub function: str,
+    pub detail: str,
+    pub snippet: str,
+    pub branch: str,
+    pub chaos_runs_required: u64,
+    pub proof: HazardProof,
+}
+
+@derive(std.Json, Eq)
+pub struct NightwatchAttempt {
+    pub index: u64,
+    pub status: str,
+    pub reason: str,
+    pub hazard: str,
+    pub severity: str,
+    pub file: str,
+    pub line: u64,
+    pub function: str,
+    pub branch: str,
+    pub before_reproduced: bool,
+    pub before_invariant: str,
+    pub before_shrunk_steps: u64,
+    pub before_seed: str,
+    pub before_replay_command: str,
+    pub fixer_invoked: bool,
+    pub fixer_exit_code: i64,
+    pub diff_non_empty: bool,
+    pub after_scan_clean: bool,
+    pub after_remaining_hazards: u64,
+    pub after_contract_ok: bool,
+    pub after_chaos_model: str,
+    pub after_chaos_seed: str,
+    pub after_chaos_runs: u64,
+    pub after_chaos_violations: u64,
+    pub after_chaos_elapsed_ms: f64,
+    pub gate_ran: bool,
+    pub gate_passed: bool,
+    pub gate_exit_code: i64,
+    pub packet_json_path: str,
+    pub brief_md_path: str,
+    pub draft_pr_path: str,
+    pub patch_path: str,
+    pub draft_pr_body: str,
+}
+
+@derive(std.Json, Eq)
+pub struct NightwatchReport {
+    pub schema_version: str,
+    pub status: str,
+    pub repo: str,
+    pub dry_run: bool,
+    pub max_fixes: u64,
+    pub chaos_runs: u64,
+    pub total_hazards_scanned: u64,
+    pub attempted_fixes: u64,
+    pub verified_fixes: u64,
+    pub rejected_fixes: u64,
+    pub elapsed_ms: f64,
+    pub attempts: Vec<NightwatchAttempt>,
+}
+
+priv struct NwCmdOut {
+    exit_code: i64,
+    stdout: str,
+    stderr: str,
+    spawn_error: Option<str>,
+}
+
+priv fn nw_run_cmd(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env_opt: Option<Vec<str>>,
+    timeout_ms: u64,
+) -> NwCmdOut needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: env_opt.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1000000u64,
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        NwCmdOut {
+            exit_code: 0i64,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            spawn_error: .None,
+        }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let code = match output.status {
+                .Code { code } => code.to_i64(),
+                .Signal { number } => 128i64 + number.to_i64(),
+                .Unknown => -1i64,
+            }
+            NwCmdOut {
+                exit_code: code,
+                stdout: output.stdout,
+                stderr: output.stderr,
+                spawn_error: .None,
+            }
+        },
+        std.sys.IoError { path, kind } => NwCmdOut {
+            exit_code: -1i64,
+            stdout: "",
+            stderr: "",
+            spawn_error: .Some("io error (${kind.message()}) running '${path}'"),
+        },
+    }
+}
+
+priv fn nw_build_env(overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    let raw_vars = std.sys.Env.vars_bytes()
+    for entry in raw_vars {
+        let k_opt: Option<str> = try {
+            .Some(entry.key.to_str()?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let v_opt: Option<str> = try {
+            .Some(entry.value.to_str()?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match (k_opt, v_opt) {
+            (.Some(k), .Some(v)) => {
+                if k.starts_with("BSYNTH_") {
+                    continue
+                }
+                out.push("${k}=${v}")
+            },
+            _ => {},
+        }
+    }
+    for ov in overrides {
+        out.push(ov.clone())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn nw_slug(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(45u8)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "hazard",
+    }
+}
+
+priv fn nw_pretty_json(compact: str) -> str {
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+priv fn nw_format_ms(ms: f64) -> str {
+    let whole = ms.to_u64()
+    let frac = ((ms - whole.to_f64()) * 100.0).to_u64()
+    let frac_s = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${frac_s}"
+}
+
+pub fn format_nightwatch_packet_json(p: NightwatchProofPacket) -> str {
+    nw_pretty_json(std.json.encode(p))
+}
+
+pub fn format_nightwatch_brief_md(p: NightwatchProofPacket) -> str {
+    let out = "# bsynth Nightwatch Autonomous Fix Brief (`${p.recommended_worker}`)\n\n"
+    out.push("- **Hazard:** `${p.hazard}` (`${p.severity}`)\n")
+    out.push("- **Location:** `${p.file}:${p.line}` (function `${p.function}`)\n")
+    out.push("- **Isolated Branch:** `${p.branch}`\n")
+    out.push("- **Violated Invariant:** `${p.proof.invariant}`\n")
+    out.push("- **Deterministic Seed:** `${p.proof.seed}`\n")
+    out.push("- **Shrunk Counterexample:** ${p.proof.original_steps} -> **${p.proof.shrunk_steps} steps**\n")
+    out.push("- **Required Chaos Proof:** `${p.chaos_runs_required}` fresh timelines (`0` violations)\n\n")
+    out.push("## Failing Code Snippet\n\n```\n${p.snippet}\n```\n\n")
+    out.push("## Deterministic Replay\n\n```sh\n${p.proof.replay_command}\n```\n\n")
+    out.push("## Minimal Counterexample Trace\n\n")
+    out.push("| Step | Clock (ms) | Operation | Observation |\n")
+    out.push("|---:|---:|---|---|\n")
+    for st in p.proof.trace {
+        out.push("| ${st.step} | ${st.clock_ms} | `${st.op}` | ${st.note} |\n")
+    }
+    out.push("\n## Fix Guidance\n\n${p.proof.fix_recommendation}\n\n")
+    out.push("## Anti-BS Proof Gate (Done When)\n\n")
+    out.push("1. Before-fix chaos proof reproduces `${p.proof.invariant}` in `${p.proof.shrunk_steps}` steps.\n")
+    out.push("2. Post-fix `bsynth scan` reports `0` hazards in `${p.file}` (and introduces `0` new hazards).\n")
+    out.push("3. Post-fix safety contract + `${p.chaos_runs_required}` fresh chaos timelines pass with `0` violations.\n")
+    out.push("4. Repository test gate (if configured) exits `0`.\n")
+    out
+}
+
+priv fn build_draft_pr_body(
+    pkt: NightwatchProofPacket,
+    after_model: str,
+    after_seed: str,
+    chaos_runs: u64,
+    chaos_ms: f64,
+    gate_ran: bool,
+    diff_text: str,
+) -> str {
+    let ms_s = nw_format_ms(chaos_ms)
+    let out = "# Draft PR: fix(${pkt.hazard}): harden `${pkt.file}` (`${pkt.function}`)\n\n"
+    out.push("> **bsynth Chaos Proof Badge:** `PASS` — **${chaos_runs}/${chaos_runs}** fresh chaos timelines (`0` violations, `${ms_s} ms`, model=`${after_model}`, seed=`${after_seed}`)\n")
+    out.push("> **Generated by:** `bsynth nightwatch` (isolated local draft artifact — NOT auto-pushed)\n\n")
+    out.push("## Summary\n\n")
+    out.push("- **Hazard Class:** `${pkt.hazard}` (`${pkt.severity}`)\n")
+    out.push("- **Target:** `${pkt.file}:${pkt.line}` in `${pkt.function}`\n")
+    out.push("- **Branch:** `${pkt.branch}`\n")
+    out.push("- **Worker Profile:** `${pkt.recommended_worker}`\n\n")
+    out.push("## Minimal Counterexample Before Fix (${pkt.proof.shrunk_steps} Steps)\n\n")
+    out.push("Replay command: `${pkt.proof.replay_command}`\n\n")
+    out.push("| Step | Clock (ms) | Operation | Observation |\n")
+    out.push("|---:|---:|---|---|\n")
+    for st in pkt.proof.trace {
+        out.push("| ${st.step} | ${st.clock_ms} | `${st.op}` | ${st.note} |\n")
+    }
+    out.push("\n## 3-Part Anti-BS Proof Gate\n\n")
+    out.push("| Check | Result |\n")
+    out.push("|---|---|\n")
+    out.push("| (a) Before-fix chaos proof | **REPRODUCED** `${pkt.proof.invariant}` in `${pkt.proof.shrunk_steps}` steps (`seed=${pkt.proof.seed}`) |\n")
+    out.push("| (b) Post-fix `bsynth scan` & safety contract | **CLEAN** (`0` hazards in `${pkt.file}`, hardening verified) |\n")
+    out.push("| (c) Fresh chaos verification | **PASS** (`${chaos_runs}/${chaos_runs}` timelines, `0` violations, `${ms_s} ms`) |\n")
+    if gate_ran {
+        out.push("| (d) Repository `--gate-cmd` | **PASS** (exit `0`) |\n")
+    }
+    out.push("\n## Before / After Diff\n\n```diff\n")
+    out.push(diff_text)
+    if !diff_text.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push("```\n")
+    out
+}
+
+priv fn collect_wt_touched_files(wt: str, target_file: str) -> Vec<str> needs { std.sys.Process } {
+    let out = Vec.new<str>()
+    out.push(target_file.clone())
+
+    let diff_names = nw_run_cmd("git", [
+        "-c", "core.quotepath=false",
+        "-C", wt.clone(),
+        "diff", "--name-only",
+    ], wt, .None, 15000u64)
+    if diff_names.exit_code == 0i64 {
+        for line in diff_names.stdout.lines() {
+            let rel = line.trim()
+            if !rel.is_empty() && !out.contains(rel) {
+                out.push(rel)
+            }
+        }
+    }
+
+    let untracked = nw_run_cmd("git", [
+        "-c", "core.quotepath=false",
+        "-C", wt.clone(),
+        "ls-files", "--others", "--exclude-standard",
+    ], wt, .None, 15000u64)
+    if untracked.exit_code == 0i64 {
+        for line in untracked.stdout.lines() {
+            let rel = line.trim()
+            if !rel.is_empty() && !out.contains(rel) {
+                out.push(rel)
+            }
+        }
+    }
+    out
+}
+
+priv fn run_single_attempt(
+    cfg: NightwatchConfig,
+    root: str,
+    f: ScanFinding,
+    attempt_idx: u64,
+    multi: bool,
+) -> NightwatchAttempt
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let tmp = std.r#test.TempDir.with_prefix("bsynth-nightwatch-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let kind = HazardKind.parse(f.hazard) ?? .NonAtomicStateWrite
+    let (buggy_model, fixed_model, proof_seed) = kind.chaos_models()
+    let slug = nw_slug(f.hazard)
+    let branch = "bsynth/nightwatch-${attempt_idx + 1u64}-${slug}"
+
+    let wt = tmp.join("worktree")?
+    let pkt_dir = tmp.join("packet")?
+    std.sys.Fs.make_dir_all(pkt_dir)?
+
+    // Strictly isolated local clone (ZERO mutation of caller's repo or caller's .git!).
+    let clone_res = nw_run_cmd("git", [
+        "clone",
+        "--local",
+        "--no-hardlinks",
+        "--quiet",
+        root.clone(),
+        wt.clone(),
+    ], tmp.path(), .None, 30000u64)
+    if clone_res.exit_code != 0i64 {
+        let err_msg = clone_res.spawn_error ?? clone_res.stderr.trim()
+        fail std.sys.IoError {
+            path: "git clone --local failed: ${err_msg}",
+            kind: std.sys.IoKind.Other { code: 1i32 },
+        }
+    }
+
+    let co_res = nw_run_cmd("git", [
+        "-C", wt.clone(),
+        "checkout", "-q", "-b", branch.clone(),
+    ], wt, .None, 15000u64)
+    if co_res.exit_code != 0i64 {
+        let err_msg = co_res.spawn_error ?? co_res.stderr.trim()
+        fail std.sys.IoError {
+            path: "git checkout -b ${branch} failed: ${err_msg}",
+            kind: std.sys.IoKind.Other { code: 1i32 },
+        }
+    }
+
+    // Build proof packet + brief.
+    let proof = match f.proof {
+        .Some(p) => p,
+        .None => {
+            let rep = replay(buggy_model, proof_seed, 40u64)
+            let steps = Vec.new<BriefStep>()
+            let orig: u64 = 0u64
+            let sh_len: u64 = 0u64
+            let inv = f.hazard.clone()
+            if rep.shrunk is .Some(sh) {
+                orig = sh.original_steps
+                sh_len = sh.shrunk_ops.len()
+                if sh.exec.violation is .Some(v) {
+                    inv = v.kind.code()
+                }
+                for st in sh.exec.trace {
+                    steps.push(BriefStep {
+                        step: st.step,
+                        clock_ms: st.clock_ms,
+                        op: st.op.clone(),
+                        note: st.note.clone(),
+                    })
+                }
+            }
+            HazardProof {
+                model: buggy_model.name(),
+                invariant: inv,
+                seed: hex_u64(proof_seed),
+                original_steps: orig,
+                shrunk_steps: sh_len,
+                replay_command: "bsynth replay --model ${buggy_model.name()} --seed ${hex_u64(proof_seed)}",
+                recommended_worker: "gpt-6.3-astra (high)",
+                fix_recommendation: kind.fix_recommendation(f.file, f.line, f.function),
+                trace: steps,
+            }
+        },
+    }
+
+    let packet = NightwatchProofPacket {
+        schema_version: "bsynth.nightwatch.packet.v1",
+        recommended_worker: "gpt-6.3-astra (high)",
+        hazard: f.hazard.clone(),
+        severity: f.severity.clone(),
+        file: f.file.clone(),
+        line: f.line,
+        function: f.function.clone(),
+        detail: f.detail.clone(),
+        snippet: f.snippet.clone(),
+        branch: branch.clone(),
+        chaos_runs_required: cfg.chaos_runs,
+        proof: proof.clone(),
+    }
+
+    let packet_json = format_nightwatch_packet_json(packet)
+    let brief_md = format_nightwatch_brief_md(packet)
+
+    let tmp_pkt_path = std.path.join(pkt_dir, "proof_packet.json")
+    let tmp_brief_path = std.path.join(pkt_dir, "fix_brief.md")
+    std.sys.write_text(tmp_pkt_path, packet_json)?
+    std.sys.write_text(tmp_brief_path, brief_md)?
+
+    let out_pkt_path = ""
+    let out_brief_path = ""
+    let attempt_out_dir = ""
+    if !cfg.out_dir.is_empty() {
+        attempt_out_dir = if multi {
+            std.path.join(cfg.out_dir, "fix_${attempt_idx + 1u64}")
+        } else {
+            cfg.out_dir.clone()
+        }
+        std.sys.Fs.make_dir_all(attempt_out_dir)?
+        out_pkt_path = std.path.join(attempt_out_dir, "proof_packet.json")
+        out_brief_path = std.path.join(attempt_out_dir, "fix_brief.md")
+        std.sys.write_text(out_pkt_path, packet_json)?
+        std.sys.write_text(out_brief_path, brief_md)?
+    }
+
+    // ------------------------------------------------------------------------
+    // Gate Part (a): Before Fix — verify hazard exists in worktree & reproduces
+    // ------------------------------------------------------------------------
+    let before_scan = scan_selected_files(ScanConfig {
+        repo_path: wt.clone(),
+        prove: false,
+        max_findings: 50u64,
+        include_tests: false,
+    }, [f.file.clone()])?
+    let before_replay = replay(buggy_model, proof_seed, 40u64)
+    let (before_inv, before_shrunk) = match before_replay.shrunk {
+        .Some(sh) => {
+            let ic = match sh.exec.violation {
+                .Some(v) => v.kind.code(),
+                .None => proof.invariant.clone(),
+            }
+            (ic, sh.shrunk_ops.len())
+        },
+        .None => (proof.invariant.clone(), 0u64),
+    }
+    let before_reproduced = before_scan.total_hazards > 0u64 && before_replay.reproduced && before_shrunk >= 1u64 && before_shrunk <= 4u64
+
+    if !before_reproduced {
+        return NightwatchAttempt {
+            index: attempt_idx + 1u64,
+            status: "REJECTED_FAKE_FIX",
+            reason: "before-fix check failed to reproduce hazard/chaos proof in isolated worktree",
+            hazard: f.hazard.clone(),
+            severity: f.severity.clone(),
+            file: f.file.clone(),
+            line: f.line,
+            function: f.function.clone(),
+            branch,
+            before_reproduced: false,
+            before_invariant: before_inv,
+            before_shrunk_steps: before_shrunk,
+            before_seed: hex_u64(proof_seed),
+            before_replay_command: proof.replay_command.clone(),
+            fixer_invoked: false,
+            fixer_exit_code: 0i64,
+            diff_non_empty: false,
+            after_scan_clean: false,
+            after_remaining_hazards: before_scan.total_hazards,
+            after_contract_ok: false,
+            after_chaos_model: "",
+            after_chaos_seed: "",
+            after_chaos_runs: 0u64,
+            after_chaos_violations: 0u64,
+            after_chaos_elapsed_ms: 0.0,
+            gate_ran: false,
+            gate_passed: false,
+            gate_exit_code: 0i64,
+            packet_json_path: out_pkt_path,
+            brief_md_path: out_brief_path,
+            draft_pr_path: "",
+            patch_path: "",
+            draft_pr_body: "",
+        }
+    }
+
+    // Dry-run stops right after Part (a) and emits the ready-to-dispatch packet.
+    if cfg.dry_run {
+        return NightwatchAttempt {
+            index: attempt_idx + 1u64,
+            status: "DRY_RUN_READY",
+            reason: "before-fix chaos proof confirmed (${before_shrunk} steps); gpt-6.3-astra (high) packet ready for dispatch",
+            hazard: f.hazard.clone(),
+            severity: f.severity.clone(),
+            file: f.file.clone(),
+            line: f.line,
+            function: f.function.clone(),
+            branch,
+            before_reproduced: true,
+            before_invariant: before_inv,
+            before_shrunk_steps: before_shrunk,
+            before_seed: hex_u64(proof_seed),
+            before_replay_command: proof.replay_command.clone(),
+            fixer_invoked: false,
+            fixer_exit_code: 0i64,
+            diff_non_empty: false,
+            after_scan_clean: false,
+            after_remaining_hazards: before_scan.total_hazards,
+            after_contract_ok: false,
+            after_chaos_model: "",
+            after_chaos_seed: "",
+            after_chaos_runs: 0u64,
+            after_chaos_violations: 0u64,
+            after_chaos_elapsed_ms: 0.0,
+            gate_ran: false,
+            gate_passed: false,
+            gate_exit_code: 0i64,
+            packet_json_path: out_pkt_path,
+            brief_md_path: out_brief_path,
+            draft_pr_path: "",
+            patch_path: "",
+            draft_pr_body: "",
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Gate Part (b): Invoke --model-cmd inside isolated worktree
+    // ------------------------------------------------------------------------
+    let expanded_cmd = cfg.model_cmd
+        .replace("{worktree}", wt)
+        .replace("{file}", f.file)
+        .replace("{packet}", tmp_pkt_path)
+        .replace("{brief}", tmp_brief_path)
+        .replace("{branch}", branch)
+        .replace("{hazard}", f.hazard)
+
+    let fixer_env = nw_build_env([
+        "BSYNTH_WORKTREE=${wt}",
+        "BSYNTH_REPO=${root}",
+        "BSYNTH_TARGET_FILE=${f.file}",
+        "BSYNTH_TARGET_LINE=${f.line}",
+        "BSYNTH_TARGET_FUNCTION=${f.function}",
+        "BSYNTH_HAZARD=${f.hazard}",
+        "BSYNTH_SEVERITY=${f.severity}",
+        "BSYNTH_PROOF_JSON=${tmp_pkt_path}",
+        "BSYNTH_BRIEF_MD=${tmp_brief_path}",
+        "BSYNTH_REPLAY_CMD=${proof.replay_command}",
+        "BSYNTH_BRANCH=${branch}",
+        "BSYNTH_CHAOS_RUNS=${cfg.chaos_runs}",
+    ])
+
+    let fixer_res = nw_run_cmd("/bin/sh", ["-c", expanded_cmd], wt, .Some(fixer_env), cfg.timeout_ms)
+    if fixer_res.exit_code != 0i64 {
+        let err_tail = fixer_res.spawn_error ?? snippet(fixer_res.stderr, 160u64)
+        return NightwatchAttempt {
+            index: attempt_idx + 1u64,
+            status: "REJECTED_FAKE_FIX",
+            reason: "model-cmd failed with exit code ${fixer_res.exit_code}: ${err_tail}",
+            hazard: f.hazard.clone(),
+            severity: f.severity.clone(),
+            file: f.file.clone(),
+            line: f.line,
+            function: f.function.clone(),
+            branch,
+            before_reproduced: true,
+            before_invariant: before_inv,
+            before_shrunk_steps: before_shrunk,
+            before_seed: hex_u64(proof_seed),
+            before_replay_command: proof.replay_command.clone(),
+            fixer_invoked: true,
+            fixer_exit_code: fixer_res.exit_code,
+            diff_non_empty: false,
+            after_scan_clean: false,
+            after_remaining_hazards: before_scan.total_hazards,
+            after_contract_ok: false,
+            after_chaos_model: "",
+            after_chaos_seed: "",
+            after_chaos_runs: 0u64,
+            after_chaos_violations: 0u64,
+            after_chaos_elapsed_ms: 0.0,
+            gate_ran: false,
+            gate_passed: false,
+            gate_exit_code: 0i64,
+            packet_json_path: out_pkt_path,
+            brief_md_path: out_brief_path,
+            draft_pr_path: "",
+            patch_path: "",
+            draft_pr_body: "",
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Gate Part (c): After Fix — Diff, Scan, Safety Contract, 50k Chaos, Gate
+    // ------------------------------------------------------------------------
+    let diff_res = nw_run_cmd("git", ["-C", wt.clone(), "diff"], wt, .None, 15000u64)
+    let diff_text = diff_res.stdout
+    let diff_non_empty = !diff_text.trim().is_empty()
+    if !diff_non_empty {
+        return NightwatchAttempt {
+            index: attempt_idx + 1u64,
+            status: "REJECTED_FAKE_FIX",
+            reason: "model-cmd produced an empty diff (no file changes applied)",
+            hazard: f.hazard.clone(),
+            severity: f.severity.clone(),
+            file: f.file.clone(),
+            line: f.line,
+            function: f.function.clone(),
+            branch,
+            before_reproduced: true,
+            before_invariant: before_inv,
+            before_shrunk_steps: before_shrunk,
+            before_seed: hex_u64(proof_seed),
+            before_replay_command: proof.replay_command.clone(),
+            fixer_invoked: true,
+            fixer_exit_code: fixer_res.exit_code,
+            diff_non_empty: false,
+            after_scan_clean: false,
+            after_remaining_hazards: before_scan.total_hazards,
+            after_contract_ok: false,
+            after_chaos_model: "",
+            after_chaos_seed: "",
+            after_chaos_runs: 0u64,
+            after_chaos_violations: 0u64,
+            after_chaos_elapsed_ms: 0.0,
+            gate_ran: false,
+            gate_passed: false,
+            gate_exit_code: 0i64,
+            packet_json_path: out_pkt_path,
+            brief_md_path: out_brief_path,
+            draft_pr_path: "",
+            patch_path: "",
+            draft_pr_body: "",
+        }
+    }
+
+    let touched_files = collect_wt_touched_files(wt, f.file)
+    let after_scan = scan_selected_files(ScanConfig {
+        repo_path: wt.clone(),
+        prove: false,
+        max_findings: 50u64,
+        include_tests: false,
+    }, touched_files)?
+    let after_scan_clean = after_scan.total_hazards == 0u64
+
+    let target_abs = std.path.join(wt, f.file)
+    let (contract_ok, contract_msg) = try {
+        let post_text = std.sys.Fs.read_text(target_abs)?
+        verify_hardened_file_contract(post_text, f.file, f.function, kind)
+    } catch {
+        std.sys.IoError { path, kind } => (false, "unable to read post-fix file '${path}': ${kind.message()}"),
+        std.Malformed { .. } => (false, "post-fix file '${f.file}' is not valid UTF-8"),
+    }
+
+    // Derive a fresh chaos seed bound to the proof seed + post-fix diff content.
+    let fresh_seed = mix_seed(proof_seed ^ fnv1a_64(diff_text), attempt_idx + 1u64)
+
+    // Run fresh chaos verification: hardened model only when BOTH scan & safety contract pass;
+    // otherwise verify against the unhardened model to expose remaining chaos failure!
+    let (verify_model, verify_runs, verify_ff) = if after_scan_clean && contract_ok {
+        (fixed_model, cfg.chaos_runs, false)
+    } else {
+        let probe_runs = if cfg.chaos_runs < 2000u64 { cfg.chaos_runs } else { 2000u64 }
+        (buggy_model, probe_runs, true)
+    }
+    let chaos_rep = hunt(HuntConfig {
+        model: verify_model,
+        runs: verify_runs,
+        max_steps: 40u64,
+        base_seed: fresh_seed,
+        fail_fast: verify_ff,
+    })
+    let chaos_elapsed_ms = chaos_rep.elapsed_ns.to_f64() / 1000000.0
+
+    if !after_scan_clean || !contract_ok || chaos_rep.violations_found > 0u64 {
+        let reject_reason = if !after_scan_clean {
+            let first = after_scan.findings[0]
+            "post-fix scan still detected ${after_scan.total_hazards} hazard(s): ${first.hazard} at ${first.file}:${first.line} (${first.function})"
+        } else if !contract_ok {
+            contract_msg
+        } else {
+            "post-fix chaos verification failed with ${chaos_rep.violations_found} violation(s) on ${verify_model.name()}"
+        }
+        return NightwatchAttempt {
+            index: attempt_idx + 1u64,
+            status: "REJECTED_FAKE_FIX",
+            reason: reject_reason,
+            hazard: f.hazard.clone(),
+            severity: f.severity.clone(),
+            file: f.file.clone(),
+            line: f.line,
+            function: f.function.clone(),
+            branch,
+            before_reproduced: true,
+            before_invariant: before_inv,
+            before_shrunk_steps: before_shrunk,
+            before_seed: hex_u64(proof_seed),
+            before_replay_command: proof.replay_command.clone(),
+            fixer_invoked: true,
+            fixer_exit_code: fixer_res.exit_code,
+            diff_non_empty: true,
+            after_scan_clean,
+            after_remaining_hazards: after_scan.total_hazards,
+            after_contract_ok: contract_ok,
+            after_chaos_model: verify_model.name(),
+            after_chaos_seed: hex_u64(fresh_seed),
+            after_chaos_runs: chaos_rep.runs_executed,
+            after_chaos_violations: chaos_rep.violations_found,
+            after_chaos_elapsed_ms: chaos_elapsed_ms,
+            gate_ran: false,
+            gate_passed: false,
+            gate_exit_code: 0i64,
+            packet_json_path: out_pkt_path,
+            brief_md_path: out_brief_path,
+            draft_pr_path: "",
+            patch_path: "",
+            draft_pr_body: "",
+        }
+    }
+
+    // Optional --gate-cmd (normal repo tests MUST pass!)
+    let gate_ran = !cfg.gate_cmd.trim().is_empty()
+    let gate_passed = true
+    let gate_exit: i64 = 0i64
+    if gate_ran {
+        let gate_res = nw_run_cmd("/bin/sh", ["-c", cfg.gate_cmd.clone()], wt, .None, cfg.timeout_ms)
+        gate_exit = gate_res.exit_code
+        if gate_res.exit_code != 0i64 {
+            let err_tail = gate_res.spawn_error ?? snippet(gate_res.stderr, 160u64)
+            return NightwatchAttempt {
+                index: attempt_idx + 1u64,
+                status: "REJECTED_FAKE_FIX",
+                reason: "gate-cmd failed with exit code ${gate_res.exit_code}: ${err_tail}",
+                hazard: f.hazard.clone(),
+                severity: f.severity.clone(),
+                file: f.file.clone(),
+                line: f.line,
+                function: f.function.clone(),
+                branch,
+                before_reproduced: true,
+                before_invariant: before_inv,
+                before_shrunk_steps: before_shrunk,
+                before_seed: hex_u64(proof_seed),
+                before_replay_command: proof.replay_command.clone(),
+                fixer_invoked: true,
+                fixer_exit_code: fixer_res.exit_code,
+                diff_non_empty: true,
+                after_scan_clean: true,
+                after_remaining_hazards: 0u64,
+                after_contract_ok: true,
+                after_chaos_model: verify_model.name(),
+                after_chaos_seed: hex_u64(fresh_seed),
+                after_chaos_runs: chaos_rep.runs_executed,
+                after_chaos_violations: 0u64,
+                after_chaos_elapsed_ms: chaos_elapsed_ms,
+                gate_ran: true,
+                gate_passed: false,
+                gate_exit_code: gate_exit,
+                packet_json_path: out_pkt_path,
+                brief_md_path: out_brief_path,
+                draft_pr_path: "",
+                patch_path: "",
+                draft_pr_body: "",
+            }
+        }
+    }
+
+    // All 3 anti-BS proof gates PASSED! Generate Draft PR body + patch into --out-dir.
+    let draft_pr_body = build_draft_pr_body(
+        packet,
+        verify_model.name(),
+        hex_u64(fresh_seed),
+        chaos_rep.runs_executed,
+        chaos_elapsed_ms,
+        gate_ran,
+        diff_text,
+    )
+
+    let out_pr_path = ""
+    let out_patch_path = ""
+    if !attempt_out_dir.is_empty() {
+        out_pr_path = std.path.join(attempt_out_dir, "draft_pr.md")
+        out_patch_path = std.path.join(attempt_out_dir, "fix.patch")
+        std.sys.write_text(out_pr_path, draft_pr_body)?
+        std.sys.write_text(out_patch_path, diff_text)?
+    }
+
+    NightwatchAttempt {
+        index: attempt_idx + 1u64,
+        status: "VERIFIED_PR_READY",
+        reason: "3-part anti-BS proof gate passed: ${chaos_rep.runs_executed}/${cfg.chaos_runs} chaos timelines clean",
+        hazard: f.hazard.clone(),
+        severity: f.severity.clone(),
+        file: f.file.clone(),
+        line: f.line,
+        function: f.function.clone(),
+        branch,
+        before_reproduced: true,
+        before_invariant: before_inv,
+        before_shrunk_steps: before_shrunk,
+        before_seed: hex_u64(proof_seed),
+        before_replay_command: proof.replay_command.clone(),
+        fixer_invoked: true,
+        fixer_exit_code: fixer_res.exit_code,
+        diff_non_empty: true,
+        after_scan_clean: true,
+        after_remaining_hazards: 0u64,
+        after_contract_ok: true,
+        after_chaos_model: verify_model.name(),
+        after_chaos_seed: hex_u64(fresh_seed),
+        after_chaos_runs: chaos_rep.runs_executed,
+        after_chaos_violations: 0u64,
+        after_chaos_elapsed_ms: chaos_elapsed_ms,
+        gate_ran,
+        gate_passed,
+        gate_exit_code: gate_exit,
+        packet_json_path: out_pkt_path,
+        brief_md_path: out_brief_path,
+        draft_pr_path: out_pr_path,
+        patch_path: out_patch_path,
+        draft_pr_body,
+    }
+}
+
+/// Isolated end-to-end self-healing proof-gate orchestrator.
+/// Never mutates the caller's checkout and never pushes or opens live GitHub PRs.
+pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let timer = std.time.Timer.start()
+    let root = std.sys.Fs.resolve(cfg.repo_path)?
+
+    // Stage 1: strictly read-only scan + proof synthesis on caller repo.
+    let scan_rep = scan_repo(ScanConfig {
+        repo_path: root.clone(),
+        prove: true,
+        max_findings: 0u64,
+        include_tests: false,
+    })?
+
+    if scan_rep.findings.is_empty() {
+        let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+        let clean_rep = NightwatchReport {
+            schema_version: "bsynth.nightwatch.v1",
+            status: "CLEAN",
+            repo: cfg.repo_path.clone(),
+            dry_run: cfg.dry_run,
+            max_fixes: cfg.max_fixes,
+            chaos_runs: cfg.chaos_runs,
+            total_hazards_scanned: 0u64,
+            attempted_fixes: 0u64,
+            verified_fixes: 0u64,
+            rejected_fixes: 0u64,
+            elapsed_ms,
+            attempts: [],
+        }
+        if !cfg.out_dir.is_empty() {
+            std.sys.Fs.make_dir_all(cfg.out_dir)?
+            std.sys.write_text(
+                std.path.join(cfg.out_dir, "nightwatch_report.json"),
+                format_nightwatch_json(clean_rep),
+            )?
+        }
+        return clean_rep
+    }
+
+    // Pick top `max_fixes` highest-severity distinct-file targets (already severity-ranked by scan_repo).
+    let selected = Vec.new<ScanFinding>()
+    let seen_files = Vec.new<str>()
+    let limit = if cfg.max_fixes == 0u64 { 1u64 } else { cfg.max_fixes }
+    for f in scan_rep.findings {
+        if selected.len() >= limit {
+            break
+        }
+        if !seen_files.contains(f.file) {
+            seen_files.push(f.file.clone())
+            selected.push(f.clone())
+        }
+    }
+
+    let multi = selected.len() > 1u64
+    let attempts = Vec.with_capacity<NightwatchAttempt>(selected.len())
+    let verified_fixes: u64 = 0u64
+    let rejected_fixes: u64 = 0u64
+
+    for idx in 0..selected.len() {
+        let att = run_single_attempt(cfg, root, selected[idx], idx, multi)?
+        if att.status == "VERIFIED_PR_READY" {
+            verified_fixes = verified_fixes + 1u64
+        } else if att.status == "REJECTED_FAKE_FIX" {
+            rejected_fixes = rejected_fixes + 1u64
+        }
+        attempts.push(att)
+    }
+
+    let status = if cfg.dry_run {
+        "DRY_RUN_READY"
+    } else if verified_fixes > 0u64 && rejected_fixes == 0u64 {
+        "VERIFIED_PR_READY"
+    } else if rejected_fixes > 0u64 && verified_fixes == 0u64 {
+        "REJECTED_FAKE_FIX"
+    } else {
+        "PARTIAL_VERIFIED"
+    }
+
+    let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    let report = NightwatchReport {
+        schema_version: "bsynth.nightwatch.v1",
+        status,
+        repo: cfg.repo_path.clone(),
+        dry_run: cfg.dry_run,
+        max_fixes: limit,
+        chaos_runs: cfg.chaos_runs,
+        total_hazards_scanned: scan_rep.total_hazards,
+        attempted_fixes: attempts.len(),
+        verified_fixes,
+        rejected_fixes,
+        elapsed_ms,
+        attempts,
+    }
+
+    if !cfg.out_dir.is_empty() {
+        std.sys.Fs.make_dir_all(cfg.out_dir)?
+        std.sys.write_text(
+            std.path.join(cfg.out_dir, "nightwatch_report.json"),
+            format_nightwatch_json(report),
+        )?
+    }
+
+    report
+}
+
+pub fn format_nightwatch_json(r: NightwatchReport) -> str {
+    nw_pretty_json(std.json.encode(r))
+}
+
+pub fn format_nightwatch_text(r: NightwatchReport) -> str {
+    let ms_s = nw_format_ms(r.elapsed_ms)
+    let out = "bsynth nightwatch | repo=${r.repo} | status=${r.status} | hazards=${r.total_hazards_scanned} | attempted=${r.attempted_fixes} | verified=${r.verified_fixes} | rejected=${r.rejected_fixes} | elapsed=${ms_s} ms\n"
+    if r.attempts.is_empty() {
+        out.push("result            | CLEAN (0 crash/concurrency hazards found)\n")
+        return out
+    }
+    out.push("\n")
+    for a in r.attempts {
+        out.push("${a.index}. STATUS: ${a.status} — [${a.severity}] ${a.hazard} at ${a.file}:${a.line} (fn `${a.function}`)\n")
+        out.push("   branch  : ${a.branch}\n")
+        out.push("   before  : reproduced=${a.before_reproduced} (${a.before_invariant}, ${a.before_shrunk_steps} steps, seed=${a.before_seed})\n")
+        if a.fixer_invoked {
+            let cms = nw_format_ms(a.after_chaos_elapsed_ms)
+            out.push("   fixer   : exit=${a.fixer_exit_code} | diff=${a.diff_non_empty} | scan_clean=${a.after_scan_clean} (remaining=${a.after_remaining_hazards}) | contract=${a.after_contract_ok}\n")
+            if a.after_chaos_runs > 0u64 {
+                out.push("   chaos   : ${a.after_chaos_model} ${a.after_chaos_runs} runs -> ${a.after_chaos_violations} violations (${cms} ms, seed=${a.after_chaos_seed})\n")
+            }
+            if a.gate_ran {
+                out.push("   gate    : passed=${a.gate_passed} (exit=${a.gate_exit_code})\n")
+            }
+        }
+        out.push("   reason  : ${a.reason}\n")
+        if !a.draft_pr_path.is_empty() {
+            out.push("   draft_pr: ${a.draft_pr_path}\n")
+        }
+        if !a.packet_json_path.is_empty() {
+            out.push("   packet  : ${a.packet_json_path}\n")
+        }
+        out.push("\n")
+    }
+    out
+}

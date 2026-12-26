@@ -1,0 +1,577 @@
+namespace bsynth
+
+priv fn test_git(repo: str, args: Vec<str>) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let argv = Vec.with_capacity<str>(args.len() + 2u64)
+    argv.push("-C")
+    argv.push(repo.clone())
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "git",
+        args: argv,
+        cwd: repo.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15000000000u64,
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        std.sys.Nonzero { output } => {
+            fail std.sys.IoError {
+                path: "git failed: ${output.stderr.trim()}",
+                kind: std.sys.IoKind.Other { code: 1i32 },
+            }
+        },
+        std.sys.IoError { path, kind } => {
+            fail std.sys.IoError { path, kind }
+        },
+    }
+}
+
+priv fn init_temp_git_repo(repo_dir: str)
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let _ = test_git(repo_dir, ["init", "-q", "-b", "main"])?
+    let _ = test_git(repo_dir, ["config", "user.name", "bsynth-test"])?
+    let _ = test_git(repo_dir, ["config", "user.email", "bsynth-test@example.invalid"])?
+}
+
+priv fn commit_all_temp_git(repo_dir: str, msg: str)
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let _ = test_git(repo_dir, ["add", "-A"])?
+    let _ = test_git(repo_dir, ["commit", "-q", "-m", msg.clone()])?
+}
+
+priv fn count_nightwatch_temp_dirs() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return 0u64
+        },
+    }
+    let count: u64 = 0u64
+    for e in entries {
+        if e.name.starts_with("bsynth-nightwatch-") {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn buggy_state_py() -> str {
+    let s = "import json\n"
+    s.push("from pathlib import Path\n\n")
+    s.push("def save_lock_state(state_path: Path, payload: dict) -> None:\n")
+    s.push("    state_path.write_text(json.dumps(payload), encoding='utf-8')\n")
+    s
+}
+
+priv fn legacy_buggy_py() -> str {
+    let s = "import json, time\n"
+    s.push("from pathlib import Path\n\n")
+    s.push("def legacy_reclaim_lock(lock_path: Path) -> None:\n")
+    s.push("    if time.time() - lock_path.stat().st_mtime > 30:\n")
+    s.push("        lock_path.unlink()\n\n")
+    s.push("def legacy_save_state(state_path: Path, data: dict) -> None:\n")
+    s.push("    state_path.write_text(json.dumps(data), encoding='utf-8')\n")
+    s
+}
+
+priv fn hardened_state_py() -> str {
+    let s = "import json, os\n"
+    s.push("from pathlib import Path\n\n")
+    s.push("def save_lock_state(state_path: Path, payload: dict) -> None:\n")
+    s.push("    tmp_path = state_path.parent / f'.{state_path.name}.tmp.{os.getpid()}'\n")
+    s.push("    with open(tmp_path, 'w', encoding='utf-8') as f:\n")
+    s.push("        f.write(json.dumps(payload, sort_keys=True))\n")
+    s.push("        f.flush()\n")
+    s.push("        os.fsync(f.fileno())\n")
+    s.push("    os.replace(tmp_path, state_path)\n")
+    s
+}
+
+priv fn smoke_test_py() -> str {
+    let s = "import json, tempfile\n"
+    s.push("from pathlib import Path\n")
+    s.push("from lock_store import save_lock_state\n\n")
+    s.push("with tempfile.TemporaryDirectory() as d:\n")
+    s.push("    p = Path(d) / 'state.json'\n")
+    s.push("    save_lock_state(p, {'ok': True, 'epoch': 1})\n")
+    s.push("    assert json.loads(p.read_text(encoding='utf-8')) == {'ok': True, 'epoch': 1}\n")
+    s
+}
+
+priv fn good_fixer_script_py() -> str {
+    let s = "import json, os\n"
+    s.push("from pathlib import Path\n\n")
+    s.push("wt = Path(os.environ['BSYNTH_WORKTREE'])\n")
+    s.push("target_rel = os.environ['BSYNTH_TARGET_FILE']\n")
+    s.push("pkt = json.loads(Path(os.environ['BSYNTH_PROOF_JSON']).read_text(encoding='utf-8'))\n")
+    s.push("assert pkt['recommended_worker'] == 'gpt-6.3-astra (high)'\n")
+    s.push("assert 1 <= pkt['proof']['shrunk_steps'] <= 4\n")
+    s.push("hardened = (\n")
+    s.push("    'import json, os\\n'\n")
+    s.push("    'from pathlib import Path\\n\\n'\n")
+    s.push("    'def save_lock_state(state_path: Path, payload: dict) -> None:\\n'\n")
+    s.push("    '    tmp_path = state_path.parent / f\".{state_path.name}.tmp.{os.getpid()}\"\\n'\n")
+    s.push("    '    with open(tmp_path, \"w\", encoding=\"utf-8\") as f:\\n'\n")
+    s.push("    '        f.write(json.dumps(payload, sort_keys=True))\\n'\n")
+    s.push("    '        f.flush()\\n'\n")
+    s.push("    '        os.fsync(f.fileno())\\n'\n")
+    s.push("    '    os.replace(tmp_path, state_path)\\n'\n")
+    s.push(")\n")
+    s.push("(wt / target_rel).write_text(hardened, encoding='utf-8')\n")
+    s
+}
+
+priv fn fake_partial_fixer_no_fsync_py() -> str {
+    let s = "import os\n"
+    s.push("from pathlib import Path\n\n")
+    s.push("wt = Path(os.environ['BSYNTH_WORKTREE'])\n")
+    s.push("target_rel = os.environ['BSYNTH_TARGET_FILE']\n")
+    s.push("partial = (\n")
+    s.push("    'import json, os\\n'\n")
+    s.push("    'from pathlib import Path\\n\\n'\n")
+    s.push("    'def save_lock_state(state_path: Path, payload: dict) -> None:\\n'\n")
+    s.push("    '    tmp_path = state_path.parent / f\".{state_path.name}.tmp.{os.getpid()}\"\\n'\n")
+    s.push("    '    tmp_path.write_text(json.dumps(payload), encoding=\"utf-8\")\\n'\n")
+    s.push("    '    os.replace(tmp_path, state_path)\\n'\n")
+    s.push(")\n")
+    s.push("(wt / target_rel).write_text(partial, encoding='utf-8')\n")
+    s
+}
+
+priv fn fake_comment_only_fixer_py() -> str {
+    let s = "import os\n"
+    s.push("from pathlib import Path\n\n")
+    s.push("wt = Path(os.environ['BSYNTH_WORKTREE'])\n")
+    s.push("p = wt / os.environ['BSYNTH_TARGET_FILE']\n")
+    s.push("p.write_text('# TODO: pretended to fix\\n' + p.read_text(encoding='utf-8'), encoding='utf-8')\n")
+    s
+}
+
+priv fn fake_destructive_fixer_py() -> str {
+    let s = "import os\n"
+    s.push("from pathlib import Path\n\n")
+    s.push("wt = Path(os.environ['BSYNTH_WORKTREE'])\n")
+    s.push("p = wt / os.environ['BSYNTH_TARGET_FILE']\n")
+    s.push("p.write_text('# deleted buggy function\\nPASS = True\\n', encoding='utf-8')\n")
+    s
+}
+
+test "pr_check_catches_new_non_atomic_write_in_lt_500ms_and_ignores_unchanged_files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-pr-buggy-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let repo = dir.path()
+        init_temp_git_repo(repo)?
+        // Base branch already has a legacy buggy file (unchanged by this PR).
+        std.sys.write_text(dir.join("legacy_unchanged.py")?, legacy_buggy_py())?
+        commit_all_temp_git(repo, "base commit with legacy file")?
+
+        // PR branch introduces ONE new non-atomic state write file.
+        let _ = test_git(repo, ["checkout", "-q", "-b", "feat/new-state"])?
+        std.sys.write_text(dir.join("new_state.py")?, buggy_state_py())?
+        commit_all_temp_git(repo, "add new_state.py")?
+
+        let head_before = test_git(repo, ["rev-parse", "HEAD"])?.trim()
+        let status_before = test_git(repo, ["status", "--porcelain"])?
+
+        let rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+
+        assert !rep.bypassed
+        assert rep.status == "FAIL"
+        assert rep.should_fail
+        assert rep.changed_files_total == 1u64
+        assert rep.files_scanned == 1u64
+        assert rep.total_hazards == 1u64
+        assert rep.high_hazards == 1u64
+        assert rep.critical_hazards == 0u64
+        assert rep.findings.len() == 1u64
+        assert rep.findings[0].file == "new_state.py"
+        assert rep.findings[0].hazard == "NON_ATOMIC_STATE_WRITE"
+        assert rep.findings[0].function == "save_lock_state"
+        assert rep.elapsed_ms < 500.0
+
+        // Shrunk 2-4 step proof attached with --prove.
+        let .Some(proof) = rep.findings[0].proof else {
+            assert false
+            return
+        }
+        assert proof.shrunk_steps >= 1u64
+        assert proof.shrunk_steps <= 4u64
+        assert proof.trace.len() == proof.shrunk_steps
+
+        // JSON round-trip check.
+        let json_str = format_pr_check_json(rep)
+        let decoded = std.json.decode<PrCheckReport>(json_str)?
+        assert decoded == rep
+
+        // --fail-on critical treats HIGH-only findings as ADVISORY (exit 0).
+        let rep_crit = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .Critical,
+            include_tests: false,
+        })?
+        assert !rep_crit.should_fail
+        assert rep_crit.status == "ADVISORY"
+        assert rep_crit.total_hazards == 1u64
+
+        // --fail-on none never fails even with hazards.
+        let rep_none = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .None,
+            include_tests: false,
+        })?
+        assert !rep_none.should_fail
+        assert rep_none.status == "ADVISORY"
+
+        // Strictly read-only: base repo HEAD and status unchanged before dirty test.
+        assert test_git(repo, ["rev-parse", "HEAD"])?.trim() == head_before
+        assert test_git(repo, ["status", "--porcelain"])? == status_before
+
+        // --include-dirty picks up an uncommitted dirty file in addition to PR diff.
+        std.sys.write_text(dir.join("dirty_state.py")?, buggy_state_py())?
+        let rep_dirty = run_pr_check(PrCheckConfig {
+            repo_path: repo,
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: true,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert rep_dirty.files_scanned == 2u64
+        assert rep_dirty.total_hazards == 2u64
+    }
+}
+
+test "pr_check_clean_pr_reports_zero_findings_and_exit_zero" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-pr-clean-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let repo = dir.path()
+        init_temp_git_repo(repo)?
+        // Legacy buggy file exists on main, untouched by PR.
+        std.sys.write_text(dir.join("legacy_unchanged.py")?, legacy_buggy_py())?
+        commit_all_temp_git(repo, "base commit")?
+
+        // Clean PR branch adds only properly hardened atomic+fsync code.
+        let _ = test_git(repo, ["checkout", "-q", "-b", "feat/hardened"])?
+        std.sys.write_text(dir.join("hardened_store.py")?, hardened_state_py())?
+        commit_all_temp_git(repo, "add hardened_store.py")?
+
+        let rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert rep.status == "PASS"
+        assert !rep.should_fail
+        assert rep.files_scanned == 1u64
+        assert rep.total_hazards == 0u64
+        assert rep.findings.is_empty()
+        assert rep.elapsed_ms < 500.0
+
+        // Also confirm CLI exits 0 on clean PR.
+        let rc = run_cli(["pr-check", "--repo", repo, "--base", "main", "--head", "HEAD", "--prove", "--json"])
+        assert rc == 0u8
+    }
+}
+
+test "nightwatch_full_3_part_anti_bs_loop_with_50k_chaos_and_zero_base_mutation" {
+    provide { std.sys.Host } {
+        let before_nw_dirs = count_nightwatch_temp_dirs()
+
+        let repo_dir = std.r#test.TempDir.with_prefix("bsynth-nw-repo-")?
+        defer std.r#test.TempDir.close_quiet(move repo_dir)
+        let aux_dir = std.r#test.TempDir.with_prefix("bsynth-nw-aux-")?
+        defer std.r#test.TempDir.close_quiet(move aux_dir)
+
+        let repo = repo_dir.path()
+        init_temp_git_repo(repo)?
+        let initial_buggy = buggy_state_py()
+        std.sys.write_text(repo_dir.join("lock_store.py")?, initial_buggy)?
+        std.sys.write_text(repo_dir.join("smoke_test.py")?, smoke_test_py())?
+        commit_all_temp_git(repo, "initial buggy lock_store")?
+
+        let fixer_path = aux_dir.join("good_fixer.py")?
+        std.sys.write_text(fixer_path, good_fixer_script_py())?
+        let out_dir = aux_dir.join("out")?
+        let dry_out_dir = aux_dir.join("dry_out")?
+
+        // Snapshot base repo state before running nightwatch.
+        let base_head = test_git(repo, ["rev-parse", "HEAD"])?.trim()
+        let base_branches = test_git(repo, ["branch", "--list"])?
+        let base_status = test_git(repo, ["status", "--porcelain"])?
+
+        // 1. Dry-run emits ready-to-dispatch gpt-6.3-astra packet without invoking fixer or emitting draft_pr.md.
+        let dry_rep = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            model_cmd: "",
+            max_fixes: 1u64,
+            chaos_runs: 50000u64,
+            gate_cmd: "",
+            dry_run: true,
+            out_dir: dry_out_dir.clone(),
+            timeout_ms: 30000u64,
+        })?
+        assert dry_rep.status == "DRY_RUN_READY"
+        assert dry_rep.attempts.len() == 1u64
+        assert dry_rep.attempts[0].before_reproduced
+        assert !dry_rep.attempts[0].fixer_invoked
+        assert std.sys.Fs.exists(std.path.join(dry_out_dir, "proof_packet.json"))?
+        assert std.sys.Fs.exists(std.path.join(dry_out_dir, "fix_brief.md"))?
+        assert !std.sys.Fs.exists(std.path.join(dry_out_dir, "draft_pr.md"))?
+
+        // 2. Full 3-part anti-BS self-healing loop with 50,000 fresh chaos timelines + gate command.
+        let report = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            model_cmd: "python3 ${fixer_path}",
+            max_fixes: 1u64,
+            chaos_runs: 50000u64,
+            gate_cmd: "python3 smoke_test.py",
+            dry_run: false,
+            out_dir: out_dir.clone(),
+            timeout_ms: 30000u64,
+        })?
+
+        assert report.status == "VERIFIED_PR_READY"
+        assert report.total_hazards_scanned == 1u64
+        assert report.attempted_fixes == 1u64
+        assert report.verified_fixes == 1u64
+        assert report.rejected_fixes == 0u64
+        assert report.attempts.len() == 1u64
+
+        let att = report.attempts[0]
+        assert att.status == "VERIFIED_PR_READY"
+        assert att.hazard == "NON_ATOMIC_STATE_WRITE"
+        assert att.file == "lock_store.py"
+        assert att.function == "save_lock_state"
+        assert att.before_reproduced
+        assert att.before_shrunk_steps >= 1u64
+        assert att.before_shrunk_steps <= 4u64
+        assert att.fixer_invoked
+        assert att.fixer_exit_code == 0i64
+        assert att.diff_non_empty
+        assert att.after_scan_clean
+        assert att.after_remaining_hazards == 0u64
+        assert att.after_contract_ok
+        assert att.after_chaos_runs == 50000u64
+        assert att.after_chaos_violations == 0u64
+        assert att.gate_ran
+        assert att.gate_passed
+        assert att.gate_exit_code == 0i64
+
+        // Verify emitted artifacts & JSON round-trips.
+        let pkt_raw = std.sys.Fs.read_text(std.path.join(out_dir, "proof_packet.json"))?
+        let pkt = std.json.decode<NightwatchProofPacket>(pkt_raw)?
+        assert pkt.recommended_worker == "gpt-6.3-astra (high)"
+        assert pkt.hazard == "NON_ATOMIC_STATE_WRITE"
+        assert pkt.proof.shrunk_steps <= 4u64
+
+        let brief_raw = std.sys.Fs.read_text(std.path.join(out_dir, "fix_brief.md"))?
+        assert brief_raw.contains("gpt-6.3-astra (high)")
+        assert brief_raw.contains("bsynth replay")
+
+        let pr_raw = std.sys.Fs.read_text(std.path.join(out_dir, "draft_pr.md"))?
+        assert pr_raw.contains("50000/50000")
+        assert pr_raw.contains("3-Part Anti-BS Proof Gate")
+        assert pr_raw.contains("os.fsync")
+        assert pr_raw.contains("os.replace")
+
+        let patch_raw = std.sys.Fs.read_text(std.path.join(out_dir, "fix.patch"))?
+        assert patch_raw.contains("+    os.replace(tmp_path, state_path)")
+
+        let rep_raw = std.sys.Fs.read_text(std.path.join(out_dir, "nightwatch_report.json"))?
+        let decoded_rep = std.json.decode<NightwatchReport>(rep_raw)?
+        assert decoded_rep == report
+
+        // Strictly ZERO mutation of base repository (HEAD, branches, status, file content).
+        assert test_git(repo, ["rev-parse", "HEAD"])?.trim() == base_head
+        assert test_git(repo, ["branch", "--list"])? == base_branches
+        assert test_git(repo, ["status", "--porcelain"])? == base_status
+        assert std.sys.Fs.read_text(repo_dir.join("lock_store.py")?)? == initial_buggy
+
+        // Zero leaked temp worktree dirs.
+        assert count_nightwatch_temp_dirs() == before_nw_dirs
+    }
+}
+
+test "nightwatch_negative_control_rejects_fake_partial_destructive_and_failing_gate_fixes" {
+    provide { std.sys.Host } {
+        let repo_dir = std.r#test.TempDir.with_prefix("bsynth-nw-neg-")?
+        defer std.r#test.TempDir.close_quiet(move repo_dir)
+        let aux_dir = std.r#test.TempDir.with_prefix("bsynth-nw-neg-aux-")?
+        defer std.r#test.TempDir.close_quiet(move aux_dir)
+
+        let repo = repo_dir.path()
+        init_temp_git_repo(repo)?
+        let initial_buggy = buggy_state_py()
+        std.sys.write_text(repo_dir.join("lock_store.py")?, initial_buggy)?
+        commit_all_temp_git(repo, "initial buggy file")?
+
+        let partial_fixer = aux_dir.join("partial_fixer.py")?
+        let comment_fixer = aux_dir.join("comment_fixer.py")?
+        let destructive_fixer = aux_dir.join("destructive_fixer.py")?
+        let good_fixer = aux_dir.join("good_fixer.py")?
+        std.sys.write_text(partial_fixer, fake_partial_fixer_no_fsync_py())?
+        std.sys.write_text(comment_fixer, fake_comment_only_fixer_py())?
+        std.sys.write_text(destructive_fixer, fake_destructive_fixer_py())?
+        std.sys.write_text(good_fixer, good_fixer_script_py())?
+
+        // (a) Partial fix: os.replace WITHOUT os.fsync -> caught as RENAME_WITHOUT_FSYNC + chaos failure -> REJECTED_FAKE_FIX!
+        let out_a = aux_dir.join("out_a")?
+        let rep_a = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            model_cmd: "python3 ${partial_fixer}",
+            max_fixes: 1u64,
+            chaos_runs: 1000u64,
+            gate_cmd: "",
+            dry_run: false,
+            out_dir: out_a.clone(),
+            timeout_ms: 30000u64,
+        })?
+        assert rep_a.status == "REJECTED_FAKE_FIX"
+        assert rep_a.verified_fixes == 0u64
+        assert rep_a.rejected_fixes == 1u64
+        assert !rep_a.attempts[0].after_scan_clean
+        assert rep_a.attempts[0].after_chaos_violations > 0u64
+        assert rep_a.attempts[0].draft_pr_path.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(out_a, "draft_pr.md"))?
+        assert !std.sys.Fs.exists(std.path.join(out_a, "fix.patch"))?
+
+        // (b) Comment-only fake fix -> REJECTED_FAKE_FIX, no PR!
+        let out_b = aux_dir.join("out_b")?
+        let rep_b = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            model_cmd: "python3 ${comment_fixer}",
+            max_fixes: 1u64,
+            chaos_runs: 1000u64,
+            gate_cmd: "",
+            dry_run: false,
+            out_dir: out_b.clone(),
+            timeout_ms: 30000u64,
+        })?
+        assert rep_b.status == "REJECTED_FAKE_FIX"
+        assert !rep_b.attempts[0].after_scan_clean
+        assert !std.sys.Fs.exists(std.path.join(out_b, "draft_pr.md"))?
+
+        // (c) Destructive fix deleting target function -> REJECTED_FAKE_FIX, no PR!
+        let out_c = aux_dir.join("out_c")?
+        let rep_c = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            model_cmd: "python3 ${destructive_fixer}",
+            max_fixes: 1u64,
+            chaos_runs: 1000u64,
+            gate_cmd: "",
+            dry_run: false,
+            out_dir: out_c.clone(),
+            timeout_ms: 30000u64,
+        })?
+        assert rep_c.status == "REJECTED_FAKE_FIX"
+        assert !rep_c.attempts[0].after_contract_ok
+        assert !std.sys.Fs.exists(std.path.join(out_c, "draft_pr.md"))?
+
+        // (d) Good fix but failing --gate-cmd -> REJECTED_FAKE_FIX, no PR!
+        let out_d = aux_dir.join("out_d")?
+        let rep_d = run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            model_cmd: "python3 ${good_fixer}",
+            max_fixes: 1u64,
+            chaos_runs: 1000u64,
+            gate_cmd: "exit 1",
+            dry_run: false,
+            out_dir: out_d.clone(),
+            timeout_ms: 30000u64,
+        })?
+        assert rep_d.status == "REJECTED_FAKE_FIX"
+        assert rep_d.attempts[0].gate_ran
+        assert !rep_d.attempts[0].gate_passed
+        assert rep_d.attempts[0].gate_exit_code == 1i64
+        assert !std.sys.Fs.exists(std.path.join(out_d, "draft_pr.md"))?
+
+        // Base repo remains 100% unmodified after all negative controls.
+        assert std.sys.Fs.read_text(repo_dir.join("lock_store.py")?)? == initial_buggy
+    }
+}
+
+test "pr_check_bsynth_off_bypass_json_roundtrip_and_cli_exit_zero" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        assert !is_bsynth_off()
+        std.sys.Env.Test.set("BSYNTH_OFF", "1")
+        assert is_bsynth_off()
+
+        let rep = run_pr_check(PrCheckConfig {
+            repo_path: "/nonexistent/should/not/be/touched",
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: true,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert rep.bypassed
+        assert rep.status == "BYPASSED"
+        assert !rep.should_fail
+        assert rep.files_scanned == 0u64
+        assert rep.total_hazards == 0u64
+        assert rep.findings.is_empty()
+
+        let json_str = format_pr_check_json(rep)
+        let decoded = std.json.decode<PrCheckReport>(json_str)?
+        assert decoded == rep
+
+        // CLI also exits 0 instantaneously even for a bogus repo path when BSYNTH_OFF=1.
+        let rc = run_cli(["pr-check", "--repo", "/nonexistent/should/not/be/touched", "--prove", "--json"])
+        assert rc == 0u8
+
+        // Unsetting BSYNTH_OFF restores normal flag/repo validation.
+        std.sys.Env.Test.unset("BSYNTH_OFF")
+        assert !is_bsynth_off()
+        assert run_cli(["pr-check", "--repo", "/no/such/repo"]) == 2u8
+        assert run_cli(["pr-check", "--repo", ".", "--fail-on", "invalid"]) == 2u8
+        assert run_cli(["nightwatch", "--repo", "/no/such/repo", "--dry-run"]) == 2u8
+        assert run_cli(["nightwatch", "--repo", "."]) == 2u8
+    }
+}
