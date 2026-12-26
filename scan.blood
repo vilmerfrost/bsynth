@@ -7,6 +7,7 @@ pub enum HazardKind {
     UnlockedRmw,
     RenameWithoutFsync,
     LeaseWithoutFencing,
+    ToctouCheckThenAct,
 }
 
 pub fn HazardKind.code(h: HazardKind) -> str {
@@ -15,6 +16,7 @@ pub fn HazardKind.code(h: HazardKind) -> str {
         .UnlockedRmw => "UNLOCKED_RMW",
         .RenameWithoutFsync => "RENAME_WITHOUT_FSYNC",
         .LeaseWithoutFencing => "LEASE_WITHOUT_FENCING",
+        .ToctouCheckThenAct => "TOCTOU_CHECK_THEN_ACT",
     }
 }
 
@@ -23,6 +25,7 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     if code == "UNLOCKED_RMW" { return .Some(.UnlockedRmw) }
     if code == "RENAME_WITHOUT_FSYNC" { return .Some(.RenameWithoutFsync) }
     if code == "LEASE_WITHOUT_FENCING" { return .Some(.LeaseWithoutFencing) }
+    if code == "TOCTOU_CHECK_THEN_ACT" { return .Some(.ToctouCheckThenAct) }
     .None
 }
 
@@ -33,13 +36,14 @@ pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
         .UnlockedRmw => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64),
         .RenameWithoutFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
         .LeaseWithoutFencing => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
+        .ToctouCheckThenAct => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
     }
 }
 
 pub fn HazardKind.severity(h: HazardKind) -> str {
     match h {
         .LeaseWithoutFencing => "CRITICAL",
-        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync => "HIGH",
+        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync | .ToctouCheckThenAct => "HIGH",
     }
 }
 
@@ -49,6 +53,7 @@ pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
         .NonAtomicStateWrite => 1u64,
         .UnlockedRmw => 2u64,
         .RenameWithoutFsync => 3u64,
+        .ToctouCheckThenAct => 4u64,
     }
 }
 
@@ -58,6 +63,7 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .UnlockedRmw => "Read-modify-write on state/JSON/lock file without advisory or exclusive file lock (vulnerable to lost updates under concurrent writers)",
         .RenameWithoutFsync => "Temp-file write + atomic rename without fsync/fdatasync before rename (vulnerable to zero-byte or reverted file after power loss)",
         .LeaseWithoutFencing => "TTL/stale-lease takeover without monotonic fencing token or epoch check (vulnerable to split-brain dual owners)",
+        .ToctouCheckThenAct => "Check-then-act filesystem race (exists() followed by unprotected open/unlink/create without FileNotFoundError/ENOENT, O_EXCL, or lock)",
     }
 }
 
@@ -67,6 +73,7 @@ pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: 
         .UnlockedRmw => "In ${file}:${line} (${func}), wrap the read-modify-write critical section in an exclusive file lock (fcntl.flock / Fs.with_lock / O_EXCL) acquired before reading and held until the atomic rename commits.",
         .RenameWithoutFsync => "In ${file}:${line} (${func}), call f.flush() and os.fsync(f.fileno()) on the temporary file descriptor before os.replace/rename (and fsync the parent directory for full durability).",
         .LeaseWithoutFencing => "In ${file}:${line} (${func}), persist a strictly monotonic fencing token/epoch in the lease file, increment it on every reclaim, and reject any protected write or release whose token does not match the durable lease.",
+        .ToctouCheckThenAct => "In ${file}:${line} (${func}), eliminate the racy exists() pre-check; perform the operation directly and handle FileNotFoundError/ENOENT (or use missing_ok=True / exist_ok=True / O_EXCL / exclusive lock).",
     }
 }
 
@@ -242,14 +249,85 @@ priv fn is_always_skipped_dir(name: str) -> bool {
 }
 
 priv fn is_test_dir_name(name: str) -> bool {
-    name == "tests" || name == "test" || name == "__tests__"
+    let low = to_ascii_lower(name)
+    if low == "tests"
+        || low == "test"
+        || low == "__tests__"
+        || low == "testing"
+        || low == "testbed"
+        || low == "smoke"
+        || low == "fixtures"
+        || low == "fixture"
+        || low == "__fixtures__"
+        || low == "mocks"
+        || low == "mock"
+        || low == "__mocks__"
+        || low == "test-fixtures"
+        || low == "test_data"
+        || low == "testdata"
+        || low == "doc"
+        || low == "docs"
+        || low == "examples"
+        || low == "example"
+        || low == "samples"
+        || low == "sample"
+        || low == "bench"
+        || low == "benchmarks"
+        || low == "benchmark"
+        || low == "scripts"
+        || low == "script"
+        || low == "buildscript"
+        || low == ".github"
+        || low == ".vscode"
+    {
+        return true
+    }
+    low.starts_with("test-")
+        || low.starts_with("mock-")
+        || low.contains("-test-")
+        || low.ends_with("-test")
+        || low.ends_with("-tests")
+        || low.ends_with("_test")
+        || low.ends_with("_tests")
+        || low.ends_with("-mock")
+        || low.ends_with("-mocks")
+        || low.ends_with("-bench")
+        || low.ends_with("_bench")
+        || low.ends_with("benchmarks")
+        || low == "importbench"
 }
 
 priv fn is_test_file_name(name: str) -> bool {
-    if name.starts_with("test_") {
+    let low = to_ascii_lower(name)
+    if low.starts_with("test_")
+        || low.starts_with("test-")
+        || low.starts_with("mock_")
+        || low.starts_with("mock-")
+        || low.starts_with("fixture_")
+        || low.starts_with("fixture-")
+        || low.starts_with("build-")
+    {
         return true
     }
-    if name.contains("_test.") || name.contains("_tests.") || name.contains(".test.") || name.contains(".spec.") {
+    if low.contains("_test.")
+        || low.contains("_tests.")
+        || low.contains(".test.")
+        || low.contains(".spec.")
+        || low.contains(".mock.")
+        || low.contains(".fixture.")
+        || low.contains("mock.")
+        || low.ends_with(".d.ts")
+        || low.ends_with(".min.js")
+        || low.ends_with(".bundle.js")
+        || low.ends_with("bench.py")
+        || low.ends_with("bench.ts")
+        || low.ends_with("bench.js")
+        || low.starts_with("gulpfile.")
+        || low.starts_with("webpack.")
+        || low.starts_with("rollup.")
+        || low.starts_with("vite.config.")
+        || low.starts_with("esbuild.")
+    {
         return true
     }
     false
@@ -275,6 +353,7 @@ priv fn is_ignored(rules: Vec<IgnoreRule>, rel_path: str, name: str, is_dir: boo
 
 priv fn detect_lang(name: str) -> Option<SourceLang> {
     if name.ends_with(".py") { return .Some(.Python) }
+    if name.ends_with(".d.ts") { return .None }
     if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".js") { return .Some(.JsTs) }
     if name.ends_with(".blood") { return .Some(.Blood) }
     .None
@@ -548,6 +627,26 @@ priv fn find_substr(hay: str, needle: str) -> Option<u64> {
     }
 }
 
+priv fn is_js_control_keyword(nm: str) -> bool {
+    nm == "if"
+        || nm == "for"
+        || nm == "while"
+        || nm == "switch"
+        || nm == "catch"
+        || nm == "return"
+        || nm == "throw"
+        || nm == "new"
+        || nm == "typeof"
+        || nm == "await"
+        || nm == "super"
+        || nm == "else"
+        || nm == "do"
+        || nm == "try"
+        || nm == "class"
+        || nm == "interface"
+        || nm == "namespace"
+}
+
 priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
     match lang {
         .Python => {
@@ -587,6 +686,44 @@ priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
                 let nm = extract_ident_after(trimmed, off)
                 if !nm.is_empty() { return .Some(nm) }
             }
+            // TypeScript / ES class method headers: `[public|private|protected|static|readonly|override|async]* name(...)`
+            if trimmed.contains("(") && !trimmed.ends_with(";") && !trimmed.contains("=") {
+                let rest = trimmed.clone()
+                let changed = true
+                while changed {
+                    changed = false
+                    if rest.starts_with("public ") { rest = rest[7..rest.len()].trim(); changed = true }
+                    else if rest.starts_with("private ") { rest = rest[8..rest.len()].trim(); changed = true }
+                    else if rest.starts_with("protected ") { rest = rest[10..rest.len()].trim(); changed = true }
+                    else if rest.starts_with("static ") { rest = rest[7..rest.len()].trim(); changed = true }
+                    else if rest.starts_with("async ") { rest = rest[6..rest.len()].trim(); changed = true }
+                    else if rest.starts_with("override ") { rest = rest[9..rest.len()].trim(); changed = true }
+                    else if rest.starts_with("readonly ") { rest = rest[9..rest.len()].trim(); changed = true }
+                }
+                if find_substr(rest, "(") is .Some(lp) {
+                    if lp > 0u64 {
+                        let cand = rest[0..lp].trim()
+                        // Strip optional generic params `foo<T>(`
+                        let clean_nm = if find_substr(cand, "<") is .Some(lt) {
+                            cand[0..lt].trim()
+                        } else {
+                            cand
+                        }
+                        if !clean_nm.is_empty() && !clean_nm.contains(" ") && !clean_nm.contains(".") && !is_js_control_keyword(clean_nm) {
+                            let valid = for ci in 0..clean_nm.len() {
+                                if !is_ident_byte(clean_nm.byte(ci)) {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if valid {
+                                return .Some(clean_nm)
+                            }
+                        }
+                    }
+                }
+            }
             .None
         },
     }
@@ -598,6 +735,7 @@ priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
 
 priv struct SourceLine {
     line_no: u64,
+    indent: u64,
     code: str,
     raw: str,
 }
@@ -643,6 +781,66 @@ priv fn count_parens_outside_strings(line: str) -> i64 {
     delta
 }
 
+priv fn strip_block_comments_line(line: str, mut in_block: bool) -> str {
+    if !in_block && !line.contains("/*") {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let n = line.len()
+    let i: u64 = 0u64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    while i < n {
+        let b = line.byte(i)
+        if in_block {
+            if b == 42u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                in_block = false
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+            continue
+        }
+        if esc {
+            esc = false
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq) {
+            esc = true
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if !in_sq && !in_dq && b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 42u8 {
+            in_block = true
+            i = i + 2u64
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => line.clone(),
+    }
+}
+
 priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
     let blocks = Vec.new<FnBlock>()
     let cur_name = "<module>"
@@ -654,6 +852,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
     let brace_depth: i64 = 0i64
     let fn_entry_depth: i64 = 0i64
     let in_py_doc = false
+    let in_block_comment = false
 
     let line_no: u64 = 0u64
     for raw_ln in raw_text.lines() {
@@ -679,14 +878,18 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
             }
         }
 
-        let code_raw = strip_line_comment(raw_ln, lang)
+        let no_block = match lang {
+            .JsTs | .Blood => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .Python => raw_ln.clone(),
+        }
+        let code_raw = strip_line_comment(no_block, lang)
         let trimmed = code_raw.trim()
         if trimmed.is_empty() {
             continue
         }
+        let ind = indent_width(raw_ln)
 
         if lang == .Python {
-            let ind = indent_width(raw_ln)
             if in_fn && py_paren_depth <= 0i64 && ind <= py_fn_indent && !trimmed.starts_with("@") {
                 if !cur_lines.is_empty() {
                     blocks.push(FnBlock {
@@ -720,6 +923,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
             }
             cur_lines.push(SourceLine {
                 line_no,
+                indent: ind,
                 code: trimmed.clone(),
                 raw: raw_trim.clone(),
             })
@@ -747,6 +951,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
             }
             cur_lines.push(SourceLine {
                 line_no,
+                indent: ind,
                 code: trimmed.clone(),
                 raw: raw_trim.clone(),
             })
@@ -820,6 +1025,9 @@ priv fn is_temp_target(line_lower: str) -> bool {
         "tmp_file",
         "temp_path",
         "temp_file",
+        ".temp /",
+        ".temp/",
+        "/temp/",
         "staging",
         ".part",
         "devnull",
@@ -828,6 +1036,36 @@ priv fn is_temp_target(line_lower: str) -> bool {
         "stringio",
         "bytesio",
     ])
+}
+
+priv fn is_non_state_output_line(line_lower: str, body_lower: str) -> bool {
+    // Skip static HTML/CSS/SVG/diagnostic profile dumps (not persistent app state).
+    if has_any_marker(line_lower, [
+        ".html",
+        "html_content",
+        ".cpuprofile",
+        ".svg",
+        ".css",
+    ]) {
+        return true
+    }
+    // Skip in-memory StringIO/BytesIO or CLI stdout/archive stream dumps.
+    if line_lower.contains("json.dump(") {
+        if has_any_marker(body_lower, ["stringio(", "bytesio("])
+            && has_any_marker(line_lower, ["buffer", "buf", "sio", "bio", "stream", "out"])
+        {
+            return true
+        }
+        if has_any_marker(line_lower, [", zfile", ", stdout", ", stderr", ", sys.stdout", ", sys.stderr"]) {
+            return true
+        }
+        if line_lower.contains(", outfile")
+            && (has_any_marker(body_lower, ["sys.stdout", "stdout"]) || !body_lower.contains("open("))
+        {
+            return true
+        }
+    }
+    false
 }
 
 priv fn is_state_like(lower_text: str) -> bool {
@@ -917,12 +1155,23 @@ priv fn is_python_open_write(code: str) -> bool {
             return false
         }
         if prev == 46u8 {
-            // Allow `.open(` only on Path/io/builtins, skip tar/gzip/zipfile/db helpers.
+            // Allow `.open(` only on Path/io/builtins, skip tar/gzip/zipfile/bkfile/db helpers.
             let low = to_ascii_lower(stripped)
-            if low.contains("tar.open(") || low.contains("gzip.open(") || low.contains("tarfile.open(") || low.contains("zipfile.open(") {
+            if low.contains("tar.open(")
+                || low.contains("gzip.open(")
+                || low.contains("tarfile.open(")
+                || low.contains("zipfile.open(")
+                || low.contains("bkfile.open(")
+                || low.contains("bz2.open(")
+                || low.contains("lzma.open(")
+            {
                 return false
             }
         }
+    }
+    let low_all = to_ascii_lower(stripped)
+    if low_all.contains("bkfile.open(") {
+        return false
     }
     if code.contains("O_EXCL") || code.contains("'x'") || code.contains("\"x\"") || code.contains("'xb'") || code.contains("\"xb\"") {
         return false
@@ -945,22 +1194,65 @@ priv fn is_python_open_write(code: str) -> bool {
         || code.contains("('wb'")
 }
 
+priv fn is_js_node_fs_write(code: str) -> bool {
+    let stripped = strip_string_literals(code)
+    // Skip exclusive-create flags (`{ flag: 'wx' }` / `O_EXCL`) which are atomic creation guards.
+    if code.contains("O_EXCL")
+        || code.contains("'wx'")
+        || code.contains("\"wx\"")
+        || code.contains("'wx+'")
+        || code.contains("\"wx+\"")
+    {
+        return false
+    }
+    if find_substr(stripped, "writeFileSync(") is .Some(pos) {
+        if pos == 0u64 || !is_ident_byte(stripped.byte(pos - 1u64)) {
+            if pos > 0u64 && stripped.byte(pos - 1u64) == 46u8 {
+                let recv = to_ascii_lower(extract_ident_before(stripped, pos - 1u64))
+                if recv == "fs" || recv == "nodefs" || recv == "fs_1" || recv.ends_with(".fs") {
+                    return true
+                }
+                return false
+            }
+            return true
+        }
+    }
+    if find_substr(stripped, ".writeFile(") is .Some(pos) {
+        let recv = to_ascii_lower(extract_ident_before(stripped, pos))
+        if recv == "fs"
+            || recv == "fs.promises"
+            || recv == "fspromises"
+            || recv == "fsp"
+            || recv == "promises"
+            || recv == "nodefs"
+            || recv == "nodefs.promises"
+            || recv == "fs_1"
+            || recv == "fs_1.promises"
+            || recv.ends_with(".promises")
+        {
+            return true
+        }
+    }
+    if find_substr(stripped, "Bun.write(") is .Some(_) {
+        return true
+    }
+    false
+}
+
 priv fn is_direct_write_line(code: str, lang: SourceLang) -> bool {
     match lang {
         .Python => {
-            code.contains(".write_text(")
-                || code.contains(".write_bytes(")
-                || code.contains("json.dump(")
+            let stripped = strip_string_literals(code)
+            stripped.contains(".write_text(")
+                || stripped.contains(".write_bytes(")
+                || stripped.contains("json.dump(")
                 || is_python_open_write(code)
         },
-        .JsTs => {
-            code.contains("writeFileSync(")
-                || code.contains(".writeFile(")
-                || code.contains("Bun.write(")
-        },
+        .JsTs => is_js_node_fs_write(code),
         .Blood => {
-            code.contains("write_direct(")
-                || code.contains("OpenHow.Truncate")
+            let stripped = strip_string_literals(code)
+            stripped.contains("write_direct(")
+                || stripped.contains("OpenHow.Truncate")
         },
     }
 }
@@ -1009,20 +1301,54 @@ priv fn is_single_arg_dot_replace(code: str) -> bool {
     false
 }
 
+priv fn is_js_node_fs_rename(code: str) -> bool {
+    let stripped = strip_string_literals(code)
+    let trim = stripped.trim()
+    // Skip RPC switch dispatchers (`case 'rename': ...`) and object-literal adapter wrappers (`rename: (...) => ...`).
+    if trim.starts_with("case ") || trim.contains("=>") {
+        return false
+    }
+    if find_substr(stripped, "renameSync(") is .Some(pos) {
+        if pos == 0u64 || !is_ident_byte(stripped.byte(pos - 1u64)) {
+            if pos > 0u64 && stripped.byte(pos - 1u64) == 46u8 {
+                let recv = to_ascii_lower(extract_ident_before(stripped, pos - 1u64))
+                return recv == "fs" || recv == "nodefs" || recv == "fs_1" || recv.ends_with(".fs")
+            }
+            return true
+        }
+    }
+    if find_substr(stripped, ".rename(") is .Some(pos) {
+        let recv = to_ascii_lower(extract_ident_before(stripped, pos))
+        if recv == "fs"
+            || recv == "fs.promises"
+            || recv == "fspromises"
+            || recv == "fsp"
+            || recv == "promises"
+            || recv == "nodefs"
+            || recv == "nodefs.promises"
+            || recv == "fs_1"
+            || recv == "fs_1.promises"
+            || recv.ends_with(".promises")
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
     match lang {
         .Python => {
-            code.contains("os.replace(")
-                || code.contains("os.rename(")
+            let stripped = strip_string_literals(code)
+            stripped.contains("os.replace(")
+                || stripped.contains("os.rename(")
                 || is_single_arg_dot_replace(code)
         },
-        .JsTs => {
-            code.contains("renameSync(")
-                || code.contains(".rename(")
-        },
+        .JsTs => is_js_node_fs_rename(code),
         .Blood => {
-            code.contains("Fs.rename(")
-                || code.contains("std.sys.Fs.rename(")
+            let stripped = strip_string_literals(code)
+            stripped.contains("Fs.rename(")
+                || stripped.contains("std.sys.Fs.rename(")
         },
     }
 }
@@ -1244,6 +1570,294 @@ priv fn is_takeover_mutation(code: str, lang: SourceLang) -> bool {
     ])
 }
 
+priv struct ToctouCheck {
+    target: str,
+    line_no: u64,
+    indent: u64,
+    negated: bool,
+}
+
+priv fn fn_has_toctou_error_guard(body_lower: str) -> bool {
+    has_any_marker(body_lower, [
+        "filenotfounderror",
+        "fileexistserror",
+        "oserror",
+        "ioerror",
+        "errno.enoent",
+        "errno.eexist",
+        "enoent",
+        "eexist",
+        "suppress(filenotfounderror",
+        "suppress(oserror",
+        "suppress(fileexistserror",
+        "contextlib.suppress",
+        "std.sys.ioerror",
+    ])
+}
+
+priv fn is_private_tmp_var(tok_lower: str) -> bool {
+    tok_lower == "tmp"
+        || tok_lower == "temp"
+        || tok_lower == "tmp_name"
+        || tok_lower == "tmpname"
+        || tok_lower == "tmpfile"
+        || tok_lower == "tempfile"
+        || tok_lower == "temp_name"
+        || is_temp_target(tok_lower)
+}
+
+priv fn py_prefix_negated(stripped: str, pos: u64) -> bool {
+    if pos == 0u64 {
+        return false
+    }
+    let pre = stripped[0..pos]
+    pre.contains("not ") || pre.contains("not(")
+}
+
+priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: u64) -> Option<ToctouCheck> {
+    let stripped = strip_string_literals(code)
+    let trim = stripped.trim()
+    match lang {
+        .Python => {
+            if !(trim.starts_with("if ") || trim.starts_with("elif ") || trim.starts_with("while ")) {
+                return .None
+            }
+            if find_substr(stripped, "os.path.exists(") is .Some(pos) {
+                let tok = extract_first_arg_token(code, pos + 14u64)
+                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    let negated = py_prefix_negated(stripped, pos)
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            if find_substr(stripped, "os.path.isfile(") is .Some(pos) {
+                let tok = extract_first_arg_token(code, pos + 14u64)
+                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    let negated = py_prefix_negated(stripped, pos)
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            if find_substr(stripped, "os.path.lexists(") is .Some(pos) {
+                let tok = extract_first_arg_token(code, pos + 15u64)
+                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    let negated = py_prefix_negated(stripped, pos)
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            if find_substr(stripped, ".exists()") is .Some(pos) {
+                let tok = extract_ident_before(code, pos)
+                if tok.len() >= 2u64 && !tok.ends_with("os.path") && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    let negated = py_prefix_negated(stripped, pos)
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            if find_substr(stripped, ".is_file()") is .Some(pos) {
+                let tok = extract_ident_before(code, pos)
+                if tok.len() >= 2u64 && !tok.ends_with("os.path") && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    let negated = py_prefix_negated(stripped, pos)
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            .None
+        },
+        .JsTs => {
+            if !(trim.starts_with("if ") || trim.starts_with("if(") || trim.starts_with("else if")) {
+                return .None
+            }
+            if find_substr(stripped, "existsSync(") is .Some(pos) {
+                let negated = pos > 0u64 && stripped[0..pos].contains("!")
+                let tok = extract_first_arg_token(code, pos + 10u64)
+                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            .None
+        },
+        .Blood => {
+            if !trim.starts_with("if ") {
+                return .None
+            }
+            if find_substr(stripped, "Fs.exists(") is .Some(pos) {
+                let negated = pos > 0u64 && stripped[0..pos].contains("!")
+                let tok = extract_first_arg_token(code, pos + 9u64)
+                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            .None
+        },
+    }
+}
+
+priv fn is_py_fs_open_on_target(stripped: str, target: str) -> bool {
+    let .Some(pos) = find_substr(stripped, "open(") else { return false }
+    if pos == 0u64 {
+        return true
+    }
+    let prev = stripped.byte(pos - 1u64)
+    if is_ident_byte(prev) {
+        return false
+    }
+    if prev == 46u8 {
+        // Match only `io.open(`, `builtins.open(`, or `<target>.open(` — never GUI/helper `.open(` like `self.flist.open(`.
+        let recv = extract_ident_before(stripped, pos - 1u64)
+        return recv == "io" || recv == "_io" || recv == "builtins" || recv == target
+    }
+    true
+}
+
+priv fn act_is_wrapped_in_try_catch(lines: Vec<SourceLine>, act_idx: u64, lang: SourceLang) -> bool {
+    let n = lines.len()
+    match lang {
+        .JsTs => {
+            let saw_try = for i in 0..act_idx {
+                let s = strip_string_literals(lines[i].code).trim()
+                if s.starts_with("try") || s.contains(" try ") || s.contains("try{") {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !saw_try { return false }
+            for i in (act_idx + 1u64)..n {
+                let s = strip_string_literals(lines[i].code).trim()
+                if s.contains("catch") {
+                    return true
+                }
+            }
+            false
+        },
+        .Python => {
+            let act_ind = lines[act_idx].indent
+            let try_indent: Option<u64> = .None
+            let i = act_idx
+            while i > 0u64 {
+                i = i - 1u64
+                let ln = lines[i]
+                if ln.indent < act_ind {
+                    let s = strip_string_literals(ln.code).trim()
+                    if s == "try:" || s.starts_with("try:") {
+                        try_indent = .Some(ln.indent)
+                        break
+                    }
+                }
+            }
+            let .Some(tind) = try_indent else { return false }
+            for j in (act_idx + 1u64)..n {
+                let ln = lines[j]
+                if ln.indent == tind {
+                    let s = to_ascii_lower(strip_string_literals(ln.code).trim())
+                    if s == "except:"
+                        || s.starts_with("except ") && has_any_marker(s, [
+                            "exception",
+                            "oserror",
+                            "ioerror",
+                            "filenotfounderror",
+                            "fileexistserror",
+                            "baseexception",
+                        ])
+                    {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .Blood => {
+            let saw_try = for i in 0..act_idx {
+                let s = strip_string_literals(lines[i].code).trim()
+                if s.contains("try {") || s == "try" {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !saw_try { return false }
+            for i in (act_idx + 1u64)..n {
+                let s = strip_string_literals(lines[i].code).trim()
+                if s.contains("catch") {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negated: bool) -> bool {
+    if !code.contains(target) {
+        return false
+    }
+    let low = to_ascii_lower(code)
+    let stripped = strip_string_literals(code)
+    // Safe atomic flags eliminate the TOCTOU race.
+    if has_any_marker(low, [
+        "missing_ok=true",
+        "missing_ok = true",
+        "exist_ok=true",
+        "exist_ok = true",
+        "ignore_errors=true",
+        "o_excl",
+        "force: true",
+        "recursive: true",
+        "'x'",
+        "\"x\"",
+        "'xb'",
+        "\"xb\"",
+        "'wx'",
+        "\"wx\"",
+    ]) {
+        return false
+    }
+    match lang {
+        .Python => {
+            if negated {
+                is_python_open_write(code)
+                    || stripped.contains(".write_text(")
+                    || stripped.contains(".write_bytes(")
+                    || stripped.contains("os.mkdir(")
+                    || stripped.contains("os.makedirs(")
+                    || stripped.contains(".mkdir(")
+            } else {
+                is_py_fs_open_on_target(stripped, target)
+                    || stripped.contains("os.unlink(")
+                    || stripped.contains("os.remove(")
+                    || stripped.contains(".unlink(")
+                    || stripped.contains(".read_text(")
+                    || stripped.contains(".read_bytes(")
+                    || stripped.contains(".write_text(")
+                    || stripped.contains(".write_bytes(")
+                    || stripped.contains("os.replace(")
+                    || stripped.contains("os.rename(")
+                    || stripped.contains("os.chmod(")
+                    || stripped.contains("shutil.rmtree(")
+            }
+        },
+        .JsTs => {
+            if negated {
+                is_js_node_fs_write(code) || stripped.contains("mkdirSync(")
+            } else {
+                is_js_node_fs_write(code)
+                    || stripped.contains("unlinkSync(")
+                    || stripped.contains("readFileSync(")
+                    || stripped.contains("openSync(")
+                    || stripped.contains("renameSync(")
+                    || stripped.contains("promises.unlink(")
+                    || stripped.contains("promises.readFile(")
+            }
+        },
+        .Blood => {
+            if negated {
+                stripped.contains("Fs.create_dir(") || stripped.contains("write_direct(")
+            } else {
+                stripped.contains("Fs.read_text(")
+                    || stripped.contains("Fs.read(")
+                    || stripped.contains("Fs.open(")
+                    || stripped.contains("Fs.remove(")
+            }
+        },
+    }
+}
+
 priv fn calls_any_helper(code_stripped: str, helpers: Vec<str>, self_name: str) -> bool {
     for h in helpers {
         if h == self_name {
@@ -1302,6 +1916,7 @@ priv fn analyze_fn_block(
 
     let has_lock = fn_has_lock_guard(body_lower) || calls_any_helper(body_stripped_str, lock_helpers, blk.name)
     let has_fencing = fn_has_fencing_guard(body_lower)
+    let has_toctou_guard = has_lock || fn_has_toctou_error_guard(body_lower)
     let is_atomic_helper = has_any_marker(fn_lower, [
         "atomic_write",
         "write_atomic",
@@ -1315,6 +1930,7 @@ priv fn analyze_fn_block(
     let saw_rmw = false
     let saw_rename_no_fsync = false
     let saw_lease = false
+    let saw_toctou = false
 
     let n = blk.lines.len()
 
@@ -1336,10 +1952,11 @@ priv fn analyze_fn_block(
         }
     }
 
-    // Track read targets and TTL check lines for proximity-bounded cross-line analysis.
+    // Track read targets, TTL check lines, and TOCTOU exists() checks for proximity-bounded analysis.
     let read_targets = Vec.new<str>()
     let read_lines = Vec.new<u64>()
     let first_ttl_line: Option<u64> = .None
+    let toctou_checks = Vec.new<ToctouCheck>()
 
     for idx in 0..n {
         let ln = blk.lines[idx]
@@ -1349,6 +1966,13 @@ priv fn analyze_fn_block(
         // Record TTL/staleness checks (keep freshest check line for proximity).
         if is_ttl_or_stale_check(low) {
             first_ttl_line = .Some(ln.line_no)
+        }
+
+        // Record check-then-act exists() checks.
+        if !has_toctou_guard {
+            if extract_toctou_check(code, lang, ln.line_no, ln.indent) is .Some(tc) {
+                toctou_checks.push(tc)
+            }
         }
 
         // Record reads of state-like targets.
@@ -1387,8 +2011,11 @@ priv fn analyze_fn_block(
                 },
                 .None => false,
             }
+            let prev_is_temp_open = idx > 0u64 && is_temp_target(to_ascii_lower(blk.lines[idx - 1u64].code))
             if !is_safe_atomic_call(low)
                 && !is_temp_target(low)
+                && !prev_is_temp_open
+                && !is_non_state_output_line(low, body_lower)
                 && !(is_atomic_helper && !rename_indices.is_empty())
                 && !followed_by_rename
                 && !in_temp_staging
@@ -1479,6 +2106,39 @@ priv fn analyze_fn_block(
                 }
             }
         }
+
+        // 5. TOCTOU_CHECK_THEN_ACT
+        if !saw_toctou && !has_toctou_guard && !toctou_checks.is_empty() {
+            let matched_toctou = for ci in 0..toctou_checks.len() {
+                let tc = toctou_checks[ci]
+                if ln.line_no > tc.line_no && (ln.line_no - tc.line_no) <= 25u64 {
+                    let in_branch = if lang == .Python {
+                        ln.indent > tc.indent
+                    } else {
+                        true
+                    }
+                    if in_branch
+                        && is_toctou_act_on_target(code, lang, tc.target, tc.negated)
+                        && !act_is_wrapped_in_try_catch(blk.lines, idx, lang)
+                    {
+                        break tc.target.clone()
+                    }
+                }
+            } else {
+                ""
+            }
+            if !matched_toctou.is_empty() {
+                saw_toctou = true
+                out.push(RawFinding {
+                    kind: .ToctouCheckThenAct,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: "TOCTOU check-then-act race on '${matched_toctou}' in '${blk.name}' without FileNotFoundError/ENOENT, O_EXCL, or lock guard",
+                    snippet: snippet(ln.raw, 110u64),
+                })
+            }
+        }
     }
 }
 
@@ -1486,20 +2146,19 @@ priv fn analyze_fn_block(
 // Auto-Chaos Prover (--prove): Targeted <=4-Step CrashFs + DetClock Proofs
 // ============================================================================
 
-priv fn prove_hazard(f: RawFinding) -> HazardProof {
-    let (model, _, seed) = f.kind.chaos_models()
+priv fn prove_hazard_template(kind: HazardKind) -> HazardProof {
+    let (model, _, seed) = kind.chaos_models()
 
     let rep = replay(model, seed, 40u64)
     let seed_hex = hex_u64(seed)
     let mname = model.name()
     let rcmd = "bsynth replay --model ${mname} --seed ${seed_hex}"
-    let fix = f.kind.fix_recommendation(f.file, f.line, f.function)
 
     match rep.shrunk {
         .Some(sh) => {
             let inv = match sh.exec.violation {
                 .Some(v) => v.kind.code(),
-                .None => f.kind.code(),
+                .None => kind.code(),
             }
             let steps = Vec.with_capacity<BriefStep>(sh.exec.trace.len())
             for st in sh.exec.trace {
@@ -1518,21 +2177,35 @@ priv fn prove_hazard(f: RawFinding) -> HazardProof {
                 shrunk_steps: sh.shrunk_ops.len(),
                 replay_command: rcmd,
                 recommended_worker: "gpt-6.3-astra (high)",
-                fix_recommendation: fix,
+                fix_recommendation: "",
                 trace: steps,
             }
         },
         .None => HazardProof {
             model: mname,
-            invariant: f.kind.code(),
+            invariant: kind.code(),
             seed: seed_hex,
             original_steps: 0u64,
             shrunk_steps: 0u64,
             replay_command: rcmd,
             recommended_worker: "gpt-6.3-astra (high)",
-            fix_recommendation: fix,
+            fix_recommendation: "",
             trace: [],
         },
+    }
+}
+
+priv fn instantiate_hazard_proof(tpl: HazardProof, f: RawFinding) -> HazardProof {
+    HazardProof {
+        model: tpl.model.clone(),
+        invariant: tpl.invariant.clone(),
+        seed: tpl.seed.clone(),
+        original_steps: tpl.original_steps,
+        shrunk_steps: tpl.shrunk_steps,
+        replay_command: tpl.replay_command.clone(),
+        recommended_worker: tpl.recommended_worker.clone(),
+        fix_recommendation: f.kind.fix_recommendation(f.file, f.line, f.function),
+        trace: tpl.trace.clone(),
     }
 }
 
@@ -1621,12 +2294,14 @@ priv fn finalize_scan_report(
     let c_rmw: u64 = 0u64
     let c_rename: u64 = 0u64
     let c_lease: u64 = 0u64
+    let c_toctou: u64 = 0u64
     for rf in raw_findings {
         match rf.kind {
             .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
             .UnlockedRmw => { c_rmw = c_rmw + 1u64 },
             .RenameWithoutFsync => { c_rename = c_rename + 1u64 },
             .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
+            .ToctouCheckThenAct => { c_toctou = c_toctou + 1u64 },
         }
     }
 
@@ -1639,11 +2314,65 @@ priv fn finalize_scan_report(
         max_findings
     }
 
+    // Cache at most one shrunk proof template per HazardKind (5 total) to keep `--prove` <1 ms even on mega-repos.
+    let cache_lease: Option<HazardProof> = .None
+    let cache_non_atomic: Option<HazardProof> = .None
+    let cache_rmw: Option<HazardProof> = .None
+    let cache_rename: Option<HazardProof> = .None
+    let cache_toctou: Option<HazardProof> = .None
+
     let findings = Vec.with_capacity<ScanFinding>(cap)
     for idx in 0..cap {
         let rf = raw_findings[idx]
         let proof_opt: Option<HazardProof> = if prove {
-            .Some(prove_hazard(rf))
+            let tpl = match rf.kind {
+                .LeaseWithoutFencing => {
+                    if cache_lease is .Some(p) {
+                        p
+                    } else {
+                        let p = prove_hazard_template(.LeaseWithoutFencing)
+                        cache_lease = .Some(p.clone())
+                        p
+                    }
+                },
+                .NonAtomicStateWrite => {
+                    if cache_non_atomic is .Some(p) {
+                        p
+                    } else {
+                        let p = prove_hazard_template(.NonAtomicStateWrite)
+                        cache_non_atomic = .Some(p.clone())
+                        p
+                    }
+                },
+                .UnlockedRmw => {
+                    if cache_rmw is .Some(p) {
+                        p
+                    } else {
+                        let p = prove_hazard_template(.UnlockedRmw)
+                        cache_rmw = .Some(p.clone())
+                        p
+                    }
+                },
+                .RenameWithoutFsync => {
+                    if cache_rename is .Some(p) {
+                        p
+                    } else {
+                        let p = prove_hazard_template(.RenameWithoutFsync)
+                        cache_rename = .Some(p.clone())
+                        p
+                    }
+                },
+                .ToctouCheckThenAct => {
+                    if cache_toctou is .Some(p) {
+                        p
+                    } else {
+                        let p = prove_hazard_template(.ToctouCheckThenAct)
+                        cache_toctou = .Some(p.clone())
+                        p
+                    }
+                },
+            }
+            .Some(instantiate_hazard_proof(tpl, rf))
         } else {
             .None
         }
@@ -1664,6 +2393,7 @@ priv fn finalize_scan_report(
         HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: c_non_atomic },
         HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: c_rmw },
         HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
+        HazardClassCount { hazard: HazardKind.ToctouCheckThenAct.code(), count: c_toctou },
     ]
 
     ScanReport {
@@ -1717,27 +2447,19 @@ pub fn scan_selected_files(
             continue
         }
         let full = std.path.join(root, rel)
-        let exists = try {
-            std.sys.Fs.exists(full)?
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !exists {
+        let .Some(text) = read_bounded_source(full) else {
             files_skipped = files_skipped + 1u64
             continue
         }
-        let content_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(full)?)
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                files_skipped = files_skipped + 1u64
-                .None
-            },
+        let line_count = count_lines_fast(text)
+        if is_minified_blob(text, line_count) {
+            files_skipped = files_skipped + 1u64
+            continue
         }
-        let .Some(text) = content_opt else { continue }
         files_scanned = files_scanned + 1u64
-        for _ in text.lines() {
-            lines_scanned = lines_scanned + 1u64
+        lines_scanned = lines_scanned + line_count
+        if !file_might_have_hazard(text, lang) {
+            continue
         }
         let blocks = extract_fn_blocks(text, lang)
         analyze_file_blocks(rel, lang, blocks, mut raw_findings)
@@ -1927,13 +2649,218 @@ pub fn verify_hardened_file_contract(
             }
             (true, "verified monotonic fencing token/epoch guard with 0 remaining hazards")
         },
+        .ToctouCheckThenAct => {
+            let safe = fn_has_toctou_error_guard(scope_lower)
+                || fn_has_lock_guard(scope_lower)
+                || has_any_marker(scope_lower, ["missing_ok=true", "exist_ok=true", "o_excl", "force: true", "recursive: true"])
+            if !safe {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks ENOENT/FileNotFoundError, O_EXCL, missing_ok, or lock guard")
+            }
+            (true, "verified TOCTOU-safe atomic/ENOENT handling with 0 remaining hazards")
+        },
     }
 }
 
-/// Walk `cfg.repo_path` strictly read-only, detect all 4 crash/concurrency hazard classes,
+/// Maximum source file size scanned (1.5 MiB) to bound peak RSS and skip giant generated blobs.
+priv const MAX_SCAN_FILE_BYTES: u64 = 1572864u64
+
+priv fn count_lines_fast(text: str) -> u64 {
+    let n = text.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    for i in 0..n {
+        if text.byte(i) == 10u8 {
+            count = count + 1u64
+        }
+    }
+    if text.byte(n - 1u64) != 10u8 {
+        count = count + 1u64
+    }
+    count
+}
+
+priv fn is_minified_blob(text: str, line_count: u64) -> bool {
+    let n = text.len()
+    if n < 8192u64 {
+        return false
+    }
+    if line_count == 0u64 || (n / line_count) > 512u64 {
+        return true
+    }
+    false
+}
+
+/// Sound zero-allocation raw-text pre-filter: skips expensive block parsing for files that
+/// contain NONE of the filesystem/lock/lease trigger keywords required by the 5 hazard classes.
+priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
+    match lang {
+        .Python => {
+            text.contains("open(")
+                || text.contains("write_text(")
+                || text.contains("write_bytes(")
+                || text.contains("json.dump(")
+                || text.contains("replace(")
+                || text.contains("rename(")
+                || text.contains("exists(")
+                || text.contains("isfile(")
+                || text.contains("lexists(")
+                || text.contains("is_file(")
+                || text.contains("unlink(")
+                || text.contains("remove(")
+                || text.contains("rmtree(")
+        },
+        .JsTs => {
+            text.contains("writeFile")
+                || text.contains("Bun.write(")
+                || text.contains("renameSync(")
+                || text.contains(".rename(")
+                || text.contains("existsSync(")
+                || text.contains("unlink")
+                || text.contains("fs.remove(")
+        },
+        .Blood => {
+            text.contains("write_direct(")
+                || text.contains("OpenHow.Truncate")
+                || text.contains("Fs.rename(")
+                || text.contains("Fs.exists(")
+                || text.contains("Fs.read")
+                || text.contains("write_text(")
+                || text.contains("unlink(")
+        },
+    }
+}
+
+priv fn read_bounded_source(full: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(full, MAX_SCAN_FILE_BYTES)?
+        .Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv struct WorkerScanChunk {
+    files_scanned: u64,
+    files_skipped: u64,
+    lines_scanned: u64,
+    findings: Vec<RawFinding>,
+}
+
+priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) -> WorkerScanChunk needs { std.sys.Fs } {
+    let findings = Vec.new<RawFinding>()
+    let files_scanned: u64 = 0u64
+    let files_skipped: u64 = 0u64
+    let lines_scanned: u64 = 0u64
+    let n = rel_files.len()
+
+    let idx = start
+    while idx < n {
+        let rel = rel_files[idx]
+        idx = idx + step
+        let .Some(lang) = detect_lang(rel) else { continue }
+        let full = std.path.join(root, rel)
+        let .Some(text) = read_bounded_source(full) else {
+            files_skipped = files_skipped + 1u64
+            continue
+        }
+        let line_count = count_lines_fast(text)
+        if is_minified_blob(text, line_count) {
+            files_skipped = files_skipped + 1u64
+            continue
+        }
+        files_scanned = files_scanned + 1u64
+        lines_scanned = lines_scanned + line_count
+
+        if !file_might_have_hazard(text, lang) {
+            continue
+        }
+        let blocks = extract_fn_blocks(text, lang)
+        analyze_file_blocks(rel, lang, blocks, mut findings)
+    }
+
+    WorkerScanChunk {
+        files_scanned,
+        files_skipped,
+        lines_scanned,
+        findings,
+    }
+}
+
+priv fn scan_files_parallel(root: str, rel_files: Vec<str>) -> WorkerScanChunk
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let total = rel_files.len()
+    let raw_w = std.tasks.Tasks.width()
+    if raw_w <= 1u64 || total < 64u64 {
+        return scan_file_stride(root, rel_files, 0u64, 1u64)
+    }
+
+    let results = Vec.with_capacity<WorkerScanChunk>(8u64)
+    if raw_w >= 8u64 && total >= 256u64 {
+        scope {
+            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 8u64) }
+            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 8u64) }
+            let t2 = fork { scan_file_stride(root, rel_files, 2u64, 8u64) }
+            let t3 = fork { scan_file_stride(root, rel_files, 3u64, 8u64) }
+            let t4 = fork { scan_file_stride(root, rel_files, 4u64, 8u64) }
+            let t5 = fork { scan_file_stride(root, rel_files, 5u64, 8u64) }
+            let t6 = fork { scan_file_stride(root, rel_files, 6u64, 8u64) }
+            let t7 = fork { scan_file_stride(root, rel_files, 7u64, 8u64) }
+            results.push(std.tasks.Task.join_ok(move t0))
+            results.push(std.tasks.Task.join_ok(move t1))
+            results.push(std.tasks.Task.join_ok(move t2))
+            results.push(std.tasks.Task.join_ok(move t3))
+            results.push(std.tasks.Task.join_ok(move t4))
+            results.push(std.tasks.Task.join_ok(move t5))
+            results.push(std.tasks.Task.join_ok(move t6))
+            results.push(std.tasks.Task.join_ok(move t7))
+        }
+    } else if raw_w >= 4u64 {
+        scope {
+            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 4u64) }
+            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 4u64) }
+            let t2 = fork { scan_file_stride(root, rel_files, 2u64, 4u64) }
+            let t3 = fork { scan_file_stride(root, rel_files, 3u64, 4u64) }
+            results.push(std.tasks.Task.join_ok(move t0))
+            results.push(std.tasks.Task.join_ok(move t1))
+            results.push(std.tasks.Task.join_ok(move t2))
+            results.push(std.tasks.Task.join_ok(move t3))
+        }
+    } else {
+        scope {
+            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 2u64) }
+            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 2u64) }
+            results.push(std.tasks.Task.join_ok(move t0))
+            results.push(std.tasks.Task.join_ok(move t1))
+        }
+    }
+
+    let files_scanned: u64 = 0u64
+    let files_skipped: u64 = 0u64
+    let lines_scanned: u64 = 0u64
+    let all_findings = Vec.new<RawFinding>()
+    for chunk in results {
+        files_scanned = files_scanned + chunk.files_scanned
+        files_skipped = files_skipped + chunk.files_skipped
+        lines_scanned = lines_scanned + chunk.lines_scanned
+        for rf in chunk.findings {
+            all_findings.push(rf.clone())
+        }
+    }
+    WorkerScanChunk {
+        files_scanned,
+        files_skipped,
+        lines_scanned,
+        findings: all_findings,
+    }
+}
+
+/// Walk `cfg.repo_path` strictly read-only, detect all 5 crash/concurrency hazard classes,
 /// and optionally attach shrunk `<= 4`-step `CrashFs` + `DetClock` proofs (`cfg.prove`).
 pub fn scan_repo(cfg: ScanConfig) -> ScanReport
-    needs { std.sys.Clock, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let timer = std.time.Timer.start()
@@ -1944,40 +2871,23 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     let files_skipped: u64 = 0u64
     collect_repo_files(root, "", rules, cfg.include_tests, mut rel_files, mut files_skipped)
 
-    let raw_findings = Vec.new<RawFinding>()
-    let files_scanned: u64 = 0u64
-    let lines_scanned: u64 = 0u64
-
-    for rel in rel_files {
-        let .Some(lang) = detect_lang(rel) else { continue }
-        let full = std.path.join(root, rel)
-        let content_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(full)?)
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                files_skipped = files_skipped + 1u64
-                .None
-            },
-        }
-        let .Some(text) = content_opt else { continue }
-        files_scanned = files_scanned + 1u64
-        for _ in text.lines() {
-            lines_scanned = lines_scanned + 1u64
-        }
-
-        let blocks = extract_fn_blocks(text, lang)
-        analyze_file_blocks(rel, lang, blocks, mut raw_findings)
+    let chunk = if rel_files.len() >= 64u64 {
+        scan_files_parallel(root, rel_files)
+    } else {
+        scan_file_stride(root, rel_files, 0u64, 1u64)
     }
 
+    let total_skipped = files_skipped + chunk.files_skipped
+    let raw_findings = chunk.findings
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
     finalize_scan_report(
         cfg.repo_path,
         cfg.prove,
         cfg.include_tests,
         cfg.max_findings,
-        files_scanned,
-        files_skipped,
-        lines_scanned,
+        chunk.files_scanned,
+        total_skipped,
+        chunk.lines_scanned,
         mut raw_findings,
         elapsed_ms,
     )

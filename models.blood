@@ -1,6 +1,6 @@
 namespace bsynth
 
-/// Built-in chaos models: 3 realistic buggy vs. hardened reference pairs.
+/// Built-in chaos models: 4 realistic buggy vs. hardened reference pairs.
 @derive(Copy, Eq, Show)
 pub enum ModelId {
     LockLeaseBuggy,
@@ -9,6 +9,8 @@ pub enum ModelId {
     LaneHandoffFixed,
     QueueWorkerBuggy,
     QueueWorkerFixed,
+    ToctouRaceBuggy,
+    ToctouRaceFixed,
 }
 
 pub fn ModelId.name(m: ModelId) -> str {
@@ -19,6 +21,8 @@ pub fn ModelId.name(m: ModelId) -> str {
         .LaneHandoffFixed => "lane-handoff-fixed",
         .QueueWorkerBuggy => "queue-worker-buggy",
         .QueueWorkerFixed => "queue-worker-fixed",
+        .ToctouRaceBuggy => "toctou-race-buggy",
+        .ToctouRaceFixed => "toctou-race-fixed",
     }
 }
 
@@ -29,6 +33,8 @@ pub fn ModelId.parse(s: str) -> Option<ModelId> {
     if s == "lane-handoff-fixed" { return .Some(.LaneHandoffFixed) }
     if s == "queue-worker-buggy" { return .Some(.QueueWorkerBuggy) }
     if s == "queue-worker-fixed" { return .Some(.QueueWorkerFixed) }
+    if s == "toctou-race-buggy" { return .Some(.ToctouRaceBuggy) }
+    if s == "toctou-race-fixed" { return .Some(.ToctouRaceFixed) }
     .None
 }
 
@@ -40,6 +46,8 @@ pub fn ModelId.all() -> Vec<ModelId> {
         .LaneHandoffFixed,
         .QueueWorkerBuggy,
         .QueueWorkerFixed,
+        .ToctouRaceBuggy,
+        .ToctouRaceFixed,
     ]
     out
 }
@@ -52,6 +60,8 @@ pub fn ModelId.description(m: ModelId) -> str {
         .LaneHandoffFixed => "Hardened lane handoff with single-file atomic CAS adoption and epoch fencing",
         .QueueWorkerBuggy => "At-least-once queue worker with check-then-write dedup (vulnerable to duplicate side effects & crash loss)",
         .QueueWorkerFixed => "Hardened queue worker with atomic durable dedup key and transactional commit",
+        .ToctouRaceBuggy => "Check-then-act filesystem race (exists() followed by unprotected open/unlink/create without ENOENT/O_EXCL)",
+        .ToctouRaceFixed => "Hardened atomic filesystem action handling ENOENT/EEXIST directly with O_EXCL or try/except",
     }
 }
 
@@ -60,6 +70,7 @@ pub fn ModelId.target_hint(m: ModelId) -> str {
         .LockLeaseBuggy | .LockLeaseFixed => "lock manager (lock.meta lease state + protected resource fencing)",
         .LaneHandoffBuggy | .LaneHandoffFixed => "lane coordinator (two-phase handoff adoption & epoch recovery)",
         .QueueWorkerBuggy | .QueueWorkerFixed => "queue worker (at-least-once delivery dedup & side-effect commit)",
+        .ToctouRaceBuggy | .ToctouRaceFixed => "filesystem check-then-act path (atomic open/unlink with ENOENT/O_EXCL handling)",
     }
 }
 
@@ -71,6 +82,8 @@ pub fn ModelId.fix_guidance(m: ModelId) -> str {
         .LaneHandoffFixed => "Hardened reference model (no fix required).",
         .QueueWorkerBuggy => "Perform dedup check and durable dedup marker commit atomically inside the same boundary as the side effect using atomic write+fsync so duplicate deliveries and post-crash retries become idempotent no-ops.",
         .QueueWorkerFixed => "Hardened reference model (no fix required).",
+        .ToctouRaceBuggy => "Remove the racy exists() pre-check; perform the open/unlink/create directly and catch FileNotFoundError/ENOENT (or use missing_ok=True / O_EXCL / exclusive file lock).",
+        .ToctouRaceFixed => "Hardened reference model (no fix required).",
     }
 }
 
@@ -84,6 +97,7 @@ pub enum ViolationKind {
     CorruptedLaneState,
     DoubleAppliedSideEffect,
     CorruptedLedgerState,
+    ToctouRace,
 }
 
 pub fn ViolationKind.code(k: ViolationKind) -> str {
@@ -95,6 +109,7 @@ pub fn ViolationKind.code(k: ViolationKind) -> str {
         .CorruptedLaneState => "CORRUPTED_LANE_STATE",
         .DoubleAppliedSideEffect => "DOUBLE_APPLIED_SIDE_EFFECT",
         .CorruptedLedgerState => "CORRUPTED_LEDGER_STATE",
+        .ToctouRace => "TOCTOU_RACE",
     }
 }
 
@@ -123,6 +138,10 @@ pub enum Op {
     QueueDeliver { worker: u8, job: u8 },
     QueueExecute { worker: u8 },
     QueueRedeliver { job: u8 },
+    ToctouCheck { worker: u8 },
+    ToctouAct { worker: u8 },
+    ToctouExternalUnlink,
+    ToctouExternalCreate,
 }
 
 pub fn describe_op(op: Op) -> str {
@@ -142,6 +161,10 @@ pub fn describe_op(op: Op) -> str {
         .QueueDeliver { worker, job } => "QueueDeliver(worker=${worker}, job=${job})",
         .QueueExecute { worker } => "QueueExecute(worker=${worker})",
         .QueueRedeliver { job } => "QueueRedeliver(job=${job})",
+        .ToctouCheck { worker } => "ToctouCheck(worker=${worker})",
+        .ToctouAct { worker } => "ToctouAct(worker=${worker})",
+        .ToctouExternalUnlink => "ToctouExternalUnlink",
+        .ToctouExternalCreate => "ToctouExternalCreate",
     }
 }
 
@@ -236,6 +259,22 @@ pub fn generate_schedule(model: ModelId, seed: u64, max_steps: u64) -> Vec<Op> {
                 } else if roll < 80u64 {
                     Op.QueueRedeliver { job: j }
                 } else if roll < 91u64 {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                } else {
+                    Op.Crash { mode: pick_crash_mode(mut rng) }
+                }
+            },
+            .ToctouRaceBuggy | .ToctouRaceFixed => {
+                let w = (rng.next_u64() % 2u64).to_u8()
+                if roll < 28u64 {
+                    Op.ToctouCheck { worker: w }
+                } else if roll < 56u64 {
+                    Op.ToctouAct { worker: w }
+                } else if roll < 74u64 {
+                    Op.ToctouExternalUnlink
+                } else if roll < 88u64 {
+                    Op.ToctouExternalCreate
+                } else if roll < 94u64 {
                     Op.Tick { delta_ms: pick_tick_ms(mut rng) }
                 } else {
                     Op.Crash { mode: pick_crash_mode(mut rng) }
@@ -1257,6 +1296,150 @@ priv fn exec_queue_worker(ops: Vec<Op>, fixed: bool, record_trace: bool) -> Exec
     }
 }
 
+// ============================================================================
+// Model 4: Filesystem TOCTOU Check-Then-Act Race (exists -> open/unlink/create)
+// Target file: "target.dat"
+// ============================================================================
+
+priv fn exec_toctou_race(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    fs.write_atomic("target.dat", "V:init:E")
+    let saw_exists: [Option<bool>; 2] = [.None, .None]
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                if record_trace { note = "crash (${mode.label()}); in-flight process state lost" }
+            },
+            .ToctouCheck { worker } => {
+                let wi = worker.to_u64()
+                let ex = fs.read("target.dat").is_some()
+                saw_exists[wi] = .Some(ex)
+                if record_trace {
+                    let s = if ex { "true" } else { "false" }
+                    note = "worker ${worker} checked exists('target.dat') -> ${s}"
+                }
+            },
+            .ToctouExternalUnlink => {
+                fs.unlink("target.dat")
+                fs.fsync("target.dat")
+                if record_trace { note = "concurrent process unlinked 'target.dat'" }
+            },
+            .ToctouExternalCreate => {
+                fs.write_atomic("target.dat", "V:ext:E")
+                if record_trace { note = "concurrent process created 'target.dat'" }
+            },
+            .ToctouAct { worker } => {
+                let wi = worker.to_u64()
+                if fixed {
+                    // Hardened: perform direct atomic operation and handle ENOENT / EEXIST without trusting stale exists().
+                    match fs.read("target.dat") {
+                        .Some(_) => {
+                            fs.unlink("target.dat")
+                            fs.fsync("target.dat")
+                            work_done = work_done + 1u64
+                            if record_trace { note = "worker ${worker} unlinked 'target.dat' directly (ENOENT-safe)" }
+                        },
+                        .None => {
+                            fs.write_atomic("target.dat", "V:w${worker}:E")
+                            work_done = work_done + 1u64
+                            if record_trace { note = "worker ${worker} handled ENOENT / created 'target.dat' via O_EXCL" }
+                        },
+                    }
+                    saw_exists[wi] = .None
+                } else {
+                    match saw_exists[wi] {
+                        .Some(true) => {
+                            saw_exists[wi] = .None
+                            if fs.read("target.dat").is_none() {
+                                found = .Some(Violation {
+                                    kind: .ToctouRace,
+                                    step_index: step,
+                                    clock_ms: clock.now(),
+                                    detail: "worker ${worker} acted on 'target.dat' after exists()=true, but file vanished before open/unlink (unhandled ENOENT TOCTOU)",
+                                })
+                                if record_trace { note = "VIOLATION: TOCTOU_RACE (target.dat vanished between exists() and act)" }
+                            } else {
+                                fs.unlink("target.dat")
+                                fs.fsync("target.dat")
+                                work_done = work_done + 1u64
+                                if record_trace { note = "worker ${worker} acted on existing 'target.dat'" }
+                            }
+                        },
+                        .Some(false) => {
+                            saw_exists[wi] = .None
+                            if fs.read("target.dat").is_some() {
+                                found = .Some(Violation {
+                                    kind: .ToctouRace,
+                                    step_index: step,
+                                    clock_ms: clock.now(),
+                                    detail: "worker ${worker} created 'target.dat' after exists()=false, clobbering concurrent file (missing O_EXCL TOCTOU)",
+                                })
+                                if record_trace { note = "VIOLATION: TOCTOU_RACE (target.dat created concurrently between exists() and create)" }
+                            } else {
+                                fs.write_atomic("target.dat", "V:w${worker}:E")
+                                work_done = work_done + 1u64
+                                if record_trace { note = "worker ${worker} created 'target.dat'" }
+                            }
+                        },
+                        .None => {
+                            if record_trace { note = "no-op (worker ${worker} has no pending exists() check)" }
+                        },
+                    }
+                }
+            },
+            _ => {},
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
 /// Execute an operation trace on a model. Set `record_trace = false` in hot chaos sweeps.
 pub fn exec_trace(model: ModelId, ops: Vec<Op>, record_trace: bool) -> ExecResult {
     match model {
@@ -1266,5 +1449,7 @@ pub fn exec_trace(model: ModelId, ops: Vec<Op>, record_trace: bool) -> ExecResul
         .LaneHandoffFixed => exec_lane_handoff_fixed(ops, record_trace),
         .QueueWorkerBuggy => exec_queue_worker(ops, false, record_trace),
         .QueueWorkerFixed => exec_queue_worker(ops, true, record_trace),
+        .ToctouRaceBuggy => exec_toctou_race(ops, false, record_trace),
+        .ToctouRaceFixed => exec_toctou_race(ops, true, record_trace),
     }
 }

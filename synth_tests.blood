@@ -136,12 +136,13 @@ test "shrinker_reduces_35_step_noisy_lock_trace_and_tightens_ttl" {
     assert saw_exact_ttl
 }
 
-test "all_three_buggy_models_caught_and_shrunk_to_le_5_steps" {
+test "all_four_buggy_models_caught_and_shrunk_to_le_5_steps" {
     provide { std.sys.Clock.Fixed } {
         let models: Vec<ModelId> = [
             .LockLeaseBuggy,
             .LaneHandoffBuggy,
             .QueueWorkerBuggy,
+            .ToctouRaceBuggy,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -227,6 +228,7 @@ test "deterministic_replay_100_of_100_across_all_buggy_models" {
             .LockLeaseBuggy,
             .LaneHandoffBuggy,
             .QueueWorkerBuggy,
+            .ToctouRaceBuggy,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -253,12 +255,13 @@ test "deterministic_replay_100_of_100_across_all_buggy_models" {
     }
 }
 
-test "all_three_fixed_models_survive_chaos_and_make_progress" {
+test "all_four_fixed_models_survive_chaos_and_make_progress" {
     provide { std.sys.Clock.Fixed } {
         let models: Vec<ModelId> = [
             .LockLeaseFixed,
             .LaneHandoffFixed,
             .QueueWorkerFixed,
+            .ToctouRaceFixed,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -310,7 +313,7 @@ test "brief_json_roundtrip_and_markdown_export" {
 }
 
 test "cli_subcommands_end_to_end" {
-    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         assert run_cli(["--version"]) == 0u8
         assert run_cli(["models", "--json"]) == 0u8
         assert run_cli(["hunt", "--model", "lock-lease-fixed", "--runs", "50", "--json"]) == 0u8

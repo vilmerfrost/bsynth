@@ -172,7 +172,7 @@ priv fn fake_destructive_fixer_py() -> str {
 }
 
 test "pr_check_catches_new_non_atomic_write_in_lt_500ms_and_ignores_unchanged_files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bsynth-pr-buggy-")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -280,7 +280,7 @@ test "pr_check_catches_new_non_atomic_write_in_lt_500ms_and_ignores_unchanged_fi
 }
 
 test "pr_check_clean_pr_reports_zero_findings_and_exit_zero" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bsynth-pr-clean-")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -319,7 +319,7 @@ test "pr_check_clean_pr_reports_zero_findings_and_exit_zero" {
 }
 
 test "nightwatch_full_3_part_anti_bs_loop_with_50k_chaos_and_zero_base_mutation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let before_nw_dirs = count_nightwatch_temp_dirs()
 
         let repo_dir = std.r#test.TempDir.with_prefix("bsynth-nw-repo-")?
@@ -440,7 +440,7 @@ test "nightwatch_full_3_part_anti_bs_loop_with_50k_chaos_and_zero_base_mutation"
 }
 
 test "nightwatch_negative_control_rejects_fake_partial_destructive_and_failing_gate_fixes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let repo_dir = std.r#test.TempDir.with_prefix("bsynth-nw-neg-")?
         defer std.r#test.TempDir.close_quiet(move repo_dir)
         let aux_dir = std.r#test.TempDir.with_prefix("bsynth-nw-neg-aux-")?
@@ -542,7 +542,7 @@ test "nightwatch_negative_control_rejects_fake_partial_destructive_and_failing_g
 }
 
 test "pr_check_bsynth_off_bypass_json_roundtrip_and_cli_exit_zero" {
-    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         assert !is_bsynth_off()
         std.sys.Env.Test.set("BSYNTH_OFF", "1")
         assert is_bsynth_off()
@@ -707,7 +707,7 @@ test "contract_rejects_post_rename_only_fsync_gutted_target_and_fake_sync_helper
 }
 
 test "scan_eliminates_real_world_python_false_positives" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bsynth-fp-reg-")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -746,7 +746,7 @@ test "scan_eliminates_real_world_python_false_positives" {
 }
 
 test "nightwatch_file_targeting_committed_diff_and_sibling_hazards" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let repo_dir = std.r#test.TempDir.with_prefix("bsynth-nw-e2e-reg-")?
         defer std.r#test.TempDir.close_quiet(move repo_dir)
         let aux_dir = std.r#test.TempDir.with_prefix("bsynth-nw-e2e-aux-")?

@@ -963,7 +963,7 @@ priv fn run_single_attempt(
 /// Isolated end-to-end self-healing proof-gate orchestrator.
 /// Never mutates the caller's checkout and never pushes or opens live GitHub PRs.
 pub fn run_nightwatch(cfg: NightwatchConfig) -> NightwatchReport
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let timer = std.time.Timer.start()

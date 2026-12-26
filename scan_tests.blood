@@ -1,7 +1,7 @@
 namespace bsynth
 
 test "scan_clean_hardened_code_produces_zero_false_positives" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bsynth-scan-clean-")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -64,7 +64,7 @@ test "scan_clean_hardened_code_produces_zero_false_positives" {
 }
 
 test "scan_catches_all_four_hazard_classes_with_exact_file_line_fn_and_proves_le_4_steps" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bsynth-scan-buggy-")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -149,7 +149,7 @@ test "scan_catches_all_four_hazard_classes_with_exact_file_line_fn_and_proves_le
 }
 
 test "scan_respects_gitignore_skips_tests_by_default_and_roundtrips_json_readonly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bsynth-scan-ignore-")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -197,5 +197,208 @@ test "scan_respects_gitignore_skips_tests_by_default_and_roundtrips_json_readonl
         let after_entries = std.sys.Fs.list(dir.path())?
         assert after_entries.len() == before_entries.len()
         assert std.sys.Fs.read_text(dir.join("prod.py")?)? == buggy
+    }
+}
+
+test "scan_toctou_detector_catches_real_races_and_suppresses_safe_guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-toctou-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let py_buggy = "import os\n"
+        py_buggy.push("from pathlib import Path\n\n")
+        py_buggy.push("def rotate_racy(log_path: str, dest: str) -> None:\n")
+        py_buggy.push("    if os.path.exists(log_path):\n")
+        py_buggy.push("        os.rename(log_path, dest)\n\n")
+        py_buggy.push("def ensure_dir_racy(dir_path: str) -> None:\n")
+        py_buggy.push("    if dir_path and not os.path.exists(dir_path):\n")
+        py_buggy.push("        os.makedirs(dir_path)\n\n")
+        py_buggy.push("def read_racy(cfg_path: Path) -> str:\n")
+        py_buggy.push("    if cfg_path.exists():\n")
+        py_buggy.push("        return cfg_path.read_text(encoding='utf-8')\n")
+        py_buggy.push("    return ''\n")
+
+        let py_safe = "import contextlib, os\n"
+        py_safe.push("from pathlib import Path\n\n")
+        py_safe.push("def remove_safe_catch(path: str) -> None:\n")
+        py_safe.push("    if os.path.exists(path):\n")
+        py_safe.push("        try:\n")
+        py_safe.push("            os.unlink(path)\n")
+        py_safe.push("        except FileNotFoundError:\n")
+        py_safe.push("            pass\n\n")
+        py_safe.push("def unlink_missing_ok(p: Path) -> None:\n")
+        py_safe.push("    if p.exists():\n")
+        py_safe.push("        p.unlink(missing_ok=True)\n\n")
+        py_safe.push("def mkdir_exist_ok(dir_path: str) -> None:\n")
+        py_safe.push("    if not os.path.exists(dir_path):\n")
+        py_safe.push("        os.makedirs(dir_path, exist_ok=True)\n\n")
+        py_safe.push("def gui_open_not_fs(self, filename: str) -> None:\n")
+        py_safe.push("    if os.path.isfile(filename):\n")
+        py_safe.push("        self.flist.open(filename)\n")
+
+        let ts_mixed = "import * as fs from 'node:fs'\n"
+        ts_mixed.push("export function removeRacy(targetPath: string): void {\n")
+        ts_mixed.push("  if (fs.existsSync(targetPath)) {\n")
+        ts_mixed.push("    fs.unlinkSync(targetPath)\n")
+        ts_mixed.push("  }\n")
+        ts_mixed.push("}\n")
+        ts_mixed.push("export function removeSafeTryCatch(dbPath: string): void {\n")
+        ts_mixed.push("  if (fs.existsSync(dbPath)) {\n")
+        ts_mixed.push("    try {\n")
+        ts_mixed.push("      fs.unlinkSync(dbPath)\n")
+        ts_mixed.push("    } catch (err) {\n")
+        ts_mixed.push("      console.warn(err)\n")
+        ts_mixed.push("    }\n")
+        ts_mixed.push("  }\n")
+        ts_mixed.push("}\n")
+
+        std.sys.write_text(dir.join("racy.py")?, py_buggy)?
+        std.sys.write_text(dir.join("safe.py")?, py_safe)?
+        std.sys.write_text(dir.join("mixed.ts")?, ts_mixed)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 3u64
+        assert rep.total_hazards == 4u64
+        let saw_rotate = false
+        let saw_dir = false
+        let saw_read = false
+        let saw_ts = false
+        for f in rep.findings {
+            assert f.hazard == "TOCTOU_CHECK_THEN_ACT"
+            assert f.file != "safe.py"
+            assert f.function != "removeSafeTryCatch"
+            let .Some(p) = f.proof else {
+                assert false
+                return
+            }
+            assert p.model == "toctou-race-buggy"
+            assert p.invariant == "TOCTOU_RACE"
+            assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
+            if f.file == "racy.py" && f.function == "rotate_racy" { saw_rotate = true }
+            if f.file == "racy.py" && f.function == "ensure_dir_racy" { saw_dir = true }
+            if f.file == "racy.py" && f.function == "read_racy" { saw_read = true }
+            if f.file == "mixed.ts" && f.function == "removeRacy" { saw_ts = true }
+        }
+        assert saw_rotate && saw_dir && saw_read && saw_ts
+    }
+}
+
+test "scan_ts_node_fs_precision_and_mega_oss_fp_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-fp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Production workbench/ directory MUST NOT be skipped (regression for *bench dir suffix).
+        std.sys.Fs.make_dir_all(dir.join("src/workbench/node")?)?
+        // Non-production dirs MUST be skipped by default.
+        std.sys.Fs.make_dir_all(dir.join("docs")?)?
+        std.sys.Fs.make_dir_all(dir.join("fixtures")?)?
+        std.sys.Fs.make_dir_all(dir.join("mocks")?)?
+        std.sys.Fs.make_dir_all(dir.join("scripts")?)?
+        std.sys.Fs.make_dir_all(dir.join("t/smoke")?)?
+
+        let ts_prod = "import * as fs from 'node:fs'\n"
+        ts_prod.push("export class LockStore {\n")
+        ts_prod.push("  /* Comment with fs.writeFileSync(stateFile, 'ignored') */\n")
+        ts_prod.push("  async saveLock(lockFilePath: string, data: object): Promise<void> {\n")
+        ts_prod.push("    await fs.promises.writeFile(lockFilePath, JSON.stringify(data), 'utf8')\n")
+        ts_prod.push("  }\n")
+        ts_prod.push("  async createExclusive(lockFilePath: string, data: object): Promise<void> {\n")
+        ts_prod.push("    await fs.promises.writeFile(lockFilePath, JSON.stringify(data), { flag: 'wx' })\n")
+        ts_prod.push("  }\n")
+        ts_prod.push("  async nonNodeService(fileService: any, statePath: string, buf: string): Promise<void> {\n")
+        ts_prod.push("    await fileService.writeFile(statePath, buf)\n")
+        ts_prod.push("  }\n")
+        ts_prod.push("}\n")
+        // Object-literal adapter and RPC switch must NOT trigger RENAME_WITHOUT_FSYNC.
+        ts_prod.push("const writerAdapter = {\n")
+        ts_prod.push("  writeFile: (p: string, s: string) => fs.promises.writeFile(p, s),\n")
+        ts_prod.push("  rename: (a: string, b: string) => fs.promises.rename(a, b),\n")
+        ts_prod.push("}\n")
+        ts_prod.push("export function dispatchRpc(srv: any, cmd: string, a: any, b: any) {\n")
+        ts_prod.push("  switch (cmd) {\n")
+        ts_prod.push("    case 'writeFile': return srv.writeFile(a, b)\n")
+        ts_prod.push("    case 'rename': return srv.rename(a, b)\n")
+        ts_prod.push("  }\n")
+        ts_prod.push("}\n")
+
+        // Python false-positive patterns from CPython audit: StringIO, stdout, HTML, bkfile, ns.temp.
+        let py_fps = "import io, json, sys\n"
+        py_fps.push("def build_details_mem(details: dict) -> str:\n")
+        py_fps.push("    buffer = io.StringIO()\n")
+        py_fps.push("    json.dump(details, buffer, indent=2)\n")
+        py_fps.push("    return buffer.getvalue()\n\n")
+        py_fps.push("def format_cli_stdout(obj: dict, args) -> None:\n")
+        py_fps.push("    outfile = args.outfile or sys.stdout\n")
+        py_fps.push("    json.dump(obj, outfile)\n\n")
+        py_fps.push("def generate_html_report(index_path, html_content: str) -> None:\n")
+        py_fps.push("    index_path.write_text(html_content, encoding='utf-8')\n\n")
+        py_fps.push("def write_temp_install(ns, data: dict) -> None:\n")
+        py_fps.push("    with open(ns.temp / 'install.json', 'w') as f:\n")
+        py_fps.push("        json.dump(data, f)\n")
+
+        let noisy_write = "import * as fs from 'node:fs'\nexport function f(stateFile: string) { fs.writeFileSync(stateFile, '{}') }\n"
+        std.sys.write_text(dir.join("src/workbench/node/lockStore.ts")?, ts_prod)?
+        std.sys.write_text(dir.join("src/workbench/node/types.d.ts")?, noisy_write)?
+        std.sys.write_text(dir.join("src/workbench/node/lockStore.mock.ts")?, noisy_write)?
+        std.sys.write_text(dir.join("src/workbench/node/fp_clean.py")?, py_fps)?
+        std.sys.write_text(dir.join("docs/example.ts")?, noisy_write)?
+        std.sys.write_text(dir.join("fixtures/state.ts")?, noisy_write)?
+        std.sys.write_text(dir.join("mocks/server.ts")?, noisy_write)?
+        std.sys.write_text(dir.join("scripts/perf.js")?, noisy_write)?
+        std.sys.write_text(dir.join("t/smoke/tasks.py")?, "import os\ndef f(m):\n    if not os.path.exists(m):\n        open(m, 'w').close()\n")?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 2u64
+        assert rep.total_hazards == 1u64
+        assert rep.findings[0].file == "src/workbench/node/lockStore.ts"
+        assert rep.findings[0].function == "saveLock"
+        assert rep.findings[0].hazard == "NON_ATOMIC_STATE_WRITE"
+    }
+}
+
+test "scan_parallel_pool_tasks_and_minified_blob_skip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-par-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.Fs.make_dir_all(dir.join("pkg")?)?
+        // Create 72 clean files + 2 buggy files (> 64 parallel PoolTasks threshold) + 1 minified JS blob.
+        for i in 0..72u64 {
+            let clean = "export function helper_${i}(x: number): number {\n  return x + ${i}\n}\n"
+            std.sys.write_text(dir.join("pkg/mod_${i}.ts")?, clean)?
+        }
+        std.sys.write_text(dir.join("pkg/bug_a.ts")?, "import fs from 'node:fs'\nexport function saveA(statePath: string, d: string) { fs.writeFileSync(statePath, d) }\n")?
+        std.sys.write_text(dir.join("pkg/bug_b.py")?, "import os\ndef del_b(lock_path):\n    if os.path.exists(lock_path):\n        os.unlink(lock_path)\n")?
+
+        // Single-line minified JS blob > 8 KiB must be skipped cleanly.
+        let mini = "var a=1;"
+        for _ in 0..1100u64 {
+            mini.push("var x=fs.writeFileSync(stateFile,'{}');")
+        }
+        std.sys.write_text(dir.join("pkg/vendor_blob.js")?, mini)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        assert rep.files_scanned == 74u64
+        assert rep.total_hazards == 2u64
+        assert rep.findings[0].hazard == "NON_ATOMIC_STATE_WRITE"
+        assert rep.findings[1].hazard == "TOCTOU_CHECK_THEN_ACT"
     }
 }

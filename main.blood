@@ -539,7 +539,7 @@ priv fn cmd_target(args: Vec<str>) -> u8
     }
 }
 
-priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let repo_opt: Option<str> = .None
     let prove = false
     let max_findings: u64 = 50u64
@@ -780,7 +780,7 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
 }
 
 priv fn cmd_nightwatch(args: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let repo_opt: Option<str> = .None
     let target_file = ""
@@ -935,7 +935,7 @@ priv fn cmd_nightwatch(args: Vec<str>) -> u8
 }
 
 pub fn run_cli(args: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     if args.is_empty() {
         return write_line(usage_text())
@@ -978,7 +978,7 @@ pub fn run_cli(args: Vec<str>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         run_cli(args)
     }
