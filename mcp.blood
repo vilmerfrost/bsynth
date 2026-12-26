@@ -88,6 +88,11 @@ priv fn mcp_validate_existing_file(path: str) -> Option<str> needs { std.sys.Fs 
     if mcp_has_nul_byte(trimmed) {
         return .Some("invalid path: path contains NUL byte")
     }
+    let parts = trimmed.split("/")
+    let base = if parts.is_empty() { trimmed.clone() } else { parts[parts.len() - 1u64].clone() }
+    if is_secret_file_name(base) {
+        return .Some("refused: path '${base}' is secret-fenced")
+    }
     let exists = try {
         std.sys.Fs.exists(trimmed)?
     } catch {

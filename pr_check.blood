@@ -119,7 +119,28 @@ priv fn run_git_readonly(repo_root: str, git_args: Vec<str>) -> GitReadResult
 priv fn strip_surrounding_quotes(s: str) -> str {
     let t = s.trim()
     if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
-        return t[1..(t.len() - 1u64)].clone()
+        let inner = t[1..(t.len() - 1u64)]
+        let out = std.bytes.Bytes.with_capacity(inner.len())
+        let n = inner.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b = inner.byte(i)
+            if b == 92u8 && i + 1u64 < n {
+                let nxt = inner.byte(i + 1u64)
+                if nxt == 34u8 || nxt == 92u8 {
+                    out.push_byte(nxt)
+                    i = i + 2u64
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i = i + 1u64
+        }
+        return try {
+            out.to_str()?
+        } catch {
+            std.Malformed { .. } => inner.clone(),
+        }
     }
     t
 }

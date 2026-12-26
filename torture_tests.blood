@@ -1,0 +1,116 @@
+namespace bsynth
+
+test "torture_1_chaos_determinism_100x_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Use 5,000 fixed runs in unoptimized debug test mode (CLI release runs full 100,000/model = 500,000 timelines).
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_1_chaos_determinism_100x",
+            fixed_chaos_runs: 5000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+        assert rep.failed == 0u64
+    }
+}
+
+test "torture_2_polyglot_hazard_matrix_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_2_polyglot_hazard_matrix",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_3_anti_bs_fake_fix_gauntlet_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_3_anti_bs_fake_fix_gauntlet",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_4_hostile_repo_20mb_binary_bad_utf8_symlinks_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_4_hostile_repo_20mb_binary_bad_utf8_symlinks",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_5_mcp_500_call_hammer_and_fail_open_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_5_mcp_500_call_hammer_and_fail_open",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_6_sarif_schema_and_escaping_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_6_sarif_schema_and_escaping",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_7_nightwatch_batch_partial_failure_isolation_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_7_nightwatch_batch_partial_failure_isolation",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_8_pr_check_scale_and_dirty_edge_cases_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_8_pr_check_scale_and_dirty_edge_cases",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_9_parallel_scanner_determinism_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_9_parallel_scanner_determinism",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
+test "torture_10_real_target_crash_fs_and_temp_cleanup_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_10_real_target_crash_fs_and_temp_cleanup",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+        let json_str = format_torture_json(rep)
+        let decoded = std.json.decode<TortureReport>(json_str)?
+        assert decoded == rep
+    }
+}

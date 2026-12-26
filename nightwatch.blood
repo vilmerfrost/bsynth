@@ -841,6 +841,19 @@ priv fn run_single_attempt(
         std.Malformed { .. } => (false, "post-fix file '${f.file}' is not valid UTF-8"),
     }
 
+    // Anti-BS syntax gate: verify modified Python files parse cleanly via `ast.parse` (zero __pycache__ side effects).
+    if contract_ok && f.file.ends_with(".py") {
+        let syn_res = nw_run_cmd("python3", [
+            "-c",
+            "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))",
+            target_abs.clone(),
+        ], wt, .None, 10000u64)
+        if syn_res.exit_code != 0i64 {
+            contract_ok = false
+            contract_msg = "post-fix Python syntax error in '${f.file}': ${nw_cmd_error_tail(syn_res)}"
+        }
+    }
+
     // Derive a fresh chaos seed bound to the proof seed + post-fix diff content.
     let fresh_seed = mix_seed(proof_seed ^ fnv1a_64(diff_text), attempt_idx + 1u64)
 

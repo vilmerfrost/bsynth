@@ -382,14 +382,69 @@ priv fn detect_lang(name: str) -> Option<SourceLang> {
     .None
 }
 
+priv const MAX_SCAN_DIR_DEPTH: u64 = 64u64
+
+pub fn is_secret_file_name(name: str) -> bool {
+    let low = to_ascii_lower(name)
+    if low == ".env"
+        || low.starts_with(".env.")
+        || low.ends_with(".env")
+        || low.ends_with(".pem")
+        || low.ends_with(".key")
+        || low.ends_with(".p12")
+        || low.ends_with(".pfx")
+        || low == "id_rsa"
+        || low == "id_ed25519"
+        || low == ".netrc"
+        || low == ".npmrc"
+        || low == ".pypirc"
+        || low.contains("secret")
+        || low.contains("credential")
+    {
+        return true
+    }
+    false
+}
+
+priv fn redact_secret_snippet(raw: str) -> str {
+    let s = snippet(raw, 110u64)
+    let low = to_ascii_lower(s)
+    if has_any_marker(low, [
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "akia",
+        "xoxb-",
+        "xoxp-",
+        "aiza",
+        "api_key",
+        "apikey",
+        "secret_key",
+        "private_key",
+        "access_token",
+        "auth_token",
+        "password=",
+        "password =",
+        "passwd=",
+    ]) {
+        return "[REDACTED: potential secret material]"
+    }
+    s
+}
+
 priv fn collect_repo_files(
     dir: str,
     rel_prefix: str,
     rules: Vec<IgnoreRule>,
     include_tests: bool,
+    depth: u64,
     mut files: Vec<str>,
     mut skipped: u64,
 ) needs { std.sys.Fs } {
+    if depth > MAX_SCAN_DIR_DEPTH {
+        skipped = skipped + 1u64
+        return
+    }
     let entries = try {
         std.sys.Fs.list(dir)?
     } catch {
@@ -414,9 +469,13 @@ priv fn collect_repo_files(
                     continue
                 }
                 let full = std.path.join(dir, e.name)
-                collect_repo_files(full, rel, rules, include_tests, mut files, mut skipped)
+                collect_repo_files(full, rel, rules, include_tests, depth + 1u64, mut files, mut skipped)
             },
             .File => {
+                if is_secret_file_name(e.name) {
+                    skipped = skipped + 1u64
+                    continue
+                }
                 if detect_lang(e.name).is_none() {
                     continue
                 }
@@ -430,7 +489,9 @@ priv fn collect_repo_files(
                 }
                 files.push(rel)
             },
-            _ => {},
+            _ => {
+                skipped = skipped + 1u64
+            },
         }
     }
 }
@@ -1627,10 +1688,11 @@ priv fn is_ttl_or_stale_check(line_lower: str) -> bool {
         "now > ",
         "time.time() -",
         "date.now() -",
+        "time.since(",
     ]) {
         return true
     }
-    // Field names like `expires_at` / `expires_ms` / `lease_ttl` / `expired` only indicate
+    // Field names like `expires_at` / `expires_ms` / `lease_ttl` / `expired` / Go `modtime()` / Rust `modified()` only indicate
     // a stale-lease check when accompanied by a comparison or branch (not merely constructing
     // a fresh lease record like `dict(expires_at=time.time() + ttl)`).
     if has_any_marker(line_lower, [
@@ -1638,6 +1700,9 @@ priv fn is_ttl_or_stale_check(line_lower: str) -> bool {
         "expires_ms",
         "lease_ttl",
         "expired",
+        "modtime(",
+        ".modified(",
+        ".elapsed(",
     ]) {
         return line_lower.contains("<")
             || line_lower.contains(">")
@@ -1691,6 +1756,8 @@ priv fn is_takeover_mutation(code: str, lang: SourceLang) -> bool {
         "os.remove(",
         "unlinksync(",
         "fs.remove(",
+        "fs::remove_file(",
+        "std::fs::remove_file(",
     ])
 }
 
@@ -2525,7 +2592,7 @@ priv fn analyze_fn_block(
                     line: ln.line_no,
                     function: blk.name.clone(),
                     detail: HazardKind.NonAtomicStateWrite.summary(),
-                    snippet: snippet(ln.raw, 110u64),
+                    snippet: redact_secret_snippet(ln.raw),
                 })
             }
         }
@@ -2549,7 +2616,7 @@ priv fn analyze_fn_block(
                     line: ln.line_no,
                     function: blk.name.clone(),
                     detail: "Unlocked read-modify-write on '${matched_target}' with no flock/lock guard in '${blk.name}'",
-                    snippet: snippet(ln.raw, 110u64),
+                    snippet: redact_secret_snippet(ln.raw),
                 })
             }
         }
@@ -2586,7 +2653,7 @@ priv fn analyze_fn_block(
                     line: ln.line_no,
                     function: blk.name.clone(),
                     detail: HazardKind.RenameWithoutFsync.summary(),
-                    snippet: snippet(ln.raw, 110u64),
+                    snippet: redact_secret_snippet(ln.raw),
                 })
             }
         }
@@ -2602,7 +2669,7 @@ priv fn analyze_fn_block(
                         line: ln.line_no,
                         function: blk.name.clone(),
                         detail: HazardKind.LeaseWithoutFencing.summary(),
-                        snippet: snippet(ln.raw, 110u64),
+                        snippet: redact_secret_snippet(ln.raw),
                     })
                 }
             }
@@ -2612,9 +2679,9 @@ priv fn analyze_fn_block(
         if !saw_toctou && !has_toctou_guard && !toctou_checks.is_empty() {
             let matched_toctou = for ci in 0..toctou_checks.len() {
                 let tc = toctou_checks[ci]
-                if ln.line_no > tc.line_no && (ln.line_no - tc.line_no) <= 25u64 {
+                if ln.line_no >= tc.line_no && (ln.line_no - tc.line_no) <= 25u64 {
                     let in_branch = if lang == .Python {
-                        ln.indent > tc.indent
+                        ln.line_no == tc.line_no || ln.indent > tc.indent
                     } else {
                         true
                     }
@@ -2636,7 +2703,7 @@ priv fn analyze_fn_block(
                     line: ln.line_no,
                     function: blk.name.clone(),
                     detail: "TOCTOU check-then-act race on '${matched_toctou}' in '${blk.name}' without FileNotFoundError/ENOENT, O_EXCL, or lock guard",
-                    snippet: snippet(ln.raw, 110u64),
+                    snippet: redact_secret_snippet(ln.raw),
                 })
             }
         }
@@ -2660,7 +2727,7 @@ priv fn analyze_fn_block(
                         line: ln.line_no,
                         function: blk.name.clone(),
                         detail: "PRAGMA synchronous=OFF left enabled in '${blk.name}' without restoring NORMAL/FULL (vulnerable to SQLite corruption on crash)",
-                        snippet: snippet(ln.raw, 110u64),
+                        snippet: redact_secret_snippet(ln.raw),
                     })
                 }
             } else if is_sqlite_wal_enable_line(low) && !has_sqlite_busy_timeout(body_lower) && !file_has_busy_timeout {
@@ -2672,7 +2739,7 @@ priv fn analyze_fn_block(
                     line: ln.line_no,
                     function: blk.name.clone(),
                     detail: "SQLite WAL mode enabled in '${blk.name}' without configuring PRAGMA busy_timeout (vulnerable to immediate SQLITE_BUSY under concurrent writers)",
-                    snippet: snippet(ln.raw, 110u64),
+                    snippet: redact_secret_snippet(ln.raw),
                 })
             } else if file_is_sqlite
                 && is_sqlite_deferred_begin_line(low, lang)
@@ -2687,7 +2754,7 @@ priv fn analyze_fn_block(
                     line: ln.line_no,
                     function: blk.name.clone(),
                     detail: "SQLite write transaction in '${blk.name}' uses deferred BEGIN without BEGIN IMMEDIATE (vulnerable to SQLITE_BUSY write upgrade deadlock)",
-                    snippet: snippet(ln.raw, 110u64),
+                    snippet: redact_secret_snippet(ln.raw),
                 })
             }
         }
@@ -2774,6 +2841,10 @@ priv fn compare_raw_findings(a: RawFinding, b: RawFinding) -> std.Ordering {
     if a.file > b.file { return .Greater }
     if a.line < b.line { return .Less }
     if a.line > b.line { return .Greater }
+    if a.function < b.function { return .Less }
+    if a.function > b.function { return .Greater }
+    if a.detail < b.detail { return .Less }
+    if a.detail > b.detail { return .Greater }
     .Equal
 }
 
@@ -2818,6 +2889,9 @@ priv fn should_skip_selected_rel(rel: str, rules: Vec<IgnoreRule>, include_tests
         }
     }
     let base = parts[n - 1u64]
+    if is_secret_file_name(base) {
+        return true
+    }
     if detect_lang(base).is_none() {
         return true
     }
@@ -3067,29 +3141,27 @@ pub fn scan_single_file(
             files_skipped = 1u64
         },
         .Some(lang) => {
-            let bytes = std.sys.Fs.read_regular_bounded(resolved, MAX_SCAN_FILE_BYTES)?
-            let text_opt: Option<str> = try {
-                .Some(bytes.to_str()?)
-            } catch {
-                std.Malformed { .. } => .None,
-            }
-            match text_opt {
-                .None => {
-                    files_skipped = 1u64
-                },
-                .Some(text) => {
-                    let line_count = count_lines_fast(text)
-                    if is_minified_blob(text, line_count) {
+            if is_secret_file_name(base) {
+                files_skipped = 1u64
+            } else {
+                match read_bounded_source(resolved) {
+                    .None => {
                         files_skipped = 1u64
-                    } else {
-                        files_scanned = 1u64
-                        lines_scanned = line_count
-                        if file_might_have_hazard(text, lang) {
-                            let blocks = extract_fn_blocks(text, lang)
-                            analyze_file_blocks(file_path, lang, text, blocks, mut raw_findings)
+                    },
+                    .Some(text) => {
+                        let line_count = count_lines_fast(text)
+                        if is_minified_blob(text, line_count) {
+                            files_skipped = 1u64
+                        } else {
+                            files_scanned = 1u64
+                            lines_scanned = line_count
+                            if file_might_have_hazard(text, lang) {
+                                let blocks = extract_fn_blocks(text, lang)
+                                analyze_file_blocks(file_path, lang, text, blocks, mut raw_findings)
+                            }
                         }
-                    }
-                },
+                    },
+                }
             }
         },
     }
@@ -3205,6 +3277,81 @@ priv fn collect_target_scope_indices(blocks: Vec<FnBlock>, target_fn: str) -> Ve
 /// 3. The required durability/concurrency hardening mechanism for `kind` is genuinely present
 ///    inside `target_fn` (or a same-file helper called by `target_fn`), never satisfied merely
 ///    by an unrelated function elsewhere in the file.
+priv fn verify_balanced_delimiters(text: str, lang: SourceLang) -> (bool, str) {
+    let parens: i64 = 0i64
+    let brackets: i64 = 0i64
+    let braces: i64 = 0i64
+    let in_py_doc = false
+    let in_block_comment = false
+
+    for raw_ln in text.lines() {
+        let trim = raw_ln.trim()
+        if lang == .Python {
+            let tq = count_triple_quotes(trim)
+            if in_py_doc {
+                if (tq % 2u64) == 1u64 { in_py_doc = false }
+                continue
+            }
+            if tq > 0u64 {
+                if (tq % 2u64) == 1u64 { in_py_doc = true }
+                if trim.starts_with("\"\"\"") || trim.starts_with("'''") {
+                    continue
+                }
+            }
+        }
+        let no_block = match lang {
+            .JsTs | .Blood | .Go | .Rust => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .Python => raw_ln.clone(),
+        }
+        let code = strip_line_comment(no_block, lang)
+        let in_sq = false
+        let in_dq = false
+        let esc = false
+        let n = code.len()
+        for i in 0..n {
+            let b = code.byte(i)
+            if esc {
+                esc = false
+                continue
+            }
+            if b == 92u8 && (in_sq || in_dq) {
+                esc = true
+                continue
+            }
+            if b == 39u8 && !in_dq && lang != .Rust {
+                in_sq = !in_sq
+                continue
+            }
+            if b == 34u8 && !in_sq {
+                in_dq = !in_dq
+                continue
+            }
+            if !in_sq && !in_dq {
+                if b == 40u8 { parens = parens + 1i64 }
+                else if b == 41u8 {
+                    parens = parens - 1i64
+                    if parens < 0i64 { return (false, "syntax error: unmatched ')'") }
+                } else if b == 91u8 { brackets = brackets + 1i64 }
+                else if b == 93u8 {
+                    brackets = brackets - 1i64
+                    if brackets < 0i64 { return (false, "syntax error: unmatched ']'") }
+                } else if b == 123u8 { braces = braces + 1i64 }
+                else if b == 125u8 {
+                    braces = braces - 1i64
+                    if braces < 0i64 { return (false, "syntax error: unmatched '}'") }
+                }
+            }
+        }
+        if in_dq || (in_sq && lang != .Rust) {
+            return (false, "syntax error: unclosed string literal")
+        }
+    }
+    if parens != 0i64 || brackets != 0i64 || braces != 0i64 {
+        return (false, "syntax error: unbalanced delimiters (parens=${parens}, brackets=${brackets}, braces=${braces})")
+    }
+    (true, "")
+}
+
 pub fn verify_hardened_file_contract(
     text: str,
     rel_file: str,
@@ -3217,6 +3364,10 @@ pub fn verify_hardened_file_contract(
     let base = path_basename(rel_file)
     let .Some(lang) = detect_lang(base) else {
         return (false, "unsupported file language for '${rel_file}'")
+    }
+    let (bal_ok, bal_msg) = verify_balanced_delimiters(text, lang)
+    if !bal_ok {
+        return (false, "post-fix '${rel_file}' failed syntax check: ${bal_msg}")
     }
 
     let blocks = extract_fn_blocks(text, lang)
@@ -3409,9 +3560,22 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
     }
 }
 
+priv fn has_nul_in_prefix(bytes: [u8]) -> bool {
+    let limit = if bytes.len() < 8192u64 { bytes.len() } else { 8192u64 }
+    for i in 0..limit {
+        if bytes[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn read_bounded_source(full: str) -> Option<str> needs { std.sys.Fs } {
     try {
         let bytes = std.sys.Fs.read_regular_bounded(full, MAX_SCAN_FILE_BYTES)?
+        if has_nul_in_prefix(bytes.view_of()) {
+            return .None
+        }
         .Some(bytes.to_str()?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => .None,
@@ -3546,7 +3710,8 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
 
     let rel_files = Vec.new<str>()
     let files_skipped: u64 = 0u64
-    collect_repo_files(root, "", rules, cfg.include_tests, mut rel_files, mut files_skipped)
+    collect_repo_files(root, "", rules, cfg.include_tests, 0u64, mut rel_files, mut files_skipped)
+    rel_files.sort()
 
     let chunk = if rel_files.len() >= 64u64 {
         scan_files_parallel(root, rel_files)

@@ -6,7 +6,7 @@ pub fn version() -> str {
 
 priv fn usage_text() -> str {
     let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json | --sarif]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json | --sarif]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth mcp\n  bsynth models     [--json]\n  bsynth --version | --help\n"
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json | --sarif]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json | --sarif]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth mcp\n  bsynth torture-check --all [--only NAME] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -958,6 +958,66 @@ priv fn cmd_nightwatch(args: Vec<str>) -> u8
     }
 }
 
+priv fn cmd_torture_check(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let only = "all"
+    let fixed_runs: u64 = 100000u64
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--all" {
+            only = "all"
+            i = i + 1u64
+        } else if a == "--only" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --only requires a suite name")
+                return 2u8
+            }
+            only = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--fixed-runs" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --fixed-runs requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --fixed-runs '${args[i + 1u64]}'")
+                return 2u8
+            }
+            fixed_runs = v
+            i = i + 2u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth torture-check`")
+            return 2u8
+        }
+    }
+
+    let report = run_torture_suite(TortureConfig {
+        only,
+        fixed_chaos_runs: fixed_runs,
+    })
+    let out = if as_json {
+        format_torture_json(report)
+    } else {
+        format_torture_text(report)
+    }
+    let io_rc = write_line(out)
+    if io_rc != 0u8 {
+        return io_rc
+    }
+    if report.status == "PASS" {
+        0u8
+    } else {
+        1u8
+    }
+}
+
 pub fn run_cli(args: Vec<str>) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1007,6 +1067,9 @@ pub fn run_cli(args: Vec<str>) -> u8
             return 2u8
         }
         return run_mcp_server()
+    }
+    if sub == "torture-check" {
+        return cmd_torture_check(args)
     }
     std.sys.Stdio.eprintln("error: unknown subcommand '${sub}' (run `bsynth --help`)")
     2u8

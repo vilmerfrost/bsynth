@@ -1,7 +1,7 @@
 # bsynth Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Mega-OSS Stress Test, False-Positive Acid Test & Precision Hardening Complete** — `bsynth hunt`, `bsynth replay`, `bsynth brief`, `bsynth target`, `bsynth scan`, `bsynth pr-check`, `bsynth nightwatch`, `bsynth models` built, verified (`31/31` tests, `0` lint findings), and benchmarked across `microsoft/vscode`, `python/cpython`, and `celery/celery` on `main`.
+- **Status:** **Final Flagship Polish & Monster Adversarial Torture Suite Complete (`10/10 PASS`)** — `bsynth hunt`, `bsynth replay`, `bsynth brief`, `bsynth target`, `bsynth scan`, `bsynth pr-check`, `bsynth nightwatch`, `bsynth mcp`, `bsynth torture-check`, `bsynth models` built, verified (`49/49` tests, `0` lint findings, `10/10` torture suites passing in `14.36 s` at `4.49 MB` peak footprint) on `main`.
 
 ## Milestones
 
@@ -13,6 +13,8 @@
 | **Level 2:** Read-only repo crash & concurrency hazard scanner (`bsynth scan --repo PATH [--prove]`) for `.py`/`.ts`/`.tsx`/`.js`/`.blood` detecting 4 hazard classes (`NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `LEASE_WITHOUT_FENCING`) + shrunk `<= 4`-step `CrashFs`/`DetClock` auto-proofs | Done | `blood check`, `blood lint` (0 findings), `blood test` (**19/19 passed**), 0 false positives on hardened atomic/locked/fenced code, **~784 ms** across 834 files / 397k LOC with `--prove` |
 | **Slice 2 / Level 3:** 0.5-second read-only PR chaos guard (`bsynth pr-check`) + isolated self-healing 3-part anti-BS proof-gate orchestrator (`bsynth nightwatch`) + live `gpt-6.3-astra (high)` E2E proof | Done | `blood check`, `blood lint` (0 findings), `blood test` (**28/28 passed**), `pr-check` **7.69–11.40 ms** (`~7.9 MB` RSS, `<500 ms` target), live `gpt-6.3-astra (high)` E2E `nightwatch` run **`VERIFIED_PR_READY`** (`50,000/50,000` fresh chaos timelines in **413.22 ms** + 37/37 real Python unit tests), 10 real-world false positives eliminated (`198 -> 188`), negative-control fake/partial fixes rejected (`REJECTED_FAKE_FIX`) |
 | **Mega-OSS Stress Test & Precision Hardening:** `TOCTOU_CHECK_THEN_ACT` detector + `toctou-race` chaos model pair, tightened TS/Node `fs.writeFile`/`fs.writeFileSync`/`fs.promises.writeFile` detector, 8-way `PoolTasks` parallel scanner + bounded reads + raw-text pre-filter + cached proofs, false-positive acid test across `python/cpython`, `microsoft/vscode`, and `celery/celery` | Done | `blood check`, `blood lint` (0 findings), `blood test` (**31/31 passed**); **`microsoft/vscode`** (`10,086` files / `3.10M` LOC) **`15.83 s -> 0.62 s`** (**25.4x** speedup, **26.8 MB** peak RSS, FPs `50 -> 22`); **`python/cpython`** (`921` files / `406k` LOC) **`1.47 s -> 0.25 s`** (**5.8x** speedup, **14.1 MB** peak RSS, FPs `48 -> 33`); **`celery/celery`** (`197` files / `50k` LOC) **`149.5 ms -> 32.4 ms`** (**4.6x** speedup, **5.9 MB** peak RSS) |
+| **Final Flagship Polish Pass:** Offline stdio JSON-RPC 2.0 MCP server (`bsynth mcp`, NDJSON + `Content-Length`, 4 tools, `-32700` recovery, `BSYNTH_OFF=1` fail-open), SQLite WAL/durability (`SQLITE_UNSAFE_TX` + `sqlite-wal` chaos pair), Go & Rust hazard detectors, SARIF 2.1.0 (`--sarif` on `scan` & `pr-check`), and multi-fix `nightwatch --max-fixes N` (`fix-1/`, `fix-2/`, `summary.md`, `summary.json`) | Done | `blood check`, `blood lint` (0 findings), `blood test` (**39/39 passed**); live `bsynth mcp` stdio `bsynth_check_file` p50 **`0.35–0.36 ms`** (`<10 ms` target); `sqlite-wal-fixed` **1.20M timelines/sec** (`0` violations across `50k` runs); `0` FPs on hardened SQLite/Go/Rust |
+| **Monster Adversarial Torture Suite (`bsynth torture-check --all`):** 10 end-to-end adversarial suites (`torture.blood`, `torture_tests.blood`) + real bug fixes (single-line TOCTOU false negative in TS/Go/Rust, SQL pragma prose FP filter, post-fix syntax-error anti-BS gate, symlink-loop/depth/NUL-binary guards, secret-fenced MCP paths & snippet redaction, git quoted-path unescaping, total deterministic parallel sort) | Done | `blood check`, `blood lint` (0 findings), `blood test` (**49/49 passed**), `./bsynth torture-check --all` **`10/10 PASS`** in **14.36 s** (`4.49 MB` peak footprint), **500,000** fresh hardened chaos timelines (`0` violations), **500** rapid MCP calls (`0.04 ms` in-process p50, `0` crashes, `0` secret leaks), **20/20** byte-identical 8-way parallel scans |
 
 ## Slice 0 Live Benchmark (`./bsynth`, release `-O3`, `--max-steps 40`)
 
@@ -28,6 +30,8 @@ Default sweep seed: `0x51a7000000000001`. Peak RSS across all runs: **2.06–2.0
 | `queue-worker-fixed` | 50,000 | **810,850/sec** | 61.66 ms | **0** | PASS (`110,196` atomic idempotent commits) | — |
 | `toctou-race-buggy` | 10,000 | **1,097,303/sec** | 9.11 ms | 8,279 | `11 -> 4` (`TOCTOU_RACE`) | `0x51a7000000000001` (`TOCTOU_RACE`) |
 | `toctou-race-fixed` | 50,000 | **610,650/sec** | 81.87 ms | **0** | PASS (`560,082` ENOENT/O_EXCL-safe ops) | — |
+| `sqlite-wal-buggy` | 10,000 | **1,485,598/sec** | 6.73 ms | 9,463 | `20 -> 3` (`SQLITE_WRITE_DEADLOCK`) / `<= 3` (`SQLITE_WAL_CORRUPTION`) | `0x51a7000000000001` (`SQLITE_WRITE_DEADLOCK`), `0x7ec32a8c4b86278e` (`SQLITE_WAL_CORRUPTION`) |
+| `sqlite-wal-fixed` | 50,000 | **1,203,013/sec** | 41.56 ms | **0** | PASS (`48,817` durable WAL commits/checkpoints) | — |
 
 ## Slice 1 Real-Target Chaos Verification (`./bsynth target`, real Python 3 subprocesses)
 
@@ -70,16 +74,33 @@ Measured with `/usr/bin/time -l` on disposable `--depth=1` clones of upstream `m
 | `bsynth nightwatch` negative control (partial fix missing `os.fsync`) | **REJECTED_FAKE_FIX** (exit `1`) | **130.39 ms** | `RENAME_WITHOUT_FSYNC` + chaos violation | Refused to emit `draft_pr.md` or `fix.patch`; base repo untouched |
 | **Live E2E `bsynth nightwatch` with `gpt-6.3-astra (high)`** (anonymized real Python module in disposable local clone, `RENAME_WITHOUT_FSYNC`) | **VERIFIED_PR_READY** (exit `0`) | **100.79 s** (incl. live model) | **413.22 ms** (`50,000/50,000` PASS, `0` violations) | Worker added `stream.flush()` + `os.fsync(stream.fileno())` before `os.replace` + parent-dir `os.fsync(dir_fd)`, self-verified via `$BSYNTH_BIN`, passed 37/37 real Python unit tests, emitted PR-ready `draft_pr.md` + `fix.patch`; source repo untouched |
 
+## Monster Adversarial Torture Suite (`./bsynth torture-check --all`, release `-O3`)
+
+Measured with `/usr/bin/time -l ./bsynth torture-check --all` (**`10/10 PASS`**, **14.36 s** total, **4.49 MB** peak memory footprint):
+
+| # | Suite | Elapsed | Verified Outcome |
+|---:|---|---:|---|
+| 1 | `torture_1_chaos_determinism_100x` | 1,307.49 ms | 5 buggy models `100/100` deterministic & shrunk `<= 5` steps; 5 hardened models **500,000** timelines / `0` violations |
+| 2 | `torture_2_polyglot_hazard_matrix` | 84.09 ms | Py/TS/Go/Rust/Blood + SQLite: all 22 buggy hazards caught across all 6 classes, `0` FPs on hardened files |
+| 3 | `torture_3_anti_bs_fake_fix_gauntlet` | 1,019.14 ms | `6/6` adversarial fake fixes rejected (comment-only, gutted fn, post-rename fsync, dummy fn, syntax error, failing gate), `0` PRs, `0` base mutations |
+| 4 | `torture_4_hostile_repo_20mb_binary_bad_utf8_symlinks` | 83.73 ms | `20 MB` NUL binary + 4 bad-UTF8 + broken symlink + symlink loop + `500 KB` minified JS + 24-deep dirs: `scan=0.80 ms`, `pr-check=11.27 ms`, `check_file=0.10 ms`, `0` crashes |
+| 5 | `torture_5_mcp_500_call_hammer_and_fail_open` | 153.26 ms | `500` rapid MCP calls (NDJSON + `Content-Length`, malformed `-32700`, huge headers, secret-fenced `.env` + inline secret redaction, `BSYNTH_OFF=1`): `0` crashes, `0` secret leaks, `check_file p50=0.04 ms` (live stdio pipe `p50=0.35–0.36 ms`) |
+| 6 | `torture_6_sarif_schema_and_escaping` | 120.37 ms | `scan --sarif` & `pr-check --sarif` valid SARIF 2.1.0 across spaces, unicode, quotes & backslashes with embedded shrunk proofs |
+| 7 | `torture_7_nightwatch_batch_partial_failure_isolation` | 687.25 ms | `--max-fixes 4` (ok, fake, exit-137 `100 KB` stderr bomb, ok): `2 VERIFIED_PR_READY` + `2 REJECTED_FAKE_FIX`, valid `summary.md`/`summary.json`, `0` leaked temp dirs, `0` base mutations |
+| 8 | `torture_8_pr_check_scale_and_dirty_edge_cases` | 354.60 ms | `500` unchanged legacy files ignored: committed PR diff `7.60 ms` (1 file), dirty edge cases (staged/renamed/deleted/untracked) `13.57 ms` (4 files), `BSYNTH_OFF=1` verified |
+| 9 | `torture_9_parallel_scanner_determinism` | 1,744.41 ms | `20/20` byte-identical 8-way parallel `scan --prove --json` runs across 200 polyglot files (29 hazards) |
+| 10 | `torture_10_real_target_crash_fs_and_temp_cleanup` | 8,808.58 ms | `py_lock_buggy` shrunk `8 -> 3` steps & replayed 100%; `py_lock_fixed` `0` violations (49 spawns); `0` leaked temp dirs |
+
 ## Quick Verification Commands
 
 ```sh
 blood check && blood lint && blood test
 blood build --release -o ./bsynth
+./bsynth torture-check --all
 ./bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28
 ./bsynth target --demo py-lock-buggy --runs 15 --max-steps 12 --fail-fast
-./bsynth target --script examples/py_lock_buggy.py --ops "acquire,write" --invariants "single_owner" --max-steps 12 --seed 0x51a7000000000001 --brief --json
-./bsynth target --script examples/py_lock_fixed.py --ops "acquire,write,renew,release" --invariants "no_corrupt_json,single_owner,no_lost_records,clean_exit_or_expected_refusal" --runs 15 --max-steps 14
-./bsynth scan --repo . --prove --json
-./bsynth pr-check --repo . --base main --head HEAD --prove --json
-./bsynth nightwatch --repo /path/to/temp-repo --file path/to/module.py --dry-run --out-dir /tmp/nw-out --json
+./bsynth scan --repo . --prove --sarif
+./bsynth pr-check --repo . --base main --head HEAD --prove --sarif
+./bsynth mcp
+./bsynth nightwatch --repo /path/to/temp-repo --max-fixes 3 --dry-run --out-dir /tmp/nw-out --json
 ```

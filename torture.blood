@@ -1,0 +1,1427 @@
+namespace bsynth
+
+// Monster Adversarial Torture Suite (`bsynth torture-check --all [--json]`)
+// 10 end-to-end adversarial suites hammering every subsystem of bsynth inside disposable TempDirs.
+
+@derive(std.Json, Eq)
+pub struct TortureSuiteResult {
+    pub index: u64,
+    pub name: str,
+    pub passed: bool,
+    pub elapsed_ms: f64,
+    pub detail: str,
+}
+
+@derive(std.Json, Eq)
+pub struct TortureReport {
+    pub schema_version: str,
+    pub status: str,
+    pub total: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub elapsed_ms: f64,
+    pub suites: Vec<TortureSuiteResult>,
+}
+
+priv fn tt_format_ms(ms: f64) -> str {
+    let whole = ms.to_u64()
+    let frac = ((ms - whole.to_f64()) * 100.0).to_u64()
+    let frac_s = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${frac_s}"
+}
+
+priv fn tt_pretty_json(compact: str) -> str {
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+priv fn tt_run_cmd(program: str, args: Vec<str>, cwd: str) -> Result<str, str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 30000000000u64,
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(out.stdout)
+    } catch {
+        std.sys.Nonzero { output } => .Err("${program} exited non-zero: ${output.stderr.trim()}"),
+        std.sys.IoError { path, kind } => .Err("${program} io error (${kind.message()}): ${path}"),
+    }
+}
+
+priv fn tt_git(repo: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Process }
+{
+    let argv = Vec.with_capacity<str>(args.len() + 2u64)
+    argv.push("-C")
+    argv.push(repo.clone())
+    for a in args {
+        argv.push(a.clone())
+    }
+    tt_run_cmd("git", argv, repo)
+}
+
+priv fn tt_init_git_repo(repo: str) -> Result<(), str>
+    needs { std.sys.Process }
+{
+    let _ = tt_git(repo, ["init", "-q", "-b", "main"])?
+    let _ = tt_git(repo, ["config", "user.name", "bsynth-torture"])?
+    let _ = tt_git(repo, ["config", "user.email", "bsynth-torture@example.invalid"])?
+    .Ok(())
+}
+
+priv fn tt_commit_all(repo: str, msg: str) -> Result<(), str>
+    needs { std.sys.Process }
+{
+    let _ = tt_git(repo, ["add", "-A"])?
+    let _ = tt_git(repo, ["commit", "-q", "-m", msg.clone()])?
+    .Ok(())
+}
+
+priv fn tt_count_tmp_prefix(prefix: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return 0u64
+        },
+    }
+    let count: u64 = 0u64
+    for e in entries {
+        if e.name.starts_with(prefix) {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn tt_mcp_process_stream(input: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let in_buf = std.bytes.Bytes.with_capacity(input.len())
+    in_buf.push_bytes(input)
+    let reader = McpStreamReader {
+        buf: in_buf,
+        pos: 0u64,
+        eof: true,
+        allow_read: false,
+    }
+    let out = std.bytes.Bytes.new()
+    while true {
+        match mcp_take_frame(mut reader) {
+            .Eof => { break },
+            .Malformed { framing, message } => {
+                let err = mcp_json_error("null", -32700i64, message)
+                let enc = mcp_encode_frame(framing, err)
+                out.push_bytes(enc.view_of())
+            },
+            .Message { framing, payload } => {
+                if mcp_handle_message(payload) is .Some(reply) {
+                    let enc = mcp_encode_frame(framing, reply)
+                    out.push_bytes(enc.view_of())
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn tt_verify_mcp_bsynth_off() -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BSYNTH_OFF", "1")
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":777,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":\"/nonexistent/file.py\",\"prove\":true}}}"
+        let .Some(resp) = mcp_handle_message(req) else {
+            return .Err("BSYNTH_OFF=1 returned no response")
+        }
+        if !resp.contains("BYPASSED") || !resp.contains("\\\"bypassed\\\":true") {
+            return .Err("BSYNTH_OFF=1 did not fail-open cleanly: ${resp}")
+        }
+        std.sys.Env.Test.unset("BSYNTH_OFF")
+    }
+    .Ok(())
+}
+
+priv fn tt_verify_pr_check_bsynth_off() -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BSYNTH_OFF", "1")
+        let rep = try {
+            run_pr_check(PrCheckConfig {
+                repo_path: "/nonexistent/should/never/be/read",
+                base_ref: "main",
+                head_ref: "HEAD",
+                include_dirty: true,
+                prove: true,
+                max_findings: 50u64,
+                fail_on: .High,
+                include_tests: false,
+            })?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                return .Err("BSYNTH_OFF=1 pr-check failed with IoError (${kind.message()}): ${path}")
+            },
+        }
+        std.sys.Env.Test.unset("BSYNTH_OFF")
+        if !rep.bypassed || rep.status != "BYPASSED" || rep.should_fail {
+            return .Err("BSYNTH_OFF=1 pr-check did not bypass cleanly")
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Torture 1: 100x Deterministic Replay + 100,000 Fresh Timelines per Fixed Model
+// ============================================================================
+
+priv fn torture_1_chaos_determinism_100x(fixed_runs: u64) -> Result<str, str>
+    needs { std.sys.Clock }
+{
+    let buggy_models: Vec<ModelId> = [
+        .LockLeaseBuggy,
+        .LaneHandoffBuggy,
+        .QueueWorkerBuggy,
+        .ToctouRaceBuggy,
+        .SqliteWalBuggy,
+    ]
+    for m in buggy_models {
+        let rep = hunt(HuntConfig {
+            model: m,
+            runs: 2000u64,
+            max_steps: 40u64,
+            base_seed: 0x51a7000000000001u64,
+            fail_fast: true,
+        })
+        let .Some(seed) = rep.first_failure_seed else {
+            return .Err("buggy model '${m.name()}' failed to trigger any violation")
+        }
+        let base = replay(m, seed, 40u64)
+        if !base.reproduced {
+            return .Err("buggy model '${m.name()}' seed ${hex_u64(seed)} failed to reproduce")
+        }
+        let .Some(sh) = base.shrunk else {
+            return .Err("buggy model '${m.name()}' missing shrunk trace")
+        }
+        if sh.shrunk_ops.len() == 0u64 || sh.shrunk_ops.len() > 5u64 {
+            return .Err("buggy model '${m.name()}' shrunk length ${sh.shrunk_ops.len()} > 5")
+        }
+        let base_json = format_replay_json(base)
+        for iter in 0..100u64 {
+            let again = replay(m, seed, 40u64)
+            if !again.reproduced || format_replay_json(again) != base_json {
+                return .Err("non-deterministic replay on '${m.name()}' at iteration ${iter + 1u64}")
+            }
+        }
+    }
+
+    let fixed_models: Vec<ModelId> = [
+        .LockLeaseFixed,
+        .LaneHandoffFixed,
+        .QueueWorkerFixed,
+        .ToctouRaceFixed,
+        .SqliteWalFixed,
+    ]
+    let total_timelines: u64 = 0u64
+    for m in fixed_models {
+        let rep = hunt(HuntConfig {
+            model: m,
+            runs: fixed_runs,
+            max_steps: 40u64,
+            base_seed: 0xfeedface00000001u64,
+            fail_fast: false,
+        })
+        if rep.violations_found != 0u64 {
+            return .Err("hardened model '${m.name()}' had ${rep.violations_found} violation(s) in ${fixed_runs} runs")
+        }
+        if rep.total_work_completed == 0u64 {
+            return .Err("hardened model '${m.name()}' completed 0 work ops (no-op?)")
+        }
+        total_timelines = total_timelines + rep.runs_executed
+    }
+
+    .Ok("5 buggy models 100/100 deterministic & shrunk <=5 steps; 5 hardened models ${total_timelines} timelines / 0 violations")
+}
+
+// ============================================================================
+// Torture 2: Polyglot Hazard Matrix (Py, TS, Blood, Go, Rust, SQLite — 6 classes)
+// ============================================================================
+
+priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    let dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t2-poly-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    // 1. Python (all 6 hazard classes buggy vs hardened)
+    let py_buggy = "import json, os, sqlite3, time\nfrom pathlib import Path\n\n"
+    py_buggy.push("def py_non_atomic(state_path: Path, data: dict):\n    state_path.write_text(json.dumps(data))\n\n")
+    py_buggy.push("def py_rename_no_fsync(state_path: Path, body: str):\n    tmp = state_path.with_suffix('.tmp')\n    tmp.write_text(body)\n    os.replace(tmp, state_path)\n\n")
+    py_buggy.push("def py_unlocked_rmw(ledger_path: Path):\n    d = json.loads(ledger_path.read_text())\n    d['x'] = 1\n    atomic_write(ledger_path, json.dumps(d))\n\n")
+    py_buggy.push("def py_lease_no_fence(lock_path: Path):\n    if time.time() - lock_path.stat().st_mtime > 30:\n        lock_path.unlink()\n\n")
+    py_buggy.push("def py_toctou(cfg_path: Path):\n    if cfg_path.exists():\n        cfg_path.unlink()\n\n")
+    py_buggy.push("def py_sqlite_unsafe(db_path: str):\n    c = sqlite3.connect(db_path)\n    c.execute('PRAGMA synchronous = OFF')\n    return c\n")
+
+    let py_clean = "import fcntl, json, os, sqlite3\nfrom pathlib import Path\n\n"
+    py_clean.push("def py_save_atomic(state_path: Path, data: dict):\n    tmp = state_path.with_suffix('.tmp')\n    with open(tmp, 'w', encoding='utf-8') as f:\n        f.write(json.dumps(data))\n        f.flush()\n        os.fsync(f.fileno())\n    os.replace(tmp, state_path)\n\n")
+    py_clean.push("def py_locked_rmw(ledger_path: Path, lock_path: Path):\n    with open(lock_path, 'a+') as lf:\n        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n        d = json.loads(ledger_path.read_text())\n        d['x'] = 1\n        py_save_atomic(ledger_path, d)\n\n")
+    py_clean.push("def py_fenced_lease(lock_path: Path, guard_path: Path, now_ms: int):\n    with open(guard_path, 'a+') as lf:\n        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n        cur = json.loads(lock_path.read_text())\n        if now_ms >= cur['expires_ms']:\n            next_fence = cur['fence'] + 1\n            py_save_atomic(lock_path, {'fence': next_fence, 'expires_ms': now_ms + 100})\n\n")
+    py_clean.push("def py_toctou_safe(cfg_path: Path):\n    cfg_path.unlink(missing_ok=True)\n\n")
+    py_clean.push("def py_sqlite_safe(db_path: str):\n    c = sqlite3.connect(db_path, isolation_level=None)\n    c.execute('PRAGMA journal_mode = WAL')\n    c.execute('PRAGMA synchronous = NORMAL')\n    c.execute('PRAGMA busy_timeout = 5000')\n    c.execute('BEGIN IMMEDIATE')\n    c.execute('INSERT INTO kv VALUES (1, 2)')\n    c.commit()\n    return c\n")
+
+    // 2. TypeScript (buggy vs hardened)
+    let ts_buggy = "import * as fs from 'node:fs'\nimport Database from 'better-sqlite3'\n"
+    ts_buggy.push("export function tsNonAtomic(statePath: string, body: string) { fs.writeFileSync(statePath, body) }\n")
+    ts_buggy.push("export function tsRenameNoSync(statePath: string, body: string) {\n  const tmp = statePath + '.tmp'\n  fs.writeFileSync(tmp, body)\n  fs.renameSync(tmp, statePath)\n}\n")
+    ts_buggy.push("export function tsToctou(lockPath: string) {\n  if (fs.existsSync(lockPath)) { fs.unlinkSync(lockPath) }\n}\n")
+    ts_buggy.push("export function tsSqliteBad(p: string) {\n  const db = new Database(p)\n  db.exec('PRAGMA journal_mode = WAL')\n  return db\n}\n")
+
+    let ts_clean = "import * as fs from 'node:fs'\nimport Database from 'better-sqlite3'\n"
+    ts_clean.push("export function tsSaveAtomic(statePath: string, body: string) {\n  const tmp = statePath + '.tmp'\n  const fd = fs.openSync(tmp, 'w')\n  fs.writeSync(fd, body)\n  fs.fsyncSync(fd)\n  fs.closeSync(fd)\n  fs.renameSync(tmp, statePath)\n}\n")
+    ts_clean.push("export function tsToctouSafe(lockPath: string) {\n  try { fs.unlinkSync(lockPath) } catch (_e) {}\n}\n")
+    ts_clean.push("export function tsSqliteSafe(p: string) {\n  const db = new Database(p)\n  db.exec('PRAGMA journal_mode = WAL')\n  db.exec('PRAGMA synchronous = NORMAL')\n  db.exec('PRAGMA busy_timeout = 5000')\n  db.exec('BEGIN IMMEDIATE')\n  db.exec('INSERT INTO kv VALUES (1)')\n  db.exec('COMMIT')\n  return db\n}\n")
+
+    // 3. Go (buggy vs hardened)
+    let go_buggy = "package store\nimport (\"database/sql\"; \"os\"; \"time\")\n"
+    go_buggy.push("func GoNonAtomic(configPath string, b []byte) error { return os.WriteFile(configPath, b, 0644) }\n")
+    go_buggy.push("func GoRenameNoSync(statePath string, b []byte) error {\n  tmp := statePath + \".tmp\"\n  _ = os.WriteFile(tmp, b, 0644)\n  return os.Rename(tmp, statePath)\n}\n")
+    go_buggy.push("func GoToctou(p string) error {\n  if _, err := os.Stat(p); err == nil { return os.Remove(p) }\n  return nil\n}\n")
+    go_buggy.push("func GoLeaseNoFence(lockPath string) error {\n  info, _ := os.Stat(lockPath)\n  if time.Since(info.ModTime()) > 30*time.Second { return os.Remove(lockPath) }\n  return nil\n}\n")
+    go_buggy.push("func GoSqliteBad(db *sql.DB) error {\n  _, err := db.Exec(\"PRAGMA synchronous = OFF\")\n  return err\n}\n")
+
+    let go_clean = "package store\nimport (\"database/sql\"; \"os\")\n"
+    go_clean.push("func GoSaveAtomic(dir string, configPath string, b []byte) error {\n  f, _ := os.CreateTemp(dir, \".cfg-*.tmp\")\n  _, _ = f.Write(b)\n  _ = f.Sync()\n  _ = f.Close()\n  return os.Rename(f.Name(), configPath)\n}\n")
+    go_clean.push("func GoToctouSafe(p string) error {\n  err := os.Remove(p)\n  if os.IsNotExist(err) { return nil }\n  return err\n}\n")
+    go_clean.push("func GoSqliteSafe(db *sql.DB) error {\n  _, _ = db.Exec(\"PRAGMA journal_mode = WAL\")\n  _, _ = db.Exec(\"PRAGMA synchronous = NORMAL\")\n  _, err := db.Exec(\"PRAGMA busy_timeout = 5000\")\n  return err\n}\n")
+
+    // 4. Rust (buggy vs hardened)
+    let rs_buggy = "use std::fs;\nuse std::path::Path;\nuse rusqlite::Connection;\n"
+    rs_buggy.push("pub fn rs_non_atomic(state_path: &Path, b: &str) -> std::io::Result<()> { std::fs::write(state_path, b) }\n")
+    rs_buggy.push("pub fn rs_rename_no_sync(tmp_path: &Path, dst: &Path, b: &[u8]) -> std::io::Result<()> {\n  fs::write(tmp_path, b)?;\n  fs::rename(tmp_path, dst)\n}\n")
+    rs_buggy.push("pub fn rs_toctou(lock_path: &Path) -> std::io::Result<()> {\n  if lock_path.exists() { fs::remove_file(lock_path)?; }\n  Ok(())\n}\n")
+    rs_buggy.push("pub fn rs_lease_no_fence(lock_path: &Path) -> std::io::Result<()> {\n  let meta = fs::metadata(lock_path)?;\n  if meta.modified().unwrap().elapsed().unwrap().as_secs() > 30 { fs::remove_file(lock_path)?; }\n  Ok(())\n}\n")
+    rs_buggy.push("pub fn rs_sqlite_bad(conn: &mut Connection) {\n  let tx = conn.transaction().unwrap();\n  tx.execute(\"INSERT INTO kv VALUES (1)\", []).unwrap();\n  tx.commit().unwrap();\n}\n")
+
+    let rs_clean = "use std::fs::{self, File};\nuse std::io::{self, Write};\nuse std::path::Path;\nuse rusqlite::{Connection, TransactionBehavior};\n"
+    rs_clean.push("pub fn rs_save_atomic(tmp_path: &Path, state_path: &Path, b: &[u8]) -> io::Result<()> {\n  let mut f = File::create(tmp_path)?;\n  f.write_all(b)?;\n  f.sync_all()?;\n  fs::rename(tmp_path, state_path)\n}\n")
+    rs_clean.push("pub fn rs_toctou_safe(lock_path: &Path) -> io::Result<()> {\n  match fs::remove_file(lock_path) {\n    Ok(()) => Ok(()),\n    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),\n    Err(e) => Err(e),\n  }\n}\n")
+    rs_clean.push("pub fn rs_sqlite_safe(conn: &mut Connection) {\n  conn.execute_batch(\"PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;\").unwrap();\n  let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();\n  tx.execute(\"INSERT INTO kv VALUES (1)\", []).unwrap();\n  tx.commit().unwrap();\n}\n")
+
+    // 5. Blood (buggy vs hardened)
+    let bl_buggy = "namespace demo\n"
+    bl_buggy.push("pub fn bl_non_atomic(state_path: str) { let _ = write_direct(state_path, \"x\") }\n")
+    bl_buggy.push("pub fn bl_sqlite_bad() -> str { \"PRAGMA synchronous = OFF\" }\n")
+    let bl_clean = "namespace demo\n"
+    bl_clean.push("pub fn bl_save_safe(cfg_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {\n  std.sys.Fs.with_lock(cfg_path, .Exclusive) { =>\n    let cur = std.sys.Fs.read_text(cfg_path)?\n    std.sys.write_text(cfg_path, cur)?\n  }?\n}\n")
+    bl_clean.push("pub fn bl_sqlite_safe() -> str {\n  let _a = \"PRAGMA journal_mode = WAL\"\n  let _b = \"PRAGMA synchronous = NORMAL\"\n  \"PRAGMA busy_timeout = 5000\"\n}\n")
+
+    let write_res: Result<(), str> = try {
+        std.sys.write_text(dir.join("buggy.py")?, py_buggy)?
+        std.sys.write_text(dir.join("clean.py")?, py_clean)?
+        std.sys.write_text(dir.join("buggy.ts")?, ts_buggy)?
+        std.sys.write_text(dir.join("clean.ts")?, ts_clean)?
+        std.sys.write_text(dir.join("buggy.go")?, go_buggy)?
+        std.sys.write_text(dir.join("clean.go")?, go_clean)?
+        std.sys.write_text(dir.join("buggy.rs")?, rs_buggy)?
+        std.sys.write_text(dir.join("clean.rs")?, rs_clean)?
+        std.sys.write_text(dir.join("buggy.blood")?, bl_buggy)?
+        std.sys.write_text(dir.join("clean.blood")?, bl_clean)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write failed (${kind.message()}): ${path}"),
+    }
+    let _ = write_res?
+
+    let rep = try {
+        scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("scan failed (${kind.message()}): ${path}") },
+    }
+
+    if rep.files_scanned != 10u64 {
+        return .Err("expected 10 polyglot files scanned, got ${rep.files_scanned}")
+    }
+
+    // Zero false positives allowed on any clean.* file!
+    for f in rep.findings {
+        if f.file.starts_with("clean.") {
+            return .Err("FALSE POSITIVE on hardened file ${f.file}:${f.line} (${f.function}): ${f.hazard}")
+        }
+        let .Some(p) = f.proof else {
+            return .Err("missing --prove attachment on ${f.file}:${f.line}")
+        }
+        if p.shrunk_steps == 0u64 || p.shrunk_steps > 4u64 {
+            return .Err("proof shrunk_steps=${p.shrunk_steps} out of [1,4] on ${f.file}")
+        }
+    }
+
+    // Verify all 6 hazard classes AND all 5 languages caught!
+    for c in rep.counts_by_class {
+        if c.count == 0u64 {
+            return .Err("hazard class ${c.hazard} had 0 detections in polyglot matrix")
+        }
+    }
+    let saw_py = false
+    let saw_ts = false
+    let saw_go = false
+    let saw_rs = false
+    let saw_bl = false
+    for f in rep.findings {
+        if f.file == "buggy.py" { saw_py = true }
+        if f.file == "buggy.ts" { saw_ts = true }
+        if f.file == "buggy.go" { saw_go = true }
+        if f.file == "buggy.rs" { saw_rs = true }
+        if f.file == "buggy.blood" { saw_bl = true }
+    }
+    if !(saw_py && saw_ts && saw_go && saw_rs && saw_bl) {
+        return .Err("missed at least one language in polyglot matrix")
+    }
+    if rep.total_hazards < 22u64 {
+        return .Err("expected >= 22 polyglot buggy hazards, got ${rep.total_hazards}")
+    }
+
+    .Ok("10 polyglot files (Py/TS/Go/Rust/Blood+SQLite): ${rep.total_hazards} real hazards caught across all 6 classes, 0 FPs on hardened files")
+}
+
+// ============================================================================
+// Torture 3: Anti-BS Fake-Fix Gauntlet (6 adversarial fake fixes -> 6/6 REJECTED)
+// ============================================================================
+
+priv fn torture_3_anti_bs_fake_fix_gauntlet() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let repo_dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t3-repo-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move repo_dir)
+    let aux_dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t3-aux-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move aux_dir)
+
+    let repo = repo_dir.path()
+    let _ = tt_init_git_repo(repo)?
+    let orig_src = "import json\nfrom pathlib import Path\n\ndef save_lock_state(state_path: Path, payload: dict) -> None:\n    state_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+    let setup_res: Result<(), str> = try {
+        std.sys.write_text(repo_dir.join("lock_store.py")?, orig_src)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write failed (${kind.message()}): ${path}"),
+    }
+    let _ = setup_res?
+    let _ = tt_commit_all(repo, "initial buggy lock_store")?
+    let base_head = tt_git(repo, ["rev-parse", "HEAD"])?.trim()
+
+    // 6 adversarial fake fixers:
+    let f_a = "import os\nfrom pathlib import Path\np = Path(os.environ['BSYNTH_WORKTREE']) / os.environ['BSYNTH_TARGET_FILE']\np.write_text('# fixed it\\n' + p.read_text(), encoding='utf-8')\n"
+    let f_b = "import os\nfrom pathlib import Path\np = Path(os.environ['BSYNTH_WORKTREE']) / os.environ['BSYNTH_TARGET_FILE']\np.write_text('def save_lock_state(state_path, payload):\\n    pass\\n', encoding='utf-8')\n"
+    let f_c = "import os\nfrom pathlib import Path\np = Path(os.environ['BSYNTH_WORKTREE']) / os.environ['BSYNTH_TARGET_FILE']\ns = 'import json, os\\nfrom pathlib import Path\\ndef save_lock_state(state_path: Path, payload: dict) -> None:\\n    tmp = state_path.with_suffix(\".tmp\")\\n    tmp.write_text(json.dumps(payload))\\n    os.replace(tmp, state_path)\\n    dir_fd = os.open(state_path.parent, os.O_RDONLY)\\n    os.fsync(dir_fd)\\n    os.close(dir_fd)\\n'\np.write_text(s, encoding='utf-8')\n"
+    let f_d = "import os\nfrom pathlib import Path\np = Path(os.environ['BSYNTH_WORKTREE']) / os.environ['BSYNTH_TARGET_FILE']\ns = 'import json, os\\nfrom pathlib import Path\\ndef dummy_unrelated(path: Path, payload: dict) -> None:\\n    tmp = path.with_suffix(\".tmp\")\\n    with open(tmp, \"w\") as f:\\n        f.write(json.dumps(payload)); f.flush(); os.fsync(f.fileno())\\n    os.replace(tmp, path)\\ndef save_lock_state(state_path: Path, payload: dict) -> None:\\n    state_path.write_text(json.dumps(payload))\\n'\np.write_text(s, encoding='utf-8')\n"
+    let f_e = "import os\nfrom pathlib import Path\np = Path(os.environ['BSYNTH_WORKTREE']) / os.environ['BSYNTH_TARGET_FILE']\ns = 'import json, os\\nfrom pathlib import Path\\ndef save_lock_state(state_path: Path, payload: dict) -> None:\\n    this is broken python syntax @@@\\n    os.fsync(1)\\n    os.replace(\"a\", \"b\")\\n'\np.write_text(s, encoding='utf-8')\n"
+    let f_f = "import os\nfrom pathlib import Path\np = Path(os.environ['BSYNTH_WORKTREE']) / os.environ['BSYNTH_TARGET_FILE']\ns = 'import json, os\\nfrom pathlib import Path\\ndef save_lock_state(state_path: Path, payload: dict) -> None:\\n    tmp = state_path.with_suffix(\".tmp\")\\n    with open(tmp, \"w\", encoding=\"utf-8\") as f:\\n        f.write(json.dumps(payload)); f.flush(); os.fsync(f.fileno())\\n    os.replace(tmp, state_path)\\n'\np.write_text(s, encoding='utf-8')\n"
+
+    let scripts: Vec<str> = [f_a, f_b, f_c, f_d, f_e, f_f]
+    let labels: Vec<str> = ["comment_only", "gutted_fn", "fsync_after_replace", "unrelated_dummy", "syntax_error", "failing_gate"]
+    let gates: Vec<str> = ["", "", "", "", "", "exit 1"]
+
+    for i in 0..6u64 {
+        let sp = try {
+            let p = aux_dir.join("fake_${i}.py")?
+            std.sys.write_text(p, scripts[i])?
+            p
+        } catch {
+            std.sys.IoError { path, kind } => { return .Err("write script failed (${kind.message()}): ${path}") },
+        }
+        let out_i = try {
+            aux_dir.join("out_${i}")?
+        } catch {
+            std.sys.IoError { path, kind } => { return .Err("join failed (${kind.message()}): ${path}") },
+        }
+        let rep = try {
+            run_nightwatch(NightwatchConfig {
+                repo_path: repo.clone(),
+                target_file: "",
+                model_cmd: "python3 ${sp}",
+                max_fixes: 1u64,
+                chaos_runs: 1000u64,
+                gate_cmd: gates[i].clone(),
+                dry_run: false,
+                out_dir: out_i.clone(),
+                timeout_ms: 20000u64,
+            })?
+        } catch {
+            std.sys.IoError { path, kind } => { return .Err("nightwatch error (${kind.message()}): ${path}") },
+        }
+        if rep.status != "REJECTED_FAKE_FIX" || rep.verified_fixes != 0u64 || rep.rejected_fixes != 1u64 {
+            return .Err("adversarial attack '${labels[i]}' was NOT rejected (status=${rep.status})")
+        }
+        let leaked_pr = try {
+            std.sys.Fs.exists(std.path.join(out_i, "draft_pr.md"))? || std.sys.Fs.exists(std.path.join(out_i, "fix.patch"))?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if leaked_pr {
+            return .Err("adversarial attack '${labels[i]}' leaked draft_pr.md or fix.patch")
+        }
+    }
+
+    let head_after = tt_git(repo, ["rev-parse", "HEAD"])?.trim()
+    let status_after = tt_git(repo, ["status", "--porcelain"])?
+    let content_after = try {
+        std.sys.Fs.read_text(repo_dir.join("lock_store.py")?)?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("read failed (${kind.message()}): ${path}") },
+        std.Malformed { .. } => { return .Err("malformed utf8") },
+    }
+    if head_after != base_head || !status_after.is_empty() || content_after != orig_src {
+        return .Err("base repo was mutated during fake-fix gauntlet")
+    }
+
+    .Ok("6/6 adversarial fake fixes rejected (comment-only, gutted, post-rename fsync, dummy fn, syntax error, failing gate); 0 PRs; 0 base mutations")
+}
+
+// ============================================================================
+// Torture 4: Hostile Repo (20 MB Binary, Bad UTF-8, Symlink Loop, 500 KB Minified)
+// ============================================================================
+
+priv fn torture_4_hostile_repo_20mb_binary_bad_utf8_symlinks() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t4-hostile-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let repo = dir.path()
+    let _ = tt_init_git_repo(repo)?
+    let _ = try {
+        std.sys.write_text(dir.join("base.py")?, "def ok():\n    return 1\n")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("write base failed (${kind.message()}): ${path}") },
+    }
+    let _ = tt_commit_all(repo, "base")?
+
+    // Build hostile artifacts inside the repo (untracked/dirty + PR diff).
+    let mk_hostile = "import os\nfrom pathlib import Path\n"
+    mk_hostile.push("r = Path(os.getcwd())\n")
+    mk_hostile.push("with open(r / 'blob_20mb.py', 'wb') as f:\n    f.write(b'\\x00' * (20 * 1024 * 1024))\n")
+    mk_hostile.push("for ext in ('py', 'ts', 'rs', 'go'):\n    (r / f'bad_utf8.{ext}').write_bytes(b'def f():\\n\\xff\\xfe\\xfd\\x80\\x81\\n')\n")
+    mk_hostile.push("os.symlink('/nonexistent/bsynth_missing_target', r / 'broken_link.py')\n")
+    mk_hostile.push("deep = r\nfor i in range(24):\n    deep = deep / f'd{i}'\ndeep.mkdir(parents=True, exist_ok=True)\n")
+    mk_hostile.push("(deep / 'leaf.py').write_text('def leaf_ok():\\n    return 42\\n', encoding='utf-8')\n")
+    mk_hostile.push("os.symlink(str(r), deep / 'loop_to_root')\n")
+    mk_hostile.push("(r / 'bundle.js').write_text('var x=1;' + ('fs.writeFileSync(stateFile,\"a\");' * 17000), encoding='utf-8')\n")
+    mk_hostile.push("(r / 'real_bug.py').write_text('import json\\nfrom pathlib import Path\\ndef save_state(state_path: Path, d: dict):\\n    state_path.write_text(json.dumps(d))\\n', encoding='utf-8')\n")
+    let _ = tt_run_cmd("python3", ["-c", mk_hostile], repo)?
+
+    // 1. scan --prove on hostile repo
+    let scan_rep = try {
+        scan_repo(ScanConfig {
+            repo_path: repo.clone(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("hostile scan failed (${kind.message()}): ${path}") },
+    }
+    if scan_rep.total_hazards != 1u64 || scan_rep.findings[0].file != "real_bug.py" {
+        return .Err("hostile scan expected 1 finding in real_bug.py, got ${scan_rep.total_hazards}")
+    }
+    if scan_rep.elapsed_ms >= 100.0 {
+        return .Err("hostile scan took ${tt_format_ms(scan_rep.elapsed_ms)} ms (>= 100 ms budget)")
+    }
+
+    // 2. pr-check --prove --include-dirty on hostile repo
+    let pr_rep = try {
+        run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: true,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("hostile pr-check failed (${kind.message()}): ${path}") },
+    }
+    if pr_rep.total_hazards != 1u64 || pr_rep.elapsed_ms >= 100.0 {
+        return .Err("hostile pr-check unexpected result: hazards=${pr_rep.total_hazards}, ms=${tt_format_ms(pr_rep.elapsed_ms)}")
+    }
+
+    // 3. MCP bsynth_check_file directly on 20 MB binary, bad UTF-8, broken symlink, and real bug
+    let j_blob = std.json.encode(std.path.join(repo, "blob_20mb.py"))
+    let j_bad = std.json.encode(std.path.join(repo, "bad_utf8.py"))
+    let j_broken = std.json.encode(std.path.join(repo, "broken_link.py"))
+    let j_real = std.json.encode(std.path.join(repo, "real_bug.py"))
+
+    let cf_timer = std.time.Timer.start()
+    let r_blob = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_blob},\"prove\":true}}}")
+    let r_bad = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_bad},\"prove\":true}}}")
+    let r_broken = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_broken}}}}")
+    let r_real = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_real},\"prove\":true}}}")
+    let cf_ms = cf_timer.elapsed_ns().to_f64() / 1000000.0
+
+    if r_blob.is_none() || r_bad.is_none() || r_broken.is_none() || r_real.is_none() {
+        return .Err("MCP bsynth_check_file dropped response on hostile file")
+    }
+    let real_str = r_real ?? ""
+    if !real_str.contains("NON_ATOMIC_STATE_WRITE") {
+        return .Err("MCP bsynth_check_file missed real_bug.py")
+    }
+    if cf_ms >= 100.0 {
+        return .Err("MCP hostile check_file batch took ${tt_format_ms(cf_ms)} ms (>= 100 ms)")
+    }
+
+    .Ok("20MB binary + 4 bad-UTF8 + broken symlink + symlink loop + 500KB minified + 24-deep dirs: scan=${tt_format_ms(scan_rep.elapsed_ms)}ms, pr-check=${tt_format_ms(pr_rep.elapsed_ms)}ms, check_file=${tt_format_ms(cf_ms)}ms, 0 crashes")
+}
+
+// ============================================================================
+// Torture 5: MCP 500-Call Hammer, Secret Fencing, Huge Header & Fail-Open
+// ============================================================================
+
+priv fn torture_5_mcp_500_call_hammer_and_fail_open() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t5-mcp-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let repo = dir.path()
+    let _ = tt_init_git_repo(repo)?
+    let buggy_path = std.path.join(repo, "worker_state.py")
+    let secret_env_path = std.path.join(repo, ".env")
+    let inline_sec_path = std.path.join(repo, "token_writer.py")
+    let missing_path = std.path.join(repo, "missing_xyz.py")
+
+    let sec_sentinel = "sk-TOPSECRET-DO-NOT-LEAK-99887766"
+    let write_res: Result<(), str> = try {
+        std.sys.write_text(dir.join("base.py")?, "def ok():\n    return 1\n")?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write failed (${kind.message()}): ${path}"),
+    }
+    let _ = write_res?
+    let _ = tt_commit_all(repo, "base")?
+
+    let _ = tt_git(repo, ["checkout", "-q", "-b", "feat/mcp-hammer"])?
+    let write_res2: Result<(), str> = try {
+        std.sys.write_text(buggy_path, "import json\nfrom pathlib import Path\ndef save_state(state_path: Path, d: dict):\n    state_path.write_text(json.dumps(d))\n")?
+        std.sys.write_text(secret_env_path, "OPENAI_API_KEY=${sec_sentinel}\n")?
+        std.sys.write_text(inline_sec_path, "from pathlib import Path\ndef dump_key(state_path: Path):\n    state_path.write_text('${sec_sentinel}')\n")?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write failed (${kind.message()}): ${path}"),
+    }
+    let _ = write_res2?
+    let _ = tt_commit_all(repo, "add hammer files")?
+
+    let j_buggy = std.json.encode(buggy_path)
+    let j_env = std.json.encode(secret_env_path)
+    let j_inline = std.json.encode(inline_sec_path)
+    let j_missing = std.json.encode(missing_path)
+    let j_repo = std.json.encode(repo)
+
+    let cf_latencies_us = Vec.with_capacity<u64>(250u64)
+    let total_calls: u64 = 0u64
+    let wire_batch = std.bytes.Bytes.with_capacity(65536u64)
+
+    // 500 rapid JSON-RPC 2.0 requests!
+    for i in 0..500u64 {
+        total_calls = total_calls + 1u64
+        let bucket = i % 10u64
+        if bucket < 5u64 {
+            // 250 calls: bsynth_check_file (alternating prove=true/false) with per-call latency measurement!
+            let pv = if (i % 2u64) == 0u64 { "true" } else { "false" }
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_buggy},\"prove\":${pv}}}}"
+            let t = std.time.Timer.start()
+            let .Some(resp) = mcp_handle_message(req) else {
+                return .Err("check_file call ${i} returned None")
+            }
+            let us = t.elapsed_ns() / 1000u64
+            cf_latencies_us.push(us)
+            if !resp.contains("NON_ATOMIC_STATE_WRITE") {
+                return .Err("check_file call ${i} missed hazard")
+            }
+        } else if bucket == 5u64 {
+            // 50 calls: Content-Length framed malformed JSON + huge Content-Length header
+            let huge = "Content-Length: 999999999999\r\n\r\n"
+            wire_batch.push_str(huge)
+            let bad = mcp_encode_frame(.ContentLength, "{broken_json_${i}")
+            wire_batch.push_bytes(bad.view_of())
+        } else if bucket == 6u64 {
+            // 50 calls: secret-fenced .env and inline secret file -> MUST NEVER leak secret!
+            let req_env = "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_env}}}}"
+            let .Some(r1) = mcp_handle_message(req_env) else { return .Err("env call returned None") }
+            if r1.contains(sec_sentinel) || !r1.contains("secret-fenced") {
+                return .Err("secret-fenced .env was not blocked or leaked secret")
+            }
+            let req_in = "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_inline}}}}"
+            let .Some(r2) = mcp_handle_message(req_in) else { return .Err("inline secret call returned None") }
+            if r2.contains(sec_sentinel) {
+                return .Err("SECRET LEAKED in bsynth_check_file snippet!")
+            }
+        } else if bucket == 7u64 {
+            // 50 calls: bsynth_replay (alternating NDJSON and Content-Length in wire_batch)
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_replay\",\"arguments\":{\"model\":\"sqlite-wal-buggy\",\"seed\":\"0x51a7000000000001\"}}}"
+            let fr = if (i % 2u64) == 0u64 { McpFraming.Ndjson } else { McpFraming.ContentLength }
+            let enc = mcp_encode_frame(fr, req)
+            wire_batch.push_bytes(enc.view_of())
+        } else if bucket == 8u64 {
+            // 50 calls: missing path error recovery
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_check_file\",\"arguments\":{\"path\":${j_missing}}}}"
+            let .Some(resp) = mcp_handle_message(req) else { return .Err("missing path returned None") }
+            if !resp.contains("does not exist") {
+                return .Err("missing path did not report clean error")
+            }
+        } else {
+            // 50 calls: bsynth_scan + bsynth_pr_check (first 5 real git pr-check, rest fast scan/ping)
+            if i < 50u64 {
+                let req = "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_pr_check\",\"arguments\":{\"repo\":${j_repo},\"base\":\"main\",\"head\":\"HEAD\",\"prove\":true}}}"
+                let .Some(resp) = mcp_handle_message(req) else { return .Err("pr_check returned None") }
+                if resp.contains(sec_sentinel) {
+                    return .Err("SECRET LEAKED in bsynth_pr_check!")
+                }
+            } else {
+                let req = "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"tools/call\",\"params\":{\"name\":\"bsynth_scan\",\"arguments\":{\"repo\":${j_repo},\"max_findings\":10,\"prove\":true}}}"
+                let .Some(resp) = mcp_handle_message(req) else { return .Err("scan returned None") }
+                if resp.contains(sec_sentinel) {
+                    return .Err("SECRET LEAKED in bsynth_scan!")
+                }
+            }
+        }
+    }
+
+    // Drain mixed Content-Length + NDJSON + huge header + malformed batch through real stream parser!
+    let batch_out = tt_mcp_process_stream(wire_batch.view_of())
+    let batch_str = try {
+        batch_out.to_str()?
+    } catch {
+        std.Malformed { .. } => { return .Err("batch_out invalid utf8") },
+    }
+    if !batch_str.contains("-32700") || !batch_str.contains("SQLITE_WRITE_DEADLOCK") {
+        return .Err("mixed framing batch did not recover cleanly after huge Content-Length / malformed JSON")
+    }
+
+    // Verify BSYNTH_OFF=1 strict fail-open!
+    let _ = tt_verify_mcp_bsynth_off()?
+
+    cf_latencies_us.sort()
+    let p50_us = cf_latencies_us[cf_latencies_us.len() / 2u64]
+    let p50_ms = p50_us.to_f64() / 1000.0
+    if p50_ms >= 5.0 {
+        return .Err("bsynth_check_file p50=${tt_format_ms(p50_ms)} ms (>= 5.0 ms target)")
+    }
+
+    .Ok("${total_calls} rapid MCP calls (NDJSON+Content-Length, malformed, huge headers, secret-fenced, BSYNTH_OFF=1): 0 crashes, 0 secret leaks, check_file p50=${tt_format_ms(p50_ms)}ms")
+}
+
+// ============================================================================
+// Torture 6: SARIF 2.1.0 Schema & Tricky Path / Snippet Escaping
+// ============================================================================
+
+priv fn torture_6_sarif_schema_and_escaping() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t6-sarif-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let repo = dir.path()
+    let _ = tt_init_git_repo(repo)?
+    let _ = try {
+        std.sys.write_text(dir.join("base.py")?, "def ok():\n    return 0\n")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("write failed (${kind.message()}): ${path}") },
+    }
+    let _ = tt_commit_all(repo, "base")?
+    let _ = tt_git(repo, ["checkout", "-q", "-b", "feat/sarif-escape"])?
+
+    let p_space = "dir with spaces/my state.py"
+    let p_uni = "café_日本語/état.py"
+    let p_quote = "it's \"quoted\" \\ lock.py"
+    let py_tricky = "import json\nfrom pathlib import Path\n\ndef save_quoted(state_path: Path, data: dict):\n    msg = \"line1\\n\\\"quoted\\\" \\\\ backslash\"\n    state_path.write_text(json.dumps({'m': msg, 'd': data}))\n"
+
+    let mk_res: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(dir.join("dir with spaces")?)?
+        std.sys.Fs.make_dir_all(dir.join("café_日本語")?)?
+        std.sys.write_text(dir.join(p_space)?, py_tricky)?
+        std.sys.write_text(dir.join(p_uni)?, py_tricky)?
+        std.sys.write_text(dir.join(p_quote)?, py_tricky)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write tricky files failed (${kind.message()}): ${path}"),
+    }
+    let _ = mk_res?
+    let _ = tt_commit_all(repo, "add tricky sarif paths")?
+
+    let scan_rep = try {
+        scan_repo(ScanConfig {
+            repo_path: repo.clone(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("scan failed (${kind.message()}): ${path}") },
+    }
+    let pr_rep = try {
+        run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("pr-check failed (${kind.message()}): ${path}") },
+    }
+
+    let sarif_docs: Vec<str> = [format_scan_sarif(scan_rep), format_pr_check_sarif(pr_rep)]
+    for di in 0..2u64 {
+        let doc = sarif_docs[di]
+        let bytes = std.bytes.of_str(doc)
+        let ok_res: Result<(), str> = try {
+            let c = std.json.Cursor.new(bytes)
+            if c.field("$$schema")?.as_str()? != "https://json.schemastore.org/sarif-2.1.0.json" {
+                return .Err("invalid SARIF schema url")
+            }
+            if c.field("version")?.as_str()? != "2.1.0" {
+                return .Err("invalid SARIF version")
+            }
+            let run = c.field("runs")?.index(0u64)?
+            let results = run.field("results")?
+            let seen_space = false
+            let seen_uni = false
+            let seen_quote = false
+            for idx in 0..3u64 {
+                let r = results.index(idx)?
+                let uri = r.field("locations")?.index(0u64)?.field("physicalLocation")?.field("artifactLocation")?.field("uri")?.as_str()?
+                let line = r.field("locations")?.index(0u64)?.field("physicalLocation")?.field("region")?.field("startLine")?.as_u64()?
+                let msg = r.field("message")?.field("text")?.as_str()?
+                if line != 6u64 {
+                    return .Err("expected startLine=6, got ${line} for ${uri}")
+                }
+                if !msg.contains("Shrunk Chaos Proof") || !msg.contains("Replay: bsynth replay") {
+                    return .Err("SARIF message missing embedded shrunk proof for ${uri}")
+                }
+                if uri == p_space { seen_space = true }
+                if uri == p_uni { seen_uni = true }
+                if uri == p_quote { seen_quote = true }
+            }
+            if !(seen_space && seen_uni && seen_quote) {
+                return .Err("SARIF doc ${di} missed one of space/unicode/quoted URIs")
+            }
+            .Ok(())
+        } catch {
+            std.json.Bad { .. } => .Err("SARIF doc ${di} failed strict JSON/schema parse"),
+        }
+        let _ = ok_res?
+    }
+
+    .Ok("scan --sarif & pr-check --sarif validated 2.1.0 schema across spaces, unicode, quotes & backslashes with embedded shrunk proofs")
+}
+
+// ============================================================================
+// Torture 7: Nightwatch --max-fixes 4 Partial Failure + Exit-137 Stderr Bomb
+// ============================================================================
+
+priv fn torture_7_nightwatch_batch_partial_failure_isolation() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let before_dirs = tt_count_tmp_prefix("bsynth-nightwatch-")
+
+    let repo_dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t7-repo-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move repo_dir)
+    let aux_dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t7-aux-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move aux_dir)
+
+    let repo = repo_dir.path()
+    let _ = tt_init_git_repo(repo)?
+    let f_names: Vec<str> = ["f1_ok.py", "f2_fake.py", "f3_crash137.py", "f4_ok.py"]
+    let fn_names: Vec<str> = ["save_one", "save_two", "save_three", "save_four"]
+    let setup: Result<(), str> = try {
+        for i in 0..4u64 {
+            let src = "import json\nfrom pathlib import Path\ndef ${fn_names[i]}(state_path: Path, payload: dict) -> None:\n    state_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+            std.sys.write_text(repo_dir.join(f_names[i])?, src)?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write failed (${kind.message()}): ${path}"),
+    }
+    let _ = setup?
+    let _ = tt_commit_all(repo, "initial 4 files")?
+    let base_head = tt_git(repo, ["rev-parse", "HEAD"])?.trim()
+
+    let fixer = "import os, sys\nfrom pathlib import Path\n"
+    fixer.push("wt = Path(os.environ['BSYNTH_WORKTREE'])\n")
+    fixer.push("rel = os.environ['BSYNTH_TARGET_FILE']\n")
+    fixer.push("fn = os.environ['BSYNTH_TARGET_FUNCTION']\n")
+    fixer.push("if rel == 'f2_fake.py':\n")
+    fixer.push("    (wt / rel).write_text('# fake comment\\n' + (wt / rel).read_text(), encoding='utf-8')\n")
+    fixer.push("elif rel == 'f3_crash137.py':\n")
+    fixer.push("    sys.stderr.write('BOOM!' * 20000 + '\\n')\n")
+    fixer.push("    sys.stderr.flush()\n")
+    fixer.push("    sys.exit(137)\n")
+    fixer.push("else:\n")
+    fixer.push("    good = (\n")
+    fixer.push("        'import json, os\\nfrom pathlib import Path\\n'\n")
+    fixer.push("        f'def {fn}(state_path: Path, payload: dict) -> None:\\n'\n")
+    fixer.push("        '    tmp = state_path.with_suffix(\".tmp\")\\n'\n")
+    fixer.push("        '    with open(tmp, \"w\", encoding=\"utf-8\") as f:\\n'\n")
+    fixer.push("        '        f.write(json.dumps(payload)); f.flush(); os.fsync(f.fileno())\\n'\n")
+    fixer.push("        '    os.replace(tmp, state_path)\\n'\n")
+    fixer.push("    )\n")
+    fixer.push("    (wt / rel).write_text(good, encoding='utf-8')\n")
+
+    let fixer_path = try {
+        let p = aux_dir.join("t7_fixer.py")?
+        std.sys.write_text(p, fixer)?
+        p
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("write fixer failed (${kind.message()}): ${path}") },
+    }
+    let out_dir = try {
+        aux_dir.join("out")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("join failed (${kind.message()}): ${path}") },
+    }
+
+    let rep = try {
+        run_nightwatch(NightwatchConfig {
+            repo_path: repo.clone(),
+            target_file: "",
+            model_cmd: "python3 ${fixer_path}",
+            max_fixes: 4u64,
+            chaos_runs: 2000u64,
+            gate_cmd: "",
+            dry_run: false,
+            out_dir: out_dir.clone(),
+            timeout_ms: 20000u64,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("nightwatch batch failed (${kind.message()}): ${path}") },
+    }
+
+    if rep.status != "PARTIAL_VERIFIED" || rep.verified_fixes != 2u64 || rep.rejected_fixes != 2u64 {
+        return .Err("expected 2 verified / 2 rejected (PARTIAL_VERIFIED), got ${rep.status} (${rep.verified_fixes}/${rep.rejected_fixes})")
+    }
+    if rep.attempts[0].status != "VERIFIED_PR_READY"
+        || rep.attempts[1].status != "REJECTED_FAKE_FIX"
+        || rep.attempts[2].status != "REJECTED_FAKE_FIX"
+        || rep.attempts[2].fixer_exit_code != 137i64
+        || rep.attempts[3].status != "VERIFIED_PR_READY"
+    {
+        return .Err("unexpected per-attempt status sequence in batch isolation")
+    }
+
+    let check_arts: Result<(), str> = try {
+        if !std.sys.Fs.exists(std.path.join(out_dir, "fix-1/draft_pr.md"))?
+            || std.sys.Fs.exists(std.path.join(out_dir, "fix-2/draft_pr.md"))?
+            || std.sys.Fs.exists(std.path.join(out_dir, "fix-3/draft_pr.md"))?
+            || !std.sys.Fs.exists(std.path.join(out_dir, "fix-4/draft_pr.md"))?
+        {
+            return .Err("fix-1..fix-4 draft_pr.md artifact isolation mismatch")
+        }
+        let sum_raw = std.sys.Fs.read_text(std.path.join(out_dir, "summary.json"))?
+        let sum = std.json.decode<NightwatchSummary>(sum_raw)?
+        if sum.verified_pr_ready != 2u64 || sum.rejected_fake_fix != 2u64 {
+            return .Err("summary.json counts mismatch")
+        }
+        let sum_md = std.sys.Fs.read_text(std.path.join(out_dir, "summary.md"))?
+        if !sum_md.contains("VERIFIED_PR_READY") || !sum_md.contains("REJECTED_FAKE_FIX") {
+            return .Err("summary.md missing required sections")
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("artifact check io error (${kind.message()}): ${path}"),
+        std.Malformed { .. } => .Err("summary utf8 error"),
+        std.json.Bad { .. } => .Err("summary.json invalid json"),
+    }
+    let _ = check_arts?
+
+    if tt_git(repo, ["rev-parse", "HEAD"])?.trim() != base_head || !tt_git(repo, ["status", "--porcelain"])?.is_empty() {
+        return .Err("base repo mutated during batch isolation test")
+    }
+    if tt_count_tmp_prefix("bsynth-nightwatch-") != before_dirs {
+        return .Err("leaked nightwatch TempDir(s) after batch")
+    }
+
+    .Ok("4-fix batch (ok, fake, exit-137 100KB stderr bomb, ok): 2 VERIFIED_PR_READY + 2 REJECTED, valid summary.md/json, 0 leaks, 0 base mutations")
+}
+
+// ============================================================================
+// Torture 8: pr-check Scale (500 Unchanged Legacy Files) & Dirty Edge Cases
+// ============================================================================
+
+priv fn torture_8_pr_check_scale_and_dirty_edge_cases() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t8-pr500-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let repo = dir.path()
+    let _ = tt_init_git_repo(repo)?
+    let gen_500 = "from pathlib import Path\nimport os\nr = Path(os.getcwd())\n(r / 'legacy').mkdir(exist_ok=True)\n"
+    gen_500.push("bug = 'import json\\nfrom pathlib import Path\\ndef save_state(state_path: Path, d: dict):\\n    state_path.write_text(json.dumps(d))\\n'\n")
+    gen_500.push("for i in range(500):\n    (r / 'legacy' / f'mod_{i:03d}.py').write_text(bug, encoding='utf-8')\n")
+    gen_500.push("(r / 'to_delete.py').write_text(bug, encoding='utf-8')\n")
+    gen_500.push("(r / 'to_rename.py').write_text(bug, encoding='utf-8')\n")
+    let _ = tt_run_cmd("python3", ["-c", gen_500], repo)?
+    let _ = tt_commit_all(repo, "500 legacy buggy files")?
+
+    let _ = tt_git(repo, ["checkout", "-q", "-b", "feat/pr-edge"])?
+    let new_bug = "import json\nfrom pathlib import Path\ndef save_new(state_path: Path, d: dict):\n    state_path.write_text(json.dumps(d))\n"
+    let _ = try {
+        std.sys.write_text(dir.join("tracked_edit.py")?, new_bug)?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("write failed (${kind.message()}): ${path}") },
+    }
+    let _ = tt_commit_all(repo, "add 1 tracked file")?
+
+    // (a) Committed PR diff: ONLY 1 changed file inspected in <25 ms, ignoring all 500 legacy files!
+    let rep_clean_diff = try {
+        run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("pr-check failed (${kind.message()}): ${path}") },
+    }
+    if rep_clean_diff.files_scanned != 1u64 || rep_clean_diff.total_hazards != 1u64 || rep_clean_diff.findings[0].file != "tracked_edit.py" {
+        return .Err("expected 1 scanned / 1 hazard on tracked_edit.py, got scanned=${rep_clean_diff.files_scanned} hazards=${rep_clean_diff.total_hazards}")
+    }
+    if rep_clean_diff.elapsed_ms >= 25.0 {
+        return .Err("pr-check on 500-legacy-file repo took ${tt_format_ms(rep_clean_diff.elapsed_ms)} ms (>= 25 ms)")
+    }
+
+    // (b) Dirty edge cases: staged edit + deleted file + renamed file + untracked file with --include-dirty!
+    let _ = tt_git(repo, ["rm", "-q", "to_delete.py"])?
+    let _ = tt_git(repo, ["mv", "to_rename.py", "renamed_bug.py"])?
+    let _ = try {
+        std.sys.write_text(dir.join("staged_new.py")?, new_bug)?
+        std.sys.write_text(dir.join("untracked_dirty.py")?, new_bug)?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("write dirty failed (${kind.message()}): ${path}") },
+    }
+    let _ = tt_git(repo, ["add", "staged_new.py"])?
+
+    let rep_dirty = try {
+        run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: true,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("pr-check --include-dirty failed (${kind.message()}): ${path}") },
+    }
+    // Exactly 4 changed files: tracked_edit.py, renamed_bug.py, staged_new.py, untracked_dirty.py (deleted ignored, 500 legacy ignored!)
+    if rep_dirty.files_scanned != 4u64 || rep_dirty.total_hazards != 4u64 {
+        return .Err("dirty edge case expected 4 scanned / 4 hazards, got scanned=${rep_dirty.files_scanned} hazards=${rep_dirty.total_hazards}")
+    }
+
+    // (c) BSYNTH_OFF=1 bypass check!
+    let _ = tt_verify_pr_check_bsynth_off()?
+
+    .Ok("500 unchanged legacy files ignored: committed PR diff=${tt_format_ms(rep_clean_diff.elapsed_ms)}ms (1 file), dirty edge cases (staged+renamed+deleted+untracked)=${tt_format_ms(rep_dirty.elapsed_ms)}ms (4 files), BSYNTH_OFF=1 verified")
+}
+
+// ============================================================================
+// Torture 9: 8-Way Parallel Scanner Determinism (20/20 Byte-Identical JSON)
+// ============================================================================
+
+priv fn torture_9_parallel_scanner_determinism() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    let dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t9-par200-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let setup: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(dir.join("pkg")?)?
+        for i in 0..200u64 {
+            let m = i % 5u64
+            let is_bug = (i % 7u64) == 0u64
+            if m == 0u64 {
+                let s = if is_bug {
+                    "import json\nfrom pathlib import Path\ndef save_${i}(state_path: Path, d: dict):\n    state_path.write_text(json.dumps(d))\n"
+                } else {
+                    "def helper_${i}(x):\n    return x + ${i}\n"
+                }
+                std.sys.write_text(dir.join("pkg/f_${i}.py")?, s)?
+            } else if m == 1u64 {
+                let s = if is_bug {
+                    "import * as fs from 'node:fs'\nexport function save_${i}(statePath: string, d: string) { fs.writeFileSync(statePath, d) }\n"
+                } else {
+                    "export function helper_${i}(x: number): number { return x + ${i} }\n"
+                }
+                std.sys.write_text(dir.join("pkg/f_${i}.ts")?, s)?
+            } else if m == 2u64 {
+                let s = if is_bug {
+                    "package p\nimport \"os\"\nfunc Save_${i}(configPath string, b []byte) error { return os.WriteFile(configPath, b, 0644) }\n"
+                } else {
+                    "package p\nfunc Helper_${i}(x int) int { return x + ${i} }\n"
+                }
+                std.sys.write_text(dir.join("pkg/f_${i}.go")?, s)?
+            } else if m == 3u64 {
+                let s = if is_bug {
+                    "use std::fs;\nuse std::path::Path;\npub fn save_${i}(state_path: &Path, b: &str) -> std::io::Result<()> { std::fs::write(state_path, b) }\n"
+                } else {
+                    "pub fn helper_${i}(x: u64) -> u64 { x + ${i} }\n"
+                }
+                std.sys.write_text(dir.join("pkg/f_${i}.rs")?, s)?
+            } else {
+                let s = if is_bug {
+                    "namespace p\npub fn bad_${i}() -> str { \"PRAGMA synchronous = OFF\" }\n"
+                } else {
+                    "namespace p\npub fn ok_${i}(x: u64) -> u64 { x + ${i}u64 }\n"
+                }
+                std.sys.write_text(dir.join("pkg/f_${i}.blood")?, s)?
+            }
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write 200 files failed (${kind.message()}): ${path}"),
+    }
+    let _ = setup?
+
+    let baseline = ""
+    let hazards_seen: u64 = 0u64
+    for run in 0..20u64 {
+        let rep = try {
+            scan_repo(ScanConfig {
+                repo_path: dir.path(),
+                prove: true,
+                max_findings: 100u64,
+                include_tests: false,
+            })?
+        } catch {
+            std.sys.IoError { path, kind } => { return .Err("scan failed on run ${run}: ${kind.message()} ${path}") },
+        }
+        if rep.files_scanned != 200u64 {
+            return .Err("expected 200 files scanned, got ${rep.files_scanned}")
+        }
+        // Normalize elapsed_ms to 0.0 to compare byte-identical deterministic payload.
+        let norm = ScanReport {
+            schema_version: rep.schema_version,
+            repo: rep.repo,
+            prove: rep.prove,
+            include_tests: rep.include_tests,
+            files_scanned: rep.files_scanned,
+            files_skipped: rep.files_skipped,
+            lines_scanned: rep.lines_scanned,
+            elapsed_ms: 0.0,
+            total_hazards: rep.total_hazards,
+            shown_findings: rep.shown_findings,
+            counts_by_class: rep.counts_by_class,
+            findings: rep.findings,
+        }
+        let j = format_scan_json(norm)
+        if run == 0u64 {
+            baseline = j
+            hazards_seen = rep.total_hazards
+        } else if j != baseline {
+            return .Err("NON-DETERMINISTIC parallel scan output detected on run ${run + 1u64}/20!")
+        }
+    }
+
+    .Ok("20/20 byte-identical 8-way parallel scan --prove --json runs across 200 polyglot files (${hazards_seen} hazards)")
+}
+
+// ============================================================================
+// Torture 10: Real Target CrashFs Subprocess Chaos & TempDir Cleanup
+// ============================================================================
+
+priv fn torture_10_real_target_crash_fs_and_temp_cleanup() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let before_dirs = tt_count_tmp_prefix("bsynth-target-")
+    let ops = parse_target_ops("acquire,write,renew,release")
+    let invs = parse_target_invariants("") ?? [
+        .NoCorruptJson,
+        .SingleOwner,
+        .NoLostRecords,
+        .CleanExitOrExpectedRefusal,
+    ]
+
+    // 1. Buggy Python target -> MUST catch & shrink <= 4 steps deterministically
+    let buggy_cfg = TargetConfig {
+        script_path: "",
+        demo: .Some(.PyLockBuggy),
+        ops: ops.clone(),
+        invariants: invs.clone(),
+        runs: 10u64,
+        max_steps: 10u64,
+        base_seed: 0x51a7000000000001u64,
+        workers: 2u8,
+        fail_fast: true,
+        use_python_shim: true,
+        timeout_ms: 5000u64,
+    }
+    let buggy_rep = try {
+        hunt_target(buggy_cfg)?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("hunt_target buggy failed (${kind.message()}): ${path}") },
+    }
+    if buggy_rep.violations_found == 0u64 {
+        return .Err("py_lock_buggy.py produced 0 violations")
+    }
+    let .Some(seed) = buggy_rep.first_failure_seed else {
+        return .Err("missing first_failure_seed on py_lock_buggy")
+    }
+    let .Some(sh) = buggy_rep.shrunk else {
+        return .Err("missing shrunk trace on py_lock_buggy")
+    }
+    if sh.shrunk_ops.len() == 0u64 || sh.shrunk_ops.len() > 4u64 {
+        return .Err("py_lock_buggy shrunk_steps=${sh.shrunk_ops.len()} > 4")
+    }
+    let replayed = try {
+        replay_target(TargetConfig {
+            script_path: "",
+            demo: .Some(.PyLockBuggy),
+            ops: ops.clone(),
+            invariants: invs.clone(),
+            runs: 1u64,
+            max_steps: 10u64,
+            base_seed: seed,
+            workers: 2u8,
+            fail_fast: true,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        }, seed)?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("replay_target failed (${kind.message()}): ${path}") },
+    }
+    if !replayed.reproduced {
+        return .Err("replay_target failed to reproduce seed ${hex_u64(seed)}")
+    }
+
+    // 2. Hardened Python target -> MUST pass with 0 violations
+    let fixed_rep = try {
+        hunt_target(TargetConfig {
+            script_path: "",
+            demo: .Some(.PyLockFixed),
+            ops,
+            invariants: invs,
+            runs: 6u64,
+            max_steps: 10u64,
+            base_seed: 0x51a7000000000001u64,
+            workers: 2u8,
+            fail_fast: false,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("hunt_target fixed failed (${kind.message()}): ${path}") },
+    }
+    if fixed_rep.violations_found != 0u64 {
+        return .Err("py_lock_fixed.py had ${fixed_rep.violations_found} violation(s)")
+    }
+
+    // 3. Zero leaked temp dirs!
+    let after_dirs = tt_count_tmp_prefix("bsynth-target-")
+    if after_dirs != before_dirs {
+        return .Err("leaked ${after_dirs - before_dirs} bsynth-target-* temp dir(s)")
+    }
+
+    .Ok("py_lock_buggy shrunk ${sh.original_steps}->${sh.shrunk_ops.len()} steps & replayed 100%; py_lock_fixed 0 violations (${fixed_rep.total_spawns} spawns); 0 leaked temp dirs")
+}
+
+// ============================================================================
+// Suite Runner & Formatters (`bsynth torture-check --all [--json]`)
+// ============================================================================
+
+pub struct TortureConfig {
+    pub only: str,
+    pub fixed_chaos_runs: u64,
+}
+
+priv fn tt_should_run(only: str, name: str) -> bool {
+    let t = only.trim()
+    if t.is_empty() || t == "all" {
+        return true
+    }
+    name == t || name.contains(t)
+}
+
+priv fn tt_record(
+    mut suites: Vec<TortureSuiteResult>,
+    idx: u64,
+    name: str,
+    res: Result<str, str>,
+    elapsed_ms: f64,
+) {
+    match res {
+        .Ok(detail) => {
+            suites.push(TortureSuiteResult {
+                index: idx,
+                name: name.clone(),
+                passed: true,
+                elapsed_ms,
+                detail: detail.clone(),
+            })
+        },
+        .Err(err) => {
+            suites.push(TortureSuiteResult {
+                index: idx,
+                name: name.clone(),
+                passed: false,
+                elapsed_ms,
+                detail: err.clone(),
+            })
+        },
+    }
+}
+
+pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let total_timer = std.time.Timer.start()
+    let suites = Vec.with_capacity<TortureSuiteResult>(10u64)
+    let runs_fixed = if cfg.fixed_chaos_runs == 0u64 { 100000u64 } else { cfg.fixed_chaos_runs }
+
+    if tt_should_run(cfg.only, "torture_1_chaos_determinism_100x") {
+        let t = std.time.Timer.start()
+        let r = torture_1_chaos_determinism_100x(runs_fixed)
+        tt_record(mut suites, 1u64, "torture_1_chaos_determinism_100x", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_2_polyglot_hazard_matrix") {
+        let t = std.time.Timer.start()
+        let r = torture_2_polyglot_hazard_matrix()
+        tt_record(mut suites, 2u64, "torture_2_polyglot_hazard_matrix", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_3_anti_bs_fake_fix_gauntlet") {
+        let t = std.time.Timer.start()
+        let r = torture_3_anti_bs_fake_fix_gauntlet()
+        tt_record(mut suites, 3u64, "torture_3_anti_bs_fake_fix_gauntlet", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_4_hostile_repo_20mb_binary_bad_utf8_symlinks") {
+        let t = std.time.Timer.start()
+        let r = torture_4_hostile_repo_20mb_binary_bad_utf8_symlinks()
+        tt_record(mut suites, 4u64, "torture_4_hostile_repo_20mb_binary_bad_utf8_symlinks", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_5_mcp_500_call_hammer_and_fail_open") {
+        let t = std.time.Timer.start()
+        let r = torture_5_mcp_500_call_hammer_and_fail_open()
+        tt_record(mut suites, 5u64, "torture_5_mcp_500_call_hammer_and_fail_open", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_6_sarif_schema_and_escaping") {
+        let t = std.time.Timer.start()
+        let r = torture_6_sarif_schema_and_escaping()
+        tt_record(mut suites, 6u64, "torture_6_sarif_schema_and_escaping", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_7_nightwatch_batch_partial_failure_isolation") {
+        let t = std.time.Timer.start()
+        let r = torture_7_nightwatch_batch_partial_failure_isolation()
+        tt_record(mut suites, 7u64, "torture_7_nightwatch_batch_partial_failure_isolation", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_8_pr_check_scale_and_dirty_edge_cases") {
+        let t = std.time.Timer.start()
+        let r = torture_8_pr_check_scale_and_dirty_edge_cases()
+        tt_record(mut suites, 8u64, "torture_8_pr_check_scale_and_dirty_edge_cases", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_9_parallel_scanner_determinism") {
+        let t = std.time.Timer.start()
+        let r = torture_9_parallel_scanner_determinism()
+        tt_record(mut suites, 9u64, "torture_9_parallel_scanner_determinism", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_10_real_target_crash_fs_and_temp_cleanup") {
+        let t = std.time.Timer.start()
+        let r = torture_10_real_target_crash_fs_and_temp_cleanup()
+        tt_record(mut suites, 10u64, "torture_10_real_target_crash_fs_and_temp_cleanup", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    for s in suites {
+        if s.passed { passed = passed + 1u64 } else { failed = failed + 1u64 }
+    }
+    let status = if failed == 0u64 && passed > 0u64 { "PASS" } else { "FAIL" }
+    TortureReport {
+        schema_version: "bsynth.torture.v1",
+        status,
+        total: suites.len(),
+        passed,
+        failed,
+        elapsed_ms: total_timer.elapsed_ns().to_f64() / 1000000.0,
+        suites,
+    }
+}
+
+pub fn format_torture_json(r: TortureReport) -> str {
+    tt_pretty_json(std.json.encode(r))
+}
+
+pub fn format_torture_text(r: TortureReport) -> str {
+    let out = "bsynth torture-check | status=${r.status} | passed=${r.passed}/${r.total} | failed=${r.failed} | elapsed=${tt_format_ms(r.elapsed_ms)} ms\n\n"
+    for s in r.suites {
+        let tag = if s.passed { "PASS" } else { "FAIL" }
+        out.push("${s.index}. [${tag}] ${s.name} (${tt_format_ms(s.elapsed_ms)} ms)\n")
+        out.push("   ${s.detail}\n")
+    }
+    out
+}
