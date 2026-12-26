@@ -1,0 +1,251 @@
+namespace bsynth
+
+priv fn count_bsynth_temp_dirs() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return 0u64
+        },
+    }
+    let count: u64 = 0u64
+    for e in entries {
+        if e.name.starts_with("bsynth-target-") {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+test "target_ops_and_invariants_parsing" {
+    let ops_csv = parse_target_ops("acquire, write , renew,release")
+    assert ops_csv.len() == 4u64
+    assert ops_csv[0] == "acquire"
+    assert ops_csv[1] == "write"
+    assert ops_csv[3] == "release"
+
+    let ops_ws = parse_target_ops("acquire write")
+    assert ops_ws.len() == 2u64
+
+    let inv_all = parse_target_invariants("")
+    assert inv_all.is_some()
+    if inv_all is .Some(list) {
+        assert list.len() == 4u64
+    }
+
+    let inv_two = parse_target_invariants("no_corrupt_json, single_owner")
+    assert inv_two.is_some()
+    if inv_two is .Some(list) {
+        assert list.len() == 2u64
+        assert list[0] == .NoCorruptJson
+        assert list[1] == .SingleOwner
+    }
+
+    assert parse_target_invariants("no_corrupt_json,not_a_real_invariant") is .None
+}
+
+test "real_python_buggy_catches_and_shrinks_no_corrupt_json" {
+    provide { std.sys.Host } {
+        let cfg = TargetConfig {
+            script_path: "",
+            demo: .Some(.PyLockBuggy),
+            ops: parse_target_ops("acquire,write,renew,release"),
+            invariants: TargetInvariant.all(),
+            runs: 10u64,
+            max_steps: 12u64,
+            base_seed: 0x51a7000000000001u64,
+            workers: 2u8,
+            fail_fast: true,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        }
+        let report = hunt_target(cfg)?
+        assert report.violations_found > 0u64
+        let .Some(sh) = report.shrunk else {
+            assert false
+            return
+        }
+        assert sh.shrunk_ops.len() >= 1u64
+        assert sh.shrunk_ops.len() <= 5u64
+        assert sh.exec.violation is .Some(_)
+    }
+}
+
+test "real_python_buggy_catches_and_shrinks_single_owner_exact_ttl" {
+    provide { std.sys.Host } {
+        let cfg = TargetConfig {
+            script_path: "examples/py_lock_buggy.py",
+            demo: .None,
+            ops: parse_target_ops("acquire,write"),
+            invariants: [.SingleOwner],
+            runs: 10u64,
+            max_steps: 12u64,
+            base_seed: 0x51a7000000000001u64,
+            workers: 2u8,
+            fail_fast: true,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        }
+        let report = hunt_target(cfg)?
+        assert report.violations_found > 0u64
+        let .Some(sh) = report.shrunk else {
+            assert false
+            return
+        }
+        assert sh.shrunk_ops.len() <= 5u64
+        if sh.exec.violation is .Some(v) {
+            assert v.invariant == .SingleOwner
+        } else {
+            assert false
+        }
+        // Verify shrinker tightened the virtual clock jump right down to exact 100ms lease TTL.
+        let saw_exact_ttl = false
+        for op in sh.shrunk_ops {
+            if op is .Tick { delta_ms } && delta_ms == 100u64 {
+                saw_exact_ttl = true
+            }
+        }
+        assert saw_exact_ttl
+    }
+}
+
+test "real_python_buggy_catches_and_shrinks_no_lost_records" {
+    provide { std.sys.Host } {
+        let cfg = TargetConfig {
+            script_path: "examples/py_lock_buggy.py",
+            demo: .None,
+            ops: parse_target_ops("acquire,write"),
+            invariants: [.NoLostRecords],
+            runs: 12u64,
+            max_steps: 12u64,
+            base_seed: 0x51a7000000000001u64,
+            workers: 2u8,
+            fail_fast: true,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        }
+        let report = hunt_target(cfg)?
+        assert report.violations_found > 0u64
+        let .Some(sh) = report.shrunk else {
+            assert false
+            return
+        }
+        assert sh.shrunk_ops.len() <= 5u64
+        if sh.exec.violation is .Some(v) {
+            assert v.invariant == .NoLostRecords
+        } else {
+            assert false
+        }
+    }
+}
+
+test "real_python_deterministic_replay_and_brief_json_roundtrip" {
+    provide { std.sys.Host } {
+        let cfg = TargetConfig {
+            script_path: "examples/py_lock_buggy.py",
+            demo: .None,
+            ops: parse_target_ops("acquire,write"),
+            invariants: [.SingleOwner],
+            runs: 10u64,
+            max_steps: 12u64,
+            base_seed: 0x51a7000000000001u64,
+            workers: 2u8,
+            fail_fast: true,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        }
+        let report = hunt_target(cfg)?
+        let .Some(seed) = report.first_failure_seed else {
+            assert false
+            return
+        }
+
+        // Deterministic replay produces identical shrunk JSON across repeated runs.
+        let base_rep = replay_target(cfg, seed)?
+        assert base_rep.reproduced
+        let base_json = format_target_replay_json(base_rep)
+        let again = replay_target(cfg, seed)?
+        assert again.reproduced
+        assert format_target_replay_json(again) == base_json
+
+        // Also re-execute the exact minimal shrunk counterexample 5x back-to-back.
+        let .Some(sh) = base_rep.shrunk else {
+            assert false
+            return
+        }
+        for _ in 0..5u64 {
+            let ex = exec_target_trace(cfg, sh.shrunk_ops, false)?
+            assert ex.violation is .Some(_)
+            if ex.violation is .Some(v) {
+                assert v.invariant == .SingleOwner
+            }
+        }
+
+        // Brief JSON round-trip & Markdown export for gpt-6.3-astra.
+        let .Some(brief) = build_target_brief(cfg, seed)? else {
+            assert false
+            return
+        }
+        assert brief.schema_version == "bsynth.target.brief.v1"
+        assert brief.invariant == "SINGLE_OWNER"
+        assert brief.shrunk_steps <= 5u64
+        assert brief.trace.len() == brief.shrunk_steps
+
+        let encoded = format_target_brief_json(brief)
+        let decoded = std.json.decode<TargetFixBrief>(encoded)?
+        assert decoded == brief
+
+        let md = format_target_brief_markdown(brief)
+        assert md.contains("# bsynth Real-Target Autonomous Fix Brief")
+        assert md.contains("SINGLE_OWNER")
+        assert md.contains("gpt-6.3-astra")
+        assert md.contains(brief.replay_command)
+    }
+}
+
+test "real_python_hardened_survives_all_invariants_and_leaks_zero_temp_dirs" {
+    provide { std.sys.Host } {
+        let before_dirs = count_bsynth_temp_dirs()
+
+        let cfg = TargetConfig {
+            script_path: "examples/py_lock_fixed.py",
+            demo: .None,
+            ops: parse_target_ops("acquire,write,renew,release"),
+            invariants: TargetInvariant.all(),
+            runs: 10u64,
+            max_steps: 14u64,
+            base_seed: 0x51a7000000000001u64,
+            workers: 2u8,
+            fail_fast: false,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        }
+        let report = hunt_target(cfg)?
+        assert report.violations_found == 0u64
+        assert report.shrunk is .None
+        assert report.total_commits > 0u64
+        assert report.total_spawns > 20u64
+
+        // Also test built-in demo py-lock-fixed cleanly.
+        let demo_cfg = TargetConfig {
+            script_path: "",
+            demo: .Some(.PyLockFixed),
+            ops: parse_target_ops("acquire,write"),
+            invariants: TargetInvariant.all(),
+            runs: 5u64,
+            max_steps: 10u64,
+            base_seed: 0x7777u64,
+            workers: 2u8,
+            fail_fast: false,
+            use_python_shim: true,
+            timeout_ms: 5000u64,
+        }
+        let demo_rep = hunt_target(demo_cfg)?
+        assert demo_rep.violations_found == 0u64
+        assert demo_rep.total_commits > 0u64
+
+        let after_dirs = count_bsynth_temp_dirs()
+        assert after_dirs == before_dirs
+    }
+}

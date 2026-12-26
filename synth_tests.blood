@@ -310,12 +310,14 @@ test "brief_json_roundtrip_and_markdown_export" {
 }
 
 test "cli_subcommands_end_to_end" {
-    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
         assert run_cli(["--version"]) == 0u8
         assert run_cli(["models", "--json"]) == 0u8
         assert run_cli(["hunt", "--model", "lock-lease-fixed", "--runs", "50", "--json"]) == 0u8
         assert run_cli(["hunt", "--model", "lock-lease-buggy", "--runs", "200", "--fail-fast", "--json"]) == 1u8
         assert run_cli(["hunt", "--model", "does-not-exist"]) == 2u8
+        assert run_cli(["target", "--script", "/no/such/script.py", "--ops", "acquire"]) == 2u8
+        assert run_cli(["target", "--demo", "nope"]) == 2u8
         assert run_cli(["unknown-cmd"]) == 2u8
     }
 }

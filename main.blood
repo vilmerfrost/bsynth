@@ -6,7 +6,7 @@ pub fn version() -> str {
 
 priv fn usage_text() -> str {
     let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt   --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief  --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth models [--json]\n  bsynth --version | --help\n"
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt   --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief  --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth models [--json]\n  bsynth --version | --help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -273,7 +273,275 @@ priv fn cmd_brief(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     write_line(out)
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_target(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let script_opt: Option<str> = .None
+    let demo_opt: Option<TargetDemo> = .None
+    let ops_raw: Option<str> = .None
+    let invs_raw = ""
+    let runs: u64 = 25u64
+    let max_steps: u64 = 14u64
+    let base_seed: u64 = 0x51a7000000000001u64
+    let workers: u8 = 2u8
+    let timeout_ms: u64 = 5000u64
+    let fail_fast = false
+    let replay_mode = false
+    let brief_mode = false
+    let use_shim = true
+    let as_json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--script" || a == "--cmd" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: ${a} requires a path")
+                return 2u8
+            }
+            script_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--demo" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --demo requires a name (py-lock-buggy | py-lock-fixed)")
+                return 2u8
+            }
+            let .Some(d) = TargetDemo.parse(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: unknown demo '${args[i + 1u64]}' (expected py-lock-buggy or py-lock-fixed)")
+                return 2u8
+            }
+            demo_opt = .Some(d)
+            i = i + 2u64
+        } else if a == "--ops" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --ops requires a value")
+                return 2u8
+            }
+            ops_raw = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--invariants" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --invariants requires a value")
+                return 2u8
+            }
+            invs_raw = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--runs" || a == "-n" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --runs requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --runs '${args[i + 1u64]}'")
+                return 2u8
+            }
+            runs = v
+            i = i + 2u64
+        } else if a == "--max-steps" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --max-steps requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
+                return 2u8
+            }
+            max_steps = v
+            i = i + 2u64
+        } else if a == "--seed" || a == "-s" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --seed requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_seed(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
+                return 2u8
+            }
+            base_seed = v
+            i = i + 2u64
+        } else if a == "--workers" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --workers requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --workers '${args[i + 1u64]}'")
+                return 2u8
+            }
+            if v == 0u64 || v > 16u64 {
+                std.sys.Stdio.eprintln("error: --workers must be between 1 and 16")
+                return 2u8
+            }
+            workers = v.to_u8()
+            i = i + 2u64
+        } else if a == "--timeout-ms" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --timeout-ms requires a value")
+                return 2u8
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("error: invalid --timeout-ms '${args[i + 1u64]}'")
+                return 2u8
+            }
+            timeout_ms = v
+            i = i + 2u64
+        } else if a == "--fail-fast" {
+            fail_fast = true
+            i = i + 1u64
+        } else if a == "--replay" {
+            replay_mode = true
+            i = i + 1u64
+        } else if a == "--brief" {
+            brief_mode = true
+            i = i + 1u64
+        } else if a == "--no-shim" {
+            use_shim = false
+            i = i + 1u64
+        } else if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth target`")
+            return 2u8
+        }
+    }
+
+    if script_opt.is_some() && demo_opt.is_some() {
+        std.sys.Stdio.eprintln("error: pass either --script PATH or --demo NAME, not both")
+        return 2u8
+    }
+    if script_opt.is_none() && demo_opt.is_none() {
+        std.sys.Stdio.eprintln("error: `bsynth target` requires --script PATH or --demo NAME")
+        return 2u8
+    }
+    if replay_mode && brief_mode {
+        std.sys.Stdio.eprintln("error: pass either --replay or --brief, not both")
+        return 2u8
+    }
+
+    let script_path = match script_opt {
+        .Some(p) => {
+            let ok = try {
+                std.sys.Fs.exists(p)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("error: target script '${p}' does not exist")
+                return 2u8
+            }
+            p
+        },
+        .None => "",
+    }
+
+    let ops = match ops_raw {
+        .Some(raw) => parse_target_ops(raw),
+        .None => {
+            if demo_opt.is_some() {
+                parse_target_ops("acquire,write,renew,release")
+            } else {
+                Vec.new<str>()
+            }
+        },
+    }
+    if ops.is_empty() {
+        std.sys.Stdio.eprintln("error: `bsynth target` requires non-empty --ops \"op1,op2,...\"")
+        return 2u8
+    }
+
+    let .Some(invariants) = parse_target_invariants(invs_raw) else {
+        std.sys.Stdio.eprintln("error: invalid --invariants '${invs_raw}' (valid: no_corrupt_json, single_owner, no_lost_records, clean_exit_or_expected_refusal)")
+        return 2u8
+    }
+    if runs == 0u64 || max_steps == 0u64 {
+        std.sys.Stdio.eprintln("error: --runs and --max-steps must be > 0")
+        return 2u8
+    }
+
+    let cfg = TargetConfig {
+        script_path,
+        demo: demo_opt,
+        ops,
+        invariants,
+        runs,
+        max_steps,
+        base_seed,
+        workers,
+        fail_fast,
+        use_python_shim: use_shim,
+        timeout_ms,
+    }
+
+    if brief_mode {
+        let brief_res = try {
+            build_target_brief(cfg, base_seed)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: target brief I/O failure (${kind.message()}): ${path}")
+                return 1u8
+            },
+        }
+        let .Some(brief) = brief_res else {
+            std.sys.Stdio.eprintln("error: seed ${hex_u64(base_seed)} produced no violation on target")
+            return 1u8
+        }
+        let out = if as_json {
+            format_target_brief_json(brief)
+        } else {
+            format_target_brief_markdown(brief)
+        }
+        return write_line(out)
+    }
+
+    if replay_mode {
+        let rep = try {
+            replay_target(cfg, base_seed)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: target replay I/O failure (${kind.message()}): ${path}")
+                return 1u8
+            },
+        }
+        let out = if as_json {
+            format_target_replay_json(rep)
+        } else {
+            format_target_replay_text(rep)
+        }
+        let io_rc = write_line(out)
+        if io_rc != 0u8 {
+            return io_rc
+        }
+        return if rep.reproduced { 0u8 } else { 1u8 }
+    }
+
+    let report = try {
+        hunt_target(cfg)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: target hunt I/O failure (${kind.message()}): ${path}")
+            return 1u8
+        },
+    }
+    let out = if as_json {
+        format_target_hunt_json(report)
+    } else {
+        format_target_hunt_text(report)
+    }
+    let io_rc = write_line(out)
+    if io_rc != 0u8 {
+        return io_rc
+    }
+    if report.violations_found > 0u64 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
     if args.is_empty() {
         return write_line(usage_text())
     }
@@ -297,6 +565,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     }
     if sub == "brief" {
         return cmd_brief(args)
+    }
+    if sub == "target" {
+        return cmd_target(args)
     }
     std.sys.Stdio.eprintln("error: unknown subcommand '${sub}' (run `bsynth --help`)")
     2u8

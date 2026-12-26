@@ -1,0 +1,2205 @@
+namespace bsynth
+
+/// Named safety invariants checked against real external targets inside isolated TempDirs.
+@derive(Copy, Eq, Show)
+pub enum TargetInvariant {
+    NoCorruptJson,
+    SingleOwner,
+    NoLostRecords,
+    CleanExitOrExpectedRefusal,
+}
+
+pub fn TargetInvariant.name(inv: TargetInvariant) -> str {
+    match inv {
+        .NoCorruptJson => "no_corrupt_json",
+        .SingleOwner => "single_owner",
+        .NoLostRecords => "no_lost_records",
+        .CleanExitOrExpectedRefusal => "clean_exit_or_expected_refusal",
+    }
+}
+
+pub fn TargetInvariant.code(inv: TargetInvariant) -> str {
+    match inv {
+        .NoCorruptJson => "NO_CORRUPT_JSON",
+        .SingleOwner => "SINGLE_OWNER",
+        .NoLostRecords => "NO_LOST_RECORDS",
+        .CleanExitOrExpectedRefusal => "CLEAN_EXIT_OR_EXPECTED_REFUSAL",
+    }
+}
+
+pub fn TargetInvariant.parse(raw: str) -> Option<TargetInvariant> {
+    let s = raw.trim()
+    if s == "no_corrupt_json" || s == "NO_CORRUPT_JSON" {
+        return .Some(.NoCorruptJson)
+    }
+    if s == "single_owner" || s == "SINGLE_OWNER" {
+        return .Some(.SingleOwner)
+    }
+    if s == "no_lost_records" || s == "NO_LOST_RECORDS" {
+        return .Some(.NoLostRecords)
+    }
+    if s == "clean_exit_or_expected_refusal" || s == "CLEAN_EXIT_OR_EXPECTED_REFUSAL" {
+        return .Some(.CleanExitOrExpectedRefusal)
+    }
+    .None
+}
+
+pub fn TargetInvariant.all() -> Vec<TargetInvariant> {
+    let out: Vec<TargetInvariant> = [
+        .NoCorruptJson,
+        .SingleOwner,
+        .NoLostRecords,
+        .CleanExitOrExpectedRefusal,
+    ]
+    out
+}
+
+pub fn TargetInvariant.fix_guidance(inv: TargetInvariant) -> str {
+    match inv {
+        .NoCorruptJson => "Never overwrite live JSON/state files directly (`write_text` / `open(..., 'w')`). Write to a sibling temp file in the same directory, call `flush()` + `os.fsync(fd)`, and atomically swap via `os.replace(tmp, target)`.",
+        .SingleOwner => "Persist a strictly monotonic fencing token in `lock.json` (preserved across releases), verify `owner == worker && fence == local_fence && now_ms < expires_ms` before committing any state mutation, and reject stale writers with an expected refusal exit code (10).",
+        .NoLostRecords => "Flush and `os.fsync` the temp state file before `os.replace`, and perform read-modify-write strictly under the active fenced lease so acknowledged commits (`COMMITTED:<id>`) cannot be dropped on crash or clobbered by stale writers.",
+        .CleanExitOrExpectedRefusal => "Guard JSON/lock parsing against unexpected crashes, avoid unhandled tracebacks, and return exit 0 on success or a clean expected refusal (exit 10..19 or `REFUSED:` message) when an operation is fenced out.",
+    }
+}
+
+pub fn parse_target_invariants(csv: str) -> Option<Vec<TargetInvariant>> {
+    let trimmed = csv.trim()
+    if trimmed.is_empty() {
+        return .Some(TargetInvariant.all())
+    }
+    let parts = trimmed.split(",")
+    let out = Vec.new<TargetInvariant>()
+    for p in parts {
+        let tok = p.trim()
+        if tok.is_empty() {
+            continue
+        }
+        let .Some(inv) = TargetInvariant.parse(tok) else {
+            return .None
+        }
+        if !out.contains(inv) {
+            out.push(inv)
+        }
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn parse_target_ops(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    // Support comma-separated ops (e.g. "acquire,write,renew,release") or space-separated single-word ops.
+    if trimmed.contains(",") {
+        for p in trimmed.split(",") {
+            let tok = p.trim()
+            if !tok.is_empty() {
+                out.push(tok.clone())
+            }
+        }
+    } else {
+        for p in trimmed.split(" ") {
+            let tok = p.trim()
+            if !tok.is_empty() {
+                out.push(tok.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn join_invariants_csv(invs: Vec<TargetInvariant>) -> str {
+    let parts = Vec.with_capacity<str>(invs.len())
+    for inv in invs {
+        parts.push(inv.name())
+    }
+    std.text.join(parts, ",")
+}
+
+/// Built-in real Python target demos proving buggy detection & hardened clean survival.
+@derive(Copy, Eq, Show)
+pub enum TargetDemo {
+    PyLockBuggy,
+    PyLockFixed,
+}
+
+pub fn TargetDemo.name(d: TargetDemo) -> str {
+    match d {
+        .PyLockBuggy => "py-lock-buggy",
+        .PyLockFixed => "py-lock-fixed",
+    }
+}
+
+pub fn TargetDemo.parse(s: str) -> Option<TargetDemo> {
+    if s == "py-lock-buggy" { return .Some(.PyLockBuggy) }
+    if s == "py-lock-fixed" { return .Some(.PyLockFixed) }
+    .None
+}
+
+/// Compact Copy chaos step executed against a real external target.
+@derive(Copy, Eq, Show)
+pub enum TargetOp {
+    Tick { delta_ms: u64 },
+    Invoke { op_idx: u64, worker: u8 },
+    InvokeCrash { op_idx: u64, worker: u8 },
+    StorageCrash { mode: CrashMode },
+}
+
+pub fn describe_target_op(op: TargetOp, op_names: Vec<str>) -> str {
+    match op {
+        .Tick { delta_ms } => "Tick(+${delta_ms}ms)",
+        .Invoke { op_idx, worker } => {
+            let name = if op_idx < op_names.len() { op_names[op_idx].clone() } else { "op#${op_idx}" }
+            "Invoke(op='${name}', worker=w${worker})"
+        },
+        .InvokeCrash { op_idx, worker } => {
+            let name = if op_idx < op_names.len() { op_names[op_idx].clone() } else { "op#${op_idx}" }
+            "InvokeCrash(op='${name}', worker=w${worker}, fault=crash_mid_write)"
+        },
+        .StorageCrash { mode } => "StorageCrash(${mode.label()})",
+    }
+}
+
+pub struct TargetConfig {
+    pub script_path: str,
+    pub demo: Option<TargetDemo>,
+    pub ops: Vec<str>,
+    pub invariants: Vec<TargetInvariant>,
+    pub runs: u64,
+    pub max_steps: u64,
+    pub base_seed: u64,
+    pub workers: u8,
+    pub fail_fast: bool,
+    pub use_python_shim: bool,
+    pub timeout_ms: u64,
+}
+
+pub struct TargetViolation {
+    pub invariant: TargetInvariant,
+    pub step_index: u64,
+    pub clock_ms: u64,
+    pub detail: str,
+}
+
+pub struct TargetTraceStep {
+    pub step: u64,
+    pub clock_ms: u64,
+    pub op: str,
+    pub exit_code: i64,
+    pub note: str,
+}
+
+pub struct TargetExecResult {
+    pub violation: Option<TargetViolation>,
+    pub steps_executed: u64,
+    pub final_clock_ms: u64,
+    pub committed_count: u64,
+    pub process_spawns: u64,
+    pub trace: Vec<TargetTraceStep>,
+}
+
+pub struct TargetShrinkResult {
+    pub original_steps: u64,
+    pub shrunk_ops: Vec<TargetOp>,
+    pub shrink_evals: u64,
+    pub exec: TargetExecResult,
+}
+
+@derive(Copy, Eq)
+pub struct TargetViolationCount {
+    pub invariant: TargetInvariant,
+    pub count: u64,
+    pub first_seed: u64,
+}
+
+pub struct TargetHuntReport {
+    pub target_label: str,
+    pub ops: Vec<str>,
+    pub invariants: Vec<TargetInvariant>,
+    pub runs_requested: u64,
+    pub runs_executed: u64,
+    pub max_steps: u64,
+    pub base_seed: u64,
+    pub elapsed_ns: u64,
+    pub violations_found: u64,
+    pub total_commits: u64,
+    pub total_spawns: u64,
+    pub violation_breakdown: Vec<TargetViolationCount>,
+    pub first_failure_seed: Option<u64>,
+    pub shrunk: Option<TargetShrinkResult>,
+}
+
+pub struct TargetReplayReport {
+    pub target_label: str,
+    pub ops: Vec<str>,
+    pub invariants: Vec<TargetInvariant>,
+    pub seed: u64,
+    pub max_steps: u64,
+    pub reproduced: bool,
+    pub shrunk: Option<TargetShrinkResult>,
+    pub clean_steps: u64,
+}
+
+@derive(std.Json, Eq)
+pub struct TargetBriefStep {
+    pub step: u64,
+    pub clock_ms: u64,
+    pub op: str,
+    pub exit_code: i64,
+    pub note: str,
+}
+
+@derive(std.Json, Eq)
+pub struct TargetFixBrief {
+    pub schema_version: str,
+    pub target: str,
+    pub ops: Vec<str>,
+    pub invariants: Vec<str>,
+    pub invariant: str,
+    pub detail: str,
+    pub seed: str,
+    pub max_steps: u64,
+    pub original_steps: u64,
+    pub shrunk_steps: u64,
+    pub shrink_evals: u64,
+    pub replay_command: str,
+    pub fix_guidance: str,
+    pub recommended_worker: str,
+    pub trace: Vec<TargetBriefStep>,
+}
+
+@derive(std.Json, Eq)
+pub struct TargetViolationSummaryJson {
+    pub invariant: str,
+    pub count: u64,
+    pub first_seed: str,
+}
+
+@derive(std.Json, Eq)
+pub struct TargetHuntJsonReport {
+    pub target: str,
+    pub status: str,
+    pub ops: Vec<str>,
+    pub invariants: Vec<str>,
+    pub runs_requested: u64,
+    pub runs_executed: u64,
+    pub max_steps: u64,
+    pub base_seed: str,
+    pub elapsed_ms: f64,
+    pub violations_found: u64,
+    pub total_commits: u64,
+    pub total_spawns: u64,
+    pub violation_breakdown: Vec<TargetViolationSummaryJson>,
+    pub first_failure_seed: str,
+    pub invariant: str,
+    pub detail: str,
+    pub original_steps: u64,
+    pub shrunk_steps: u64,
+    pub shrink_evals: u64,
+    pub replay_command: str,
+    pub brief_command: str,
+    pub trace: Vec<TargetBriefStep>,
+}
+
+@derive(std.Json, Eq)
+pub struct TargetReplayJsonReport {
+    pub target: str,
+    pub seed: str,
+    pub max_steps: u64,
+    pub reproduced: bool,
+    pub invariant: str,
+    pub detail: str,
+    pub original_steps: u64,
+    pub shrunk_steps: u64,
+    pub shrink_evals: u64,
+    pub trace: Vec<TargetBriefStep>,
+}
+
+// ============================================================================
+// Schedule generation for real external targets
+// ============================================================================
+
+priv fn target_pick_tick_ms(mut rng: Rng) -> u64 {
+    let bucket = rng.next_u64() % 10u64
+    if bucket < 3u64 {
+        20u64 + (rng.next_u64() % 40u64)
+    } else if bucket < 7u64 {
+        60u64 + (rng.next_u64() % 80u64)
+    } else {
+        100u64 + (rng.next_u64() % 200u64)
+    }
+}
+
+/// Generate a deterministic adversarial schedule of target ops, virtual clock jumps,
+/// mid-write crashes, and storage-layer crash steps.
+/// Alternates deterministically between crash-heavy schedules and lease-interleaving
+/// race schedules (driven by the seed) so sweeps catch both torn-write corruption
+/// and multi-step lock/lease races.
+pub fn generate_target_schedule(
+    num_ops: u64,
+    workers: u8,
+    seed: u64,
+    max_steps: u64,
+) -> Vec<TargetOp> {
+    let rng = Rng.new(seed)
+    let ops = Vec.with_capacity<TargetOp>(max_steps)
+    let op_count = if num_ops == 0u64 { 1u64 } else { num_ops }
+    let w_count = if workers == 0u8 { 1u64 } else { workers.to_u64() }
+    let race_profile = (rng.next_u64() & 1u64) == 1u64
+
+    for _ in 0..max_steps {
+        let roll = rng.next_u64() % 100u64
+        let op_idx = rng.next_u64() % op_count
+        let worker = (rng.next_u64() % w_count).to_u8()
+
+        let step = if race_profile {
+            if roll < 76u64 {
+                TargetOp.Invoke { op_idx, worker }
+            } else if roll < 96u64 {
+                TargetOp.Tick { delta_ms: target_pick_tick_ms(mut rng) }
+            } else {
+                TargetOp.StorageCrash { mode: .DropUnflushed }
+            }
+        } else {
+            if roll < 62u64 {
+                TargetOp.Invoke { op_idx, worker }
+            } else if roll < 78u64 {
+                TargetOp.Tick { delta_ms: target_pick_tick_ms(mut rng) }
+            } else if roll < 88u64 {
+                TargetOp.InvokeCrash { op_idx, worker }
+            } else if roll < 94u64 {
+                TargetOp.StorageCrash { mode: .TruncateDirect }
+            } else {
+                TargetOp.StorageCrash { mode: .DropUnflushed }
+            }
+        }
+        ops.push(step)
+    }
+    ops
+}
+
+// ============================================================================
+// Embedded Python Fault-Injection Shim & Built-In Real Python Demo Scripts
+// ============================================================================
+
+/// Deterministic Python fault-injection shim written strictly into `<tempdir>/meta/`.
+/// Patches `time.time()`/`time.monotonic()` to `BSYNTH_NOW_MS`, tracks POSIX write/fsync/replace
+/// events inside `BSYNTH_STATE_DIR`, and injects torn mid-write crashes when `BSYNTH_FAULT=crash_mid_write`.
+priv fn python_shim_source() -> str {
+    let s = "import builtins, io, os, pathlib, runpy, shutil, sys, time\n\n"
+    s.push("_NOW_MS = int(os.environ.get('BSYNTH_NOW_MS', '0'))\n")
+    s.push("_STATE_DIR = os.path.realpath(os.environ['BSYNTH_STATE_DIR'])\n")
+    s.push("_META_DIR = os.path.realpath(os.environ['BSYNTH_META_DIR'])\n")
+    s.push("_FAULT = os.environ.get('BSYNTH_FAULT', 'none')\n")
+    s.push("_IO_LOG = os.path.join(_META_DIR, 'io_events.log')\n")
+    s.push("_DURABLE_DIR = os.path.join(_META_DIR, 'durable')\n")
+    s.push("_CRASH_FLAG = os.path.join(_META_DIR, 'crashed.flag')\n\n")
+    s.push("time.time = lambda: _NOW_MS / 1000.0\n")
+    s.push("time.monotonic = lambda: _NOW_MS / 1000.0\n")
+    s.push("time.time_ns = lambda: _NOW_MS * 1000000\n")
+    s.push("time.monotonic_ns = lambda: _NOW_MS * 1000000\n\n")
+    s.push("_orig_open = builtins.open\n")
+    s.push("_orig_io_open = io.open\n")
+    s.push("_orig_os_open = os.open\n")
+    s.push("_orig_fsync = os.fsync\n")
+    s.push("_orig_replace = os.replace\n")
+    s.push("_orig_rename = os.rename\n")
+    s.push("_orig_unlink = os.unlink\n")
+    s.push("_orig_path_replace = pathlib.Path.replace\n")
+    s.push("_orig_path_write_text = pathlib.Path.write_text\n")
+    s.push("_orig_path_write_bytes = pathlib.Path.write_bytes\n\n")
+    s.push("_fd_to_path = {}\n")
+    s.push("_fsynced = set()\n")
+    s.push("_LIVE_EXTS = ('.json', '.jsonl', '.lock', '.state', '.meta', '.db', '.toml', '.txt', '.log')\n\n")
+    s.push("def _rel_in_state(p):\n")
+    s.push("    try:\n")
+    s.push("        rp = os.path.realpath(os.fspath(p))\n")
+    s.push("    except Exception:\n")
+    s.push("        return None\n")
+    s.push("    if rp == _STATE_DIR:\n")
+    s.push("        return None\n")
+    s.push("    prefix = _STATE_DIR + os.sep\n")
+    s.push("    if rp.startswith(prefix):\n")
+    s.push("        return rp[len(prefix):]\n")
+    s.push("    return None\n\n")
+    s.push("def _is_live_file(rel):\n")
+    s.push("    if not rel:\n")
+    s.push("        return False\n")
+    s.push("    base = os.path.basename(rel)\n")
+    s.push("    if base.startswith('.') or '.tmp' in base or base.endswith('.part') or base.endswith('.partial'):\n")
+    s.push("        return False\n")
+    s.push("    return base.endswith(_LIVE_EXTS)\n\n")
+    s.push("def _log_event(kind, rel):\n")
+    s.push("    with _orig_open(_IO_LOG, 'a', encoding='utf-8') as lf:\n")
+    s.push("        lf.write(f'{kind}:{rel}\\n')\n\n")
+    s.push("def _snapshot_durable(rel, src_abs):\n")
+    s.push("    dst = os.path.join(_DURABLE_DIR, rel)\n")
+    s.push("    os.makedirs(os.path.dirname(dst), exist_ok=True)\n")
+    s.push("    shutil.copyfile(src_abs, dst)\n\n")
+    s.push("def _trigger_torn_crash(raw_bytes, real_f, is_binary):\n")
+    s.push("    n = len(raw_bytes)\n")
+    s.push("    cut = max(1, n // 2) if n > 1 else 0\n")
+    s.push("    half = raw_bytes[:cut]\n")
+    s.push("    if is_binary:\n")
+    s.push("        real_f.write(half)\n")
+    s.push("    else:\n")
+    s.push("        real_f.write(half.decode('utf-8', errors='ignore'))\n")
+    s.push("    real_f.flush()\n")
+    s.push("    real_f.close()\n")
+    s.push("    with _orig_open(_CRASH_FLAG, 'w', encoding='utf-8') as cf:\n")
+    s.push("        cf.write('1')\n")
+    s.push("    os._exit(137)\n\n")
+    s.push("class _TrackedWriter:\n")
+    s.push("    def __init__(self, f, is_binary, crash_on_commit):\n")
+    s.push("        self._f = f\n")
+    s.push("        self._bin = is_binary\n")
+    s.push("        self._crash = crash_on_commit\n")
+    s.push("        self._buf = bytearray()\n")
+    s.push("    def write(self, data):\n")
+    s.push("        if self._crash:\n")
+    s.push("            chunk = data if isinstance(data, (bytes, bytearray)) else str(data).encode('utf-8')\n")
+    s.push("            self._buf.extend(chunk)\n")
+    s.push("            return len(data)\n")
+    s.push("        return self._f.write(data)\n")
+    s.push("    def writelines(self, lines):\n")
+    s.push("        for ln in lines:\n")
+    s.push("            self.write(ln)\n")
+    s.push("    def flush(self):\n")
+    s.push("        if self._crash and len(self._buf) > 0:\n")
+    s.push("            _trigger_torn_crash(bytes(self._buf), self._f, self._bin)\n")
+    s.push("        return self._f.flush()\n")
+    s.push("    def close(self):\n")
+    s.push("        if self._crash and len(self._buf) > 0:\n")
+    s.push("            _trigger_torn_crash(bytes(self._buf), self._f, self._bin)\n")
+    s.push("        return self._f.close()\n")
+    s.push("    def fileno(self):\n")
+    s.push("        return self._f.fileno()\n")
+    s.push("    def __enter__(self):\n")
+    s.push("        return self\n")
+    s.push("    def __exit__(self, et, ev, tb):\n")
+    s.push("        self.close()\n")
+    s.push("        return False\n")
+    s.push("    def __getattr__(self, name):\n")
+    s.push("        return getattr(self._f, name)\n\n")
+    s.push("def _wrapped_open(file, mode='r', *args, **kwargs):\n")
+    s.push("    f = _orig_open(file, mode, *args, **kwargs)\n")
+    s.push("    if isinstance(file, int):\n")
+    s.push("        return f\n")
+    s.push("    is_write = any(c in mode for c in ('w', 'a', 'x', '+'))\n")
+    s.push("    if not is_write:\n")
+    s.push("        return f\n")
+    s.push("    rel = _rel_in_state(file)\n")
+    s.push("    if rel is None:\n")
+    s.push("        return f\n")
+    s.push("    abs_p = os.path.realpath(os.fspath(file))\n")
+    s.push("    try:\n")
+    s.push("        _fd_to_path[f.fileno()] = abs_p\n")
+    s.push("    except Exception:\n")
+    s.push("        pass\n")
+    s.push("    if _is_live_file(rel):\n")
+    s.push("        _log_event('DIRECT', rel)\n")
+    s.push("    if _FAULT == 'crash_mid_write':\n")
+    s.push("        return _TrackedWriter(f, 'b' in mode, True)\n")
+    s.push("    return f\n\n")
+    s.push("def _wrapped_os_open(path, flags, *args, **kwargs):\n")
+    s.push("    fd = _orig_os_open(path, flags, *args, **kwargs)\n")
+    s.push("    rel = _rel_in_state(path)\n")
+    s.push("    if rel is not None:\n")
+    s.push("        _fd_to_path[fd] = os.path.realpath(os.fspath(path))\n")
+    s.push("    return fd\n\n")
+    s.push("def _wrapped_fsync(fd):\n")
+    s.push("    _orig_fsync(fd)\n")
+    s.push("    p = _fd_to_path.get(fd)\n")
+    s.push("    if p is not None:\n")
+    s.push("        _fsynced.add(p)\n\n")
+    s.push("def _record_replace(src, dst):\n")
+    s.push("    src_abs = os.path.realpath(os.fspath(src))\n")
+    s.push("    rel = _rel_in_state(dst)\n")
+    s.push("    if rel is not None and _is_live_file(rel):\n")
+    s.push("        dst_abs = os.path.realpath(os.fspath(dst))\n")
+    s.push("        if src_abs in _fsynced:\n")
+    s.push("            _log_event('DURABLE', rel)\n")
+    s.push("            _snapshot_durable(rel, dst_abs)\n")
+    s.push("        else:\n")
+    s.push("            _log_event('ATOMIC', rel)\n\n")
+    s.push("def _wrapped_replace(src, dst, *args, **kwargs):\n")
+    s.push("    src_abs = os.path.realpath(os.fspath(src))\n")
+    s.push("    was_synced = src_abs in _fsynced\n")
+    s.push("    _orig_replace(src, dst, *args, **kwargs)\n")
+    s.push("    if was_synced:\n")
+    s.push("        _fsynced.add(src_abs)\n")
+    s.push("    _record_replace(src, dst)\n\n")
+    s.push("def _wrapped_rename(src, dst, *args, **kwargs):\n")
+    s.push("    src_abs = os.path.realpath(os.fspath(src))\n")
+    s.push("    was_synced = src_abs in _fsynced\n")
+    s.push("    _orig_rename(src, dst, *args, **kwargs)\n")
+    s.push("    if was_synced:\n")
+    s.push("        _fsynced.add(src_abs)\n")
+    s.push("    _record_replace(src, dst)\n\n")
+    s.push("def _wrapped_path_replace(self, target):\n")
+    s.push("    _wrapped_replace(self, target)\n")
+    s.push("    return pathlib.Path(target)\n\n")
+    s.push("def _wrapped_write_text(self, data, encoding=None, errors=None, newline=None):\n")
+    s.push("    with _wrapped_open(self, 'w', encoding=encoding or 'utf-8', errors=errors, newline=newline) as f:\n")
+    s.push("        return f.write(data)\n\n")
+    s.push("def _wrapped_write_bytes(self, data):\n")
+    s.push("    with _wrapped_open(self, 'wb') as f:\n")
+    s.push("        return f.write(data)\n\n")
+    s.push("def _wrapped_unlink(path, *args, **kwargs):\n")
+    s.push("    rel = _rel_in_state(path)\n")
+    s.push("    _orig_unlink(path, *args, **kwargs)\n")
+    s.push("    if rel is not None and _is_live_file(rel):\n")
+    s.push("        _log_event('UNLINK', rel)\n\n")
+    s.push("builtins.open = _wrapped_open\n")
+    s.push("io.open = _wrapped_open\n")
+    s.push("os.open = _wrapped_os_open\n")
+    s.push("os.fsync = _wrapped_fsync\n")
+    s.push("os.replace = _wrapped_replace\n")
+    s.push("os.rename = _wrapped_rename\n")
+    s.push("os.unlink = _wrapped_unlink\n")
+    s.push("pathlib.Path.replace = _wrapped_path_replace\n")
+    s.push("pathlib.Path.write_text = _wrapped_write_text\n")
+    s.push("pathlib.Path.write_bytes = _wrapped_write_bytes\n\n")
+    s.push("target_script = sys.argv[1]\n")
+    s.push("sys.argv = [target_script] + sys.argv[2:]\n")
+    s.push("sys.path.insert(0, os.path.dirname(os.path.realpath(target_script)))\n")
+    s.push("runpy.run_path(target_script, run_name='__main__')\n")
+    s
+}
+
+/// Built-in realistic buggy Python file-lock + JSON-state demo script.
+/// Uses non-atomic `Path.write_text` and lacks fencing token verification on protected writes.
+pub fn demo_script_source(demo: TargetDemo) -> str {
+    match demo {
+        .PyLockBuggy => {
+            let s = "import json, os, sys, time\nfrom pathlib import Path\n\n"
+            s.push("STATE_DIR = Path(os.environ.get('BSYNTH_STATE_DIR', '.'))\n")
+            s.push("WORKER = os.environ.get('BSYNTH_WORKER', 'w0')\n")
+            s.push("RECORD_ID = os.environ.get('BSYNTH_RECORD_ID', 'rec-0')\n")
+            s.push("STEP = int(os.environ.get('BSYNTH_STEP', '0'))\n")
+            s.push("LEASE_TTL_MS = 100\n\n")
+            s.push("def now_ms():\n")
+            s.push("    return int(round(time.time() * 1000))\n\n")
+            s.push("def read_json(path, default):\n")
+            s.push("    if not path.exists():\n")
+            s.push("        return default\n")
+            s.push("    return json.loads(path.read_text(encoding='utf-8'))\n\n")
+            s.push("def main():\n")
+            s.push("    op = sys.argv[1] if len(sys.argv) > 1 else 'acquire'\n")
+            s.push("    lock_path = STATE_DIR / 'lock.json'\n")
+            s.push("    state_path = STATE_DIR / 'state.json'\n")
+            s.push("    worker_path = STATE_DIR / f'worker_{WORKER}.json'\n")
+            s.push("    now = now_ms()\n\n")
+            s.push("    if op == 'acquire':\n")
+            s.push("        lock = read_json(lock_path, {'owner': None, 'expires_ms': 0, 'fence': 0})\n")
+            s.push("        if lock['owner'] is None or lock['owner'] == WORKER or now >= lock['expires_ms']:\n")
+            s.push("            new_lock = {'owner': WORKER, 'expires_ms': now + LEASE_TTL_MS, 'fence': 0}\n")
+            s.push("            lock_path.write_text(json.dumps(new_lock), encoding='utf-8')\n")
+            s.push("            worker_path.write_text(json.dumps({'holds': True, 'fence': 0}), encoding='utf-8')\n")
+            s.push("            print(f'ACQUIRED:{WORKER}')\n")
+            s.push("            return 0\n")
+            s.push("        print(f'REFUSED: lock held by {lock[\"owner\"]}', file=sys.stderr)\n")
+            s.push("        return 10\n\n")
+            s.push("    if op == 'renew':\n")
+            s.push("        w = read_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("        if not w.get('holds'):\n")
+            s.push("            print('REFUSED: worker does not hold lock', file=sys.stderr)\n")
+            s.push("            return 10\n")
+            s.push("        lock_path.write_text(json.dumps({'owner': WORKER, 'expires_ms': now + LEASE_TTL_MS, 'fence': 0}), encoding='utf-8')\n")
+            s.push("        print(f'RENEWED:{WORKER}')\n")
+            s.push("        return 0\n\n")
+            s.push("    if op == 'write':\n")
+            s.push("        w = read_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("        if not w.get('holds'):\n")
+            s.push("            print('REFUSED: worker does not hold lock', file=sys.stderr)\n")
+            s.push("            return 10\n")
+            s.push("        state = read_json(state_path, {'records': [], 'last_writer': '', 'last_write_step': 0})\n")
+            s.push("        if RECORD_ID not in state['records']:\n")
+            s.push("            state['records'].append(RECORD_ID)\n")
+            s.push("        state['last_writer'] = WORKER\n")
+            s.push("        state['last_write_step'] = STEP\n")
+            s.push("        state_path.write_text(json.dumps(state), encoding='utf-8')\n")
+            s.push("        print(f'COMMITTED:{RECORD_ID}')\n")
+            s.push("        return 0\n\n")
+            s.push("    if op == 'release':\n")
+            s.push("        w = read_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("        if not w.get('holds'):\n")
+            s.push("            print('REFUSED: worker does not hold lock', file=sys.stderr)\n")
+            s.push("            return 10\n")
+            s.push("        worker_path.write_text(json.dumps({'holds': False, 'fence': 0}), encoding='utf-8')\n")
+            s.push("        if lock_path.exists():\n")
+            s.push("            os.unlink(lock_path)\n")
+            s.push("        print(f'RELEASED:{WORKER}')\n")
+            s.push("        return 0\n\n")
+            s.push("    print(f'REFUSED: unknown op {op}', file=sys.stderr)\n")
+            s.push("    return 10\n\n")
+            s.push("if __name__ == '__main__':\n")
+            s.push("    raise SystemExit(main())\n")
+            s
+        },
+        .PyLockFixed => {
+            let s = "import json, os, sys, time\nfrom pathlib import Path\n\n"
+            s.push("STATE_DIR = Path(os.environ.get('BSYNTH_STATE_DIR', '.'))\n")
+            s.push("WORKER = os.environ.get('BSYNTH_WORKER', 'w0')\n")
+            s.push("RECORD_ID = os.environ.get('BSYNTH_RECORD_ID', 'rec-0')\n")
+            s.push("STEP = int(os.environ.get('BSYNTH_STEP', '0'))\n")
+            s.push("LEASE_TTL_MS = 100\n\n")
+            s.push("def now_ms():\n")
+            s.push("    return int(round(time.time() * 1000))\n\n")
+            s.push("def atomic_write_json(path, obj):\n")
+            s.push("    tmp = path.parent / f'.{path.name}.tmp.{os.getpid()}'\n")
+            s.push("    payload = json.dumps(obj, sort_keys=True)\n")
+            s.push("    with open(tmp, 'w', encoding='utf-8') as f:\n")
+            s.push("        f.write(payload)\n")
+            s.push("        f.flush()\n")
+            s.push("        os.fsync(f.fileno())\n")
+            s.push("    os.replace(tmp, path)\n\n")
+            s.push("def read_json(path, default):\n")
+            s.push("    if not path.exists():\n")
+            s.push("        return default\n")
+            s.push("    return json.loads(path.read_text(encoding='utf-8'))\n\n")
+            s.push("def main():\n")
+            s.push("    op = sys.argv[1] if len(sys.argv) > 1 else 'acquire'\n")
+            s.push("    lock_path = STATE_DIR / 'lock.json'\n")
+            s.push("    state_path = STATE_DIR / 'state.json'\n")
+            s.push("    worker_path = STATE_DIR / f'worker_{WORKER}.json'\n")
+            s.push("    now = now_ms()\n\n")
+            s.push("    if op == 'acquire':\n")
+            s.push("        lock = read_json(lock_path, {'owner': None, 'expires_ms': 0, 'fence': 0})\n")
+            s.push("        can_claim = lock['owner'] is None or lock['owner'] == WORKER or now >= lock['expires_ms']\n")
+            s.push("        if not can_claim:\n")
+            s.push("            print(f'REFUSED: active lease held by {lock[\"owner\"]}', file=sys.stderr)\n")
+            s.push("            return 10\n")
+            s.push("        next_fence = int(lock.get('fence', 0)) + 1\n")
+            s.push("        new_lock = {'owner': WORKER, 'expires_ms': now + LEASE_TTL_MS, 'fence': next_fence}\n")
+            s.push("        atomic_write_json(lock_path, new_lock)\n")
+            s.push("        atomic_write_json(worker_path, {'holds': True, 'fence': next_fence})\n")
+            s.push("        print(f'ACQUIRED:{WORKER}:{next_fence}')\n")
+            s.push("        return 0\n\n")
+            s.push("    if op == 'renew':\n")
+            s.push("        w = read_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("        lock = read_json(lock_path, {'owner': None, 'expires_ms': 0, 'fence': 0})\n")
+            s.push("        if not w.get('holds') or lock['owner'] != WORKER or lock['fence'] != w['fence'] or now >= lock['expires_ms']:\n")
+            s.push("            atomic_write_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("            print('REFUSED: stale lease on renew', file=sys.stderr)\n")
+            s.push("            return 10\n")
+            s.push("        new_lock = {'owner': WORKER, 'expires_ms': now + LEASE_TTL_MS, 'fence': lock['fence']}\n")
+            s.push("        atomic_write_json(lock_path, new_lock)\n")
+            s.push("        print(f'RENEWED:{WORKER}:{lock[\"fence\"]}')\n")
+            s.push("        return 0\n\n")
+            s.push("    if op == 'write':\n")
+            s.push("        w = read_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("        lock = read_json(lock_path, {'owner': None, 'expires_ms': 0, 'fence': 0})\n")
+            s.push("        if not w.get('holds') or lock['owner'] != WORKER or lock['fence'] != w['fence'] or now >= lock['expires_ms']:\n")
+            s.push("            atomic_write_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("            print('REFUSED: fenced out stale writer', file=sys.stderr)\n")
+            s.push("            return 10\n")
+            s.push("        state = read_json(state_path, {'records': [], 'last_writer': '', 'last_write_step': 0, 'resource_fence': 0, 'active_owners': []})\n")
+            s.push("        if lock['fence'] < int(state.get('resource_fence', 0)):\n")
+            s.push("            print('REFUSED: monotonic fence violation', file=sys.stderr)\n")
+            s.push("            return 10\n")
+            s.push("        if RECORD_ID not in state['records']:\n")
+            s.push("            state['records'].append(RECORD_ID)\n")
+            s.push("        state['last_writer'] = WORKER\n")
+            s.push("        state['last_write_step'] = STEP\n")
+            s.push("        state['last_writer_fence'] = lock['fence']\n")
+            s.push("        state['resource_fence'] = lock['fence']\n")
+            s.push("        state['active_owners'] = [WORKER]\n")
+            s.push("        atomic_write_json(state_path, state)\n")
+            s.push("        print(f'COMMITTED:{RECORD_ID}')\n")
+            s.push("        return 0\n\n")
+            s.push("    if op == 'release':\n")
+            s.push("        w = read_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("        lock = read_json(lock_path, {'owner': None, 'expires_ms': 0, 'fence': 0})\n")
+            s.push("        if w.get('holds') and lock['owner'] == WORKER and lock['fence'] == w['fence']:\n")
+            s.push("            atomic_write_json(lock_path, {'owner': None, 'expires_ms': 0, 'fence': lock['fence']})\n")
+            s.push("        atomic_write_json(worker_path, {'holds': False, 'fence': 0})\n")
+            s.push("        print(f'RELEASED:{WORKER}')\n")
+            s.push("        return 0\n\n")
+            s.push("    print(f'REFUSED: unknown op {op}', file=sys.stderr)\n")
+            s.push("    return 10\n\n")
+            s.push("if __name__ == '__main__':\n")
+            s.push("    raise SystemExit(main())\n")
+            s
+        },
+    }
+}
+
+// ============================================================================
+// Child Process Execution & Filesystem Crash Injection Helpers
+// ============================================================================
+
+priv fn build_child_env(overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    let raw_vars = std.sys.Env.vars_bytes()
+    for entry in raw_vars {
+        let k_opt: Option<str> = try {
+            .Some(entry.key.to_str()?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let v_opt: Option<str> = try {
+            .Some(entry.value.to_str()?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match (k_opt, v_opt) {
+            (.Some(k), .Some(v)) => {
+                if k.starts_with("BSYNTH_") || k.starts_with("BLOOD_") || k == "PYTHONDONTWRITEBYTECODE" {
+                    continue
+                }
+                out.push("${k}=${v}")
+            },
+            _ => {},
+        }
+    }
+    out.push("PYTHONDONTWRITEBYTECODE=1")
+    for ov in overrides {
+        out.push(ov.clone())
+    }
+    out
+}
+
+priv struct StepExpandCtx {
+    op_template: str,
+    worker_name: str,
+    state_dir: str,
+    record_id: str,
+    now_ms: u64,
+    step_num: u64,
+}
+
+priv fn expand_op_argv(ctx: StepExpandCtx) -> Vec<str> {
+    let replaced = ctx.op_template
+        .replace("{worker}", ctx.worker_name)
+        .replace("{state_dir}", ctx.state_dir)
+        .replace("{workdir}", ctx.state_dir)
+        .replace("{record}", ctx.record_id)
+        .replace("{now_ms}", "${ctx.now_ms}")
+        .replace("{step}", "${ctx.step_num}")
+    let out = Vec.new<str>()
+    for tok in replaced.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_write_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv struct ProcRunResult {
+    exit_code: i64,
+    signaled: bool,
+    timed_out: bool,
+    spawn_error: Option<str>,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn run_target_process(
+    script_abs: str,
+    shim_path: Option<str>,
+    state_dir: str,
+    meta_dir: str,
+    op_argv: Vec<str>,
+    now_ms: u64,
+    step_num: u64,
+    worker_name: str,
+    record_id: str,
+    fault: str,
+    timeout_ms: u64,
+) -> ProcRunResult needs { std.sys.Env, std.sys.Process } {
+    let overrides: Vec<str> = [
+        "BSYNTH_WORKDIR=${state_dir}",
+        "BSYNTH_STATE_DIR=${state_dir}",
+        "BSYNTH_META_DIR=${meta_dir}",
+        "BSYNTH_NOW_MS=${now_ms}",
+        "BSYNTH_STEP=${step_num}",
+        "BSYNTH_WORKER=${worker_name}",
+        "BSYNTH_RECORD_ID=${record_id}",
+        "BSYNTH_FAULT=${fault}",
+    ]
+    let child_env = build_child_env(overrides)
+
+    let (prog, argv) = match shim_path {
+        .Some(sp) => {
+            let a = Vec.new<str>()
+            a.push("-B")
+            a.push(sp.clone())
+            a.push(script_abs.clone())
+            for item in op_argv {
+                a.push(item.clone())
+            }
+            ("python3", a)
+        },
+        .None => {
+            if script_abs.ends_with(".py") {
+                let a = Vec.new<str>()
+                a.push("-B")
+                a.push(script_abs.clone())
+                for item in op_argv {
+                    a.push(item.clone())
+                }
+                ("python3", a)
+            } else {
+                let a = Vec.new<str>()
+                for item in op_argv {
+                    a.push(item.clone())
+                }
+                (script_abs.clone(), a)
+            }
+        },
+    }
+
+    let cmd = std.sys.Command {
+        program: prog,
+        args: argv,
+        cwd: state_dir.clone(),
+        env: .Some(child_env),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1000000u64,
+    }
+
+    try {
+        let out = std.sys.Process.run(cmd)?
+        ProcRunResult {
+            exit_code: 0i64,
+            signaled: false,
+            timed_out: out.timed_out,
+            spawn_error: .None,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let (code, sig) = match output.status {
+                .Code { code } => (code.to_i64(), false),
+                .Signal { number } => (128i64 + number.to_i64(), true),
+                .Unknown => (-1i64, false),
+            }
+            ProcRunResult {
+                exit_code: code,
+                signaled: sig,
+                timed_out: output.timed_out,
+                spawn_error: .None,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            }
+        },
+        std.sys.IoError { path, kind } => {
+            let is_to = kind == std.sys.IoKind.TimedOut
+            ProcRunResult {
+                exit_code: -1i64,
+                signaled: false,
+                timed_out: is_to,
+                spawn_error: .Some("io error (${kind.message()}) running '${path}'"),
+                stdout: "",
+                stderr: "",
+            }
+        },
+    }
+}
+
+/// Apply a deterministic real-filesystem crash based on the shim's POSIX I/O journal (`io_events.log`).
+/// - `TruncateDirect`: truncates live files whose latest write was `DIRECT` (non-atomic).
+///   Files written via `ATOMIC` or `DURABLE` (`os.replace`) are immune!
+/// - `DropUnflushed`: reverts any file whose latest state is not `DURABLE` (`fsync` + `os.replace`)
+///   back to its last durable snapshot in `<meta_dir>/durable/` (or unlinks it if never synced).
+priv fn apply_storage_crash(
+    state_dir: str,
+    meta_dir: str,
+    mode: CrashMode,
+) -> u64 needs { std.sys.Fs } {
+    let log_path = std.path.join(meta_dir, "io_events.log")
+    let raw = try {
+        std.sys.Fs.read_text(log_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return 0u64
+        },
+    }
+
+    // Track latest durability tag per relative file path.
+    let latest = Map.new<str, str>()
+    for line in raw.lines() {
+        let ln = line.trim()
+        if ln.is_empty() { continue }
+        let colon_opt: Option<u64> = try {
+            .Some(ln.find(":")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if colon_opt is .Some(pos) {
+            let kind = ln[0..pos].clone()
+            let rel = ln[(pos + 1u64)..ln.len()].clone()
+            latest.insert(move rel, move kind)
+        }
+    }
+
+    let affected: u64 = 0u64
+    let durable_root = std.path.join(meta_dir, "durable")
+    let keys = latest.keys_view()
+    for rel in keys {
+        let tag = latest.lookup(rel) ?? ""
+        let live_path = std.path.join(state_dir, rel)
+        let dur_path = std.path.join(durable_root, rel)
+
+        match mode {
+            .TruncateDirect => {
+                if tag == "DIRECT" {
+                    let bytes_opt: Option<Vec<u8>> = try {
+                        .Some(std.sys.Fs.read(live_path)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    if bytes_opt is .Some(data) {
+                        let n = data.len()
+                        let cut = if n > 1u64 { n / 2u64 } else { 0u64 }
+                        let torn = Vec.with_capacity<u8>(cut)
+                        for idx in 0..cut {
+                            torn.push(data[idx])
+                        }
+                        if try_write_bytes(live_path, torn) {
+                            affected = affected + 1u64
+                        }
+                    }
+                }
+            },
+            .DropUnflushed => {
+                if tag == "DIRECT" || tag == "ATOMIC" || tag == "UNLINK" {
+                    let dur_exists = try {
+                        std.sys.Fs.exists(dur_path)?
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if dur_exists {
+                        let dur_bytes_opt: Option<Vec<u8>> = try {
+                            .Some(std.sys.Fs.read(dur_path)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        if dur_bytes_opt is .Some(dur_bytes) {
+                            if try_write_bytes(live_path, dur_bytes) {
+                                affected = affected + 1u64
+                            }
+                        }
+                    } else {
+                        let live_exists = try {
+                            std.sys.Fs.exists(live_path)?
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if live_exists && try_remove_file(live_path) {
+                            affected = affected + 1u64
+                        }
+                    }
+                }
+            },
+        }
+    }
+    affected
+}
+
+// ============================================================================
+// Real Filesystem & Process Invariant Checkers
+// ============================================================================
+
+priv fn is_live_json_name(name: str) -> bool {
+    if name.starts_with(".") || name.contains(".tmp") || name.ends_with(".part") || name.ends_with(".partial") {
+        return false
+    }
+    name.ends_with(".json")
+}
+
+priv fn collect_json_files(dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return
+        },
+    }
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "__pycache__" {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        match e.kind {
+            .Dir => collect_json_files(full, rel, mut out),
+            .File => {
+                if is_live_json_name(e.name) {
+                    out.push(rel)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn snippet(s: str, max_len: u64) -> str {
+    let cleaned = s.replace("\n", " ").replace("\r", " ").trim()
+    if cleaned.len() <= max_len {
+        return cleaned
+    }
+    let cut = cleaned.floor_char_boundary(max_len)
+    "${cleaned[0..cut]}..."
+}
+
+priv fn check_no_corrupt_json(
+    state_dir: str,
+    json_rels: Vec<str>,
+    step_idx: u64,
+    clock_ms: u64,
+) -> Option<TargetViolation> needs { std.sys.Fs } {
+    for rel in json_rels {
+        let full = std.path.join(state_dir, rel)
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.Malformed { .. } => {
+                return .Some(TargetViolation {
+                    invariant: .NoCorruptJson,
+                    step_index: step_idx,
+                    clock_ms,
+                    detail: "file '${rel}' contains invalid UTF-8 after chaos step",
+                })
+            },
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(raw) = text_opt else { continue }
+        if raw.trim().is_empty() {
+            return .Some(TargetViolation {
+                invariant: .NoCorruptJson,
+                step_index: step_idx,
+                clock_ms,
+                detail: "file '${rel}' is empty (0-byte truncated JSON)",
+            })
+        }
+        let valid = try {
+            let _ = std.json.format_pretty(raw)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !valid {
+            let snip = snippet(raw, 64u64)
+            return .Some(TargetViolation {
+                invariant: .NoCorruptJson,
+                step_index: step_idx,
+                clock_ms,
+                detail: "corrupted/truncated JSON in '${rel}': '${snip}'",
+            })
+        }
+    }
+    .None
+}
+
+priv fn check_single_owner(
+    state_dir: str,
+    json_rels: Vec<str>,
+    step_idx: u64,
+    step_num: u64,
+    clock_ms: u64,
+) -> Option<TargetViolation> needs { std.sys.Fs } {
+    let lock_owner: Option<str> = .None
+    let lock_expires: u64 = 0u64
+    let lock_has_expires = false
+    let lock_fence: u64 = 0u64
+    let lock_has_fence = false
+    let active_lock_owners = Vec.new<str>()
+
+    for rel in json_rels {
+        let full = std.path.join(state_dir, rel)
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        let .Some(raw) = raw_opt else { continue }
+        let cur = std.json.Cursor.new(raw)
+        let is_obj = try {
+            cur.kind()? == std.json.Kind.Object
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !is_obj { continue }
+
+        // 1. Explicit dual_owner / stale_write boolean flags.
+        let dual_flag = try { cur.opt_bool("dual_owner")? } catch { std.json.Bad { .. } => .None }
+        if dual_flag == .Some(true) {
+            return .Some(TargetViolation {
+                invariant: .SingleOwner,
+                step_index: step_idx,
+                clock_ms,
+                detail: "'${rel}' recorded dual_owner=true",
+            })
+        }
+        let stale_flag = try { cur.opt_bool("stale_write")? } catch { std.json.Bad { .. } => .None }
+        if stale_flag == .Some(true) {
+            return .Some(TargetViolation {
+                invariant: .SingleOwner,
+                step_index: step_idx,
+                clock_ms,
+                detail: "'${rel}' recorded stale_write=true",
+            })
+        }
+
+        // 2. active_owners array with > 1 simultaneous owners.
+        let owners_arr_opt: Option<std.json.Cursor> = try {
+            cur.opt_field("active_owners")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if owners_arr_opt is .Some(arr) {
+            let is_arr = try { arr.kind()? == std.json.Kind.Array } catch { std.json.Bad { .. } => false }
+            if is_arr {
+                let count: u64 = 0u64
+                let iter = arr
+                while true {
+                    let next_opt: Option<std.json.Cursor> = try {
+                        iter.next_elem()?
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if next_opt is .None { break }
+                    count = count + 1u64
+                }
+                if count > 1u64 {
+                    return .Some(TargetViolation {
+                        invariant: .SingleOwner,
+                        step_index: step_idx,
+                        clock_ms,
+                        detail: "'${rel}' reports ${count} simultaneous active_owners",
+                    })
+                }
+            }
+        }
+
+        // 3. Track active lock.json / lock*.json lease metadata.
+        if rel == "lock.json" || rel.ends_with("/lock.json") || rel.starts_with("lock.") {
+            let owner_opt = try { cur.opt_str("owner")? } catch { std.json.Bad { .. } => .None }
+            let exp_opt = try { cur.opt_u64("expires_ms")? } catch { std.json.Bad { .. } => .None }
+            let fence_opt = try { cur.opt_u64("fence")? } catch { std.json.Bad { .. } => .None }
+            if owner_opt is .Some(o) {
+                if !o.is_empty() {
+                    let active = match exp_opt {
+                        .Some(exp) => clock_ms < exp,
+                        .None => true,
+                    }
+                    if active {
+                        if !active_lock_owners.contains(o) {
+                            active_lock_owners.push(o.clone())
+                        }
+                        if rel == "lock.json" || lock_owner is .None {
+                            lock_owner = .Some(o.clone())
+                            if exp_opt is .Some(exp) {
+                                lock_expires = exp
+                                lock_has_expires = true
+                            }
+                            if fence_opt is .Some(f) {
+                                lock_fence = f
+                                lock_has_fence = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if active_lock_owners.len() > 1u64 {
+        let joined = std.text.join(active_lock_owners, ", ")
+        return .Some(TargetViolation {
+            invariant: .SingleOwner,
+            step_index: step_idx,
+            clock_ms,
+            detail: "multiple lock files claim concurrent active owners: ${joined}",
+        })
+    }
+
+    // 4. Cross-check lock.json active owner/fence against state.json / resource.json write attribution.
+    if lock_owner is .Some(active_owner) {
+        for rel in json_rels {
+            if rel == "lock.json" || rel.starts_with("worker_") {
+                continue
+            }
+            let full = std.path.join(state_dir, rel)
+            let raw_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(full)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None,
+            }
+            let .Some(raw) = raw_opt else { continue }
+            let cur = std.json.Cursor.new(raw)
+            let is_obj = try { cur.kind()? == std.json.Kind.Object } catch { std.json.Bad { .. } => false }
+            if !is_obj { continue }
+
+            let lw_opt = try { cur.opt_str("last_writer")? } catch { std.json.Bad { .. } => .None }
+            let lw_step_opt = try { cur.opt_u64("last_write_step")? } catch { std.json.Bad { .. } => .None }
+            let lw_fence_opt = try { cur.opt_u64("last_writer_fence")? } catch { std.json.Bad { .. } => .None }
+
+            match (lw_opt, lw_step_opt) {
+                (.Some(writer), .Some(wstep)) => {
+                    if wstep == step_num && !writer.is_empty() && writer != active_owner {
+                        let exp_note = if lock_has_expires { " (exp=${lock_expires}ms)" } else { "" }
+                        return .Some(TargetViolation {
+                            invariant: .SingleOwner,
+                            step_index: step_idx,
+                            clock_ms,
+                            detail: "stale writer '${writer}' mutated '${rel}' at step ${step_num} while '${active_owner}' holds active lease${exp_note}",
+                        })
+                    }
+                },
+                _ => {},
+            }
+            if lock_has_fence {
+                match (lw_fence_opt, lw_step_opt) {
+                    (.Some(wf), .Some(wstep)) => {
+                        if wstep == step_num && wf < lock_fence {
+                            return .Some(TargetViolation {
+                                invariant: .SingleOwner,
+                                step_index: step_idx,
+                                clock_ms,
+                                detail: "stale fence ${wf} mutated '${rel}' behind durable lock fence ${lock_fence}",
+                            })
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn extract_committed_ids(stdout: str, mut committed: Vec<str>) -> u64 {
+    let added: u64 = 0u64
+    for line in stdout.lines() {
+        let ln = line.trim()
+        if ln.starts_with("COMMITTED:") {
+            let id = ln[10..ln.len()].trim()
+            if !id.is_empty() && !committed.contains(id) {
+                committed.push(id.clone())
+                added = added + 1u64
+            }
+        }
+    }
+    // Also support structured JSON stdout with {"committed_id": "..."} or {"committed": "..."}.
+    let trimmed = stdout.trim()
+    if trimmed.starts_with("{") {
+        let cur = std.json.Cursor.new(trimmed)
+        let cid1 = try { cur.opt_str("committed_id")? } catch { std.json.Bad { .. } => .None }
+        if cid1 is .Some(id) {
+            if !id.is_empty() && !committed.contains(id) {
+                committed.push(id.clone())
+                added = added + 1u64
+            }
+        }
+        let cid2 = try { cur.opt_str("committed")? } catch { std.json.Bad { .. } => .None }
+        if cid2 is .Some(id) {
+            if !id.is_empty() && !committed.contains(id) {
+                committed.push(id.clone())
+                added = added + 1u64
+            }
+        }
+    }
+    added
+}
+
+priv fn check_no_lost_records(
+    state_dir: str,
+    json_rels: Vec<str>,
+    committed: Vec<str>,
+    step_idx: u64,
+    clock_ms: u64,
+) -> Option<TargetViolation> needs { std.sys.Fs } {
+    if committed.is_empty() {
+        return .None
+    }
+    // Read all valid JSON state files once.
+    let contents = Vec.new<str>()
+    for rel in json_rels {
+        let full = std.path.join(state_dir, rel)
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        if raw_opt is .Some(raw) {
+            let ok = try {
+                let _ = std.json.format_pretty(raw)?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if ok {
+                contents.push(raw)
+            }
+        }
+    }
+
+    for rec_id in committed {
+        let needle = "\"${rec_id}\""
+        let present = for body in contents {
+            if body.contains(needle) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !present {
+            return .Some(TargetViolation {
+                invariant: .NoLostRecords,
+                step_index: step_idx,
+                clock_ms,
+                detail: "acknowledged committed record '${rec_id}' disappeared from durable state",
+            })
+        }
+    }
+    .None
+}
+
+priv fn is_expected_refusal(res: ProcRunResult) -> bool {
+    if res.timed_out || res.signaled || res.spawn_error.is_some() {
+        return false
+    }
+    let has_crash_trace = res.stderr.contains("Traceback (most recent call last)")
+        || res.stderr.contains("blood trap:")
+        || res.stderr.contains("panic:")
+        || res.stderr.contains("JSONDecodeError")
+    if has_crash_trace {
+        return false
+    }
+    if res.exit_code >= 10i64 && res.exit_code <= 19i64 {
+        return true
+    }
+    if res.exit_code == 1i64 {
+        let msg = "${res.stderr}\n${res.stdout}"
+        if msg.contains("REFUSED:") || msg.contains("BUSY:") || msg.contains("LOCKED:") || msg.contains("STALE:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_clean_exit(
+    res: ProcRunResult,
+    injected_crash_fired: bool,
+    step_idx: u64,
+    clock_ms: u64,
+    op_label: str,
+) -> Option<TargetViolation> {
+    if res.spawn_error is .Some(err) {
+        return .Some(TargetViolation {
+            invariant: .CleanExitOrExpectedRefusal,
+            step_index: step_idx,
+            clock_ms,
+            detail: "${op_label} failed to execute: ${err}",
+        })
+    }
+    if res.timed_out {
+        return .Some(TargetViolation {
+            invariant: .CleanExitOrExpectedRefusal,
+            step_index: step_idx,
+            clock_ms,
+            detail: "${op_label} timed out under chaos schedule",
+        })
+    }
+    if injected_crash_fired && res.exit_code == 137i64 {
+        return .None
+    }
+    if res.exit_code == 0i64 {
+        return .None
+    }
+    if is_expected_refusal(res) {
+        return .None
+    }
+    let err_snip = snippet(res.stderr, 96u64)
+    .Some(TargetViolation {
+        invariant: .CleanExitOrExpectedRefusal,
+        step_index: step_idx,
+        clock_ms,
+        detail: "${op_label} exited unexpectedly with code ${res.exit_code}: '${err_snip}'",
+    })
+}
+
+// ============================================================================
+// Core Real-Target Trace Execution (Isolated TempDir + defer cleanup)
+// ============================================================================
+
+priv fn has_inv(invs: Vec<TargetInvariant>, want: TargetInvariant) -> bool {
+    invs.contains(want)
+}
+
+/// Execute a deterministic target chaos schedule inside a freshly created disposable `TempDir`
+/// (cleaned up unconditionally via `defer`), strictly read-only on any target repo.
+pub fn exec_target_trace(
+    cfg: TargetConfig,
+    schedule: Vec<TargetOp>,
+    record_trace: bool,
+) -> TargetExecResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let workdir = std.r#test.TempDir.with_prefix("bsynth-target-")?
+    defer std.r#test.TempDir.close_quiet(move workdir)
+
+    let state_dir = workdir.join("state")?
+    let meta_dir = workdir.join("meta")?
+    std.sys.Fs.make_dir_all(state_dir)?
+    std.sys.Fs.make_dir_all(meta_dir)?
+
+    // Resolve target script (demo materialized into meta_dir, or external script referenced read-only).
+    let script_abs = match cfg.demo {
+        .Some(d) => {
+            let p = std.path.join(meta_dir, "${d.name()}.py")
+            std.sys.write_text(p, demo_script_source(d))?
+            p
+        },
+        .None => std.sys.Fs.resolve(cfg.script_path)?,
+    }
+
+    let use_shim = cfg.use_python_shim && (cfg.demo.is_some() || script_abs.ends_with(".py"))
+    let shim_path: Option<str> = if use_shim {
+        let sp = std.path.join(meta_dir, "_bsynth_shim.py")
+        std.sys.write_text(sp, python_shim_source())?
+        .Some(sp)
+    } else {
+        .None
+    }
+
+    let crash_flag = std.path.join(meta_dir, "crashed.flag")
+    let clock = DetClock.new()
+    let committed = Vec.new<str>()
+    let spawns: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TargetTraceStep>(schedule.len())
+    } else {
+        Vec.new<TargetTraceStep>()
+    }
+
+    let n = schedule.len()
+    for step in 0..n {
+        let step_num = step + 1u64
+        let op = schedule[step]
+        let note = ""
+        let exit_code: i64 = 0i64
+        let found: Option<TargetViolation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace {
+                    note = "virtual clock -> ${clock.now()}ms (BSYNTH_NOW_MS)"
+                }
+            },
+            .Invoke { op_idx, worker } => {
+                let _ = try_remove_file(crash_flag)
+                let op_tpl = if op_idx < cfg.ops.len() { cfg.ops[op_idx].clone() } else { "" }
+                let wname = "w${worker}"
+                let rec_id = "rec-${step_num}"
+                let argv = expand_op_argv(StepExpandCtx {
+                    op_template: op_tpl,
+                    worker_name: wname.clone(),
+                    state_dir: state_dir.clone(),
+                    record_id: rec_id.clone(),
+                    now_ms: clock.now(),
+                    step_num,
+                })
+                spawns = spawns + 1u64
+                let res = run_target_process(
+                    script_abs,
+                    shim_path,
+                    state_dir,
+                    meta_dir,
+                    argv,
+                    clock.now(),
+                    step_num,
+                    wname,
+                    rec_id,
+                    "none",
+                    cfg.timeout_ms,
+                )
+                exit_code = res.exit_code
+
+                if res.exit_code == 0i64 {
+                    let newly = extract_committed_ids(res.stdout, mut committed)
+                    if record_trace {
+                        if newly > 0u64 {
+                            note = "exit=0 (committed ${rec_id})"
+                        } else {
+                            let out_s = snippet(res.stdout, 48u64)
+                            note = if out_s.is_empty() { "exit=0" } else { "exit=0 (${out_s})" }
+                        }
+                    }
+                } else if record_trace {
+                    let err_s = snippet(res.stderr, 48u64)
+                    note = if err_s.is_empty() { "exit=${res.exit_code}" } else { "exit=${res.exit_code} (${err_s})" }
+                }
+
+                // Check invariants in deterministic priority order.
+                let json_rels = Vec.new<str>()
+                collect_json_files(state_dir, "", mut json_rels)
+
+                if found is .None && has_inv(cfg.invariants, .NoCorruptJson) {
+                    found = check_no_corrupt_json(state_dir, json_rels, step, clock.now())
+                }
+                if found is .None && has_inv(cfg.invariants, .CleanExitOrExpectedRefusal) {
+                    found = check_clean_exit(res, false, step, clock.now(), describe_target_op(op, cfg.ops))
+                }
+                if found is .None && has_inv(cfg.invariants, .SingleOwner) {
+                    found = check_single_owner(state_dir, json_rels, step, step_num, clock.now())
+                }
+                if found is .None && has_inv(cfg.invariants, .NoLostRecords) {
+                    found = check_no_lost_records(state_dir, json_rels, committed, step, clock.now())
+                }
+            },
+            .InvokeCrash { op_idx, worker } => {
+                let _ = try_remove_file(crash_flag)
+                let op_tpl = if op_idx < cfg.ops.len() { cfg.ops[op_idx].clone() } else { "" }
+                let wname = "w${worker}"
+                let rec_id = "rec-${step_num}"
+                let argv = expand_op_argv(StepExpandCtx {
+                    op_template: op_tpl,
+                    worker_name: wname.clone(),
+                    state_dir: state_dir.clone(),
+                    record_id: rec_id.clone(),
+                    now_ms: clock.now(),
+                    step_num,
+                })
+                spawns = spawns + 1u64
+                let res = run_target_process(
+                    script_abs,
+                    shim_path,
+                    state_dir,
+                    meta_dir,
+                    argv,
+                    clock.now(),
+                    step_num,
+                    wname,
+                    rec_id,
+                    "crash_mid_write",
+                    cfg.timeout_ms,
+                )
+                exit_code = res.exit_code
+                let crash_fired = try {
+                    std.sys.Fs.exists(crash_flag)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if res.exit_code == 0i64 && !crash_fired {
+                    let _ = extract_committed_ids(res.stdout, mut committed)
+                }
+                if record_trace {
+                    if crash_fired {
+                        note = "injected crash_mid_write fired (exit=137)"
+                    } else {
+                        note = "no write intercepted (exit=${res.exit_code})"
+                    }
+                }
+
+                let json_rels = Vec.new<str>()
+                collect_json_files(state_dir, "", mut json_rels)
+
+                if found is .None && has_inv(cfg.invariants, .NoCorruptJson) {
+                    found = check_no_corrupt_json(state_dir, json_rels, step, clock.now())
+                }
+                if found is .None && has_inv(cfg.invariants, .CleanExitOrExpectedRefusal) {
+                    found = check_clean_exit(res, crash_fired, step, clock.now(), describe_target_op(op, cfg.ops))
+                }
+                if found is .None && has_inv(cfg.invariants, .SingleOwner) {
+                    found = check_single_owner(state_dir, json_rels, step, step_num, clock.now())
+                }
+                if found is .None && has_inv(cfg.invariants, .NoLostRecords) {
+                    found = check_no_lost_records(state_dir, json_rels, committed, step, clock.now())
+                }
+            },
+            .StorageCrash { mode } => {
+                let touched = apply_storage_crash(state_dir, meta_dir, mode)
+                if record_trace {
+                    note = "storage crash (${mode.label()}) affected ${touched} unflushed/direct file(s)"
+                }
+                let json_rels = Vec.new<str>()
+                collect_json_files(state_dir, "", mut json_rels)
+
+                if found is .None && has_inv(cfg.invariants, .NoCorruptJson) {
+                    found = check_no_corrupt_json(state_dir, json_rels, step, clock.now())
+                }
+                if found is .None && has_inv(cfg.invariants, .SingleOwner) {
+                    found = check_single_owner(state_dir, json_rels, step, step_num, clock.now())
+                }
+                if found is .None && has_inv(cfg.invariants, .NoLostRecords) {
+                    found = check_no_lost_records(state_dir, json_rels, committed, step, clock.now())
+                }
+            },
+        }
+
+        if record_trace {
+            let final_note = match found {
+                .Some(v) => "VIOLATION ${v.invariant.code()}: ${v.detail}",
+                .None => note,
+            }
+            trace.push(TargetTraceStep {
+                step: step_num,
+                clock_ms: clock.now(),
+                op: describe_target_op(op, cfg.ops),
+                exit_code,
+                note: final_note,
+            })
+        }
+
+        if found is .Some(v) {
+            return TargetExecResult {
+                violation: .Some(v),
+                steps_executed: step_num,
+                final_clock_ms: clock.now(),
+                committed_count: committed.len(),
+                process_spawns: spawns,
+                trace,
+            }
+        }
+    }
+
+    TargetExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        committed_count: committed.len(),
+        process_spawns: spawns,
+        trace,
+    }
+}
+
+// ============================================================================
+// Delta-Debugging Shrinker for Real Targets (reuses shrink.blood)
+// ============================================================================
+
+priv fn target_reproduces(
+    cfg: TargetConfig,
+    candidate: Vec<TargetOp>,
+    target_inv: TargetInvariant,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let res_opt: Option<TargetExecResult> = try {
+        .Some(exec_target_trace(cfg, candidate, false)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if res_opt is .Some(res) {
+        if res.violation is .Some(v) {
+            return v.invariant == target_inv
+        }
+    }
+    false
+}
+
+/// Deterministically delta-debug a real-target counterexample down to a minimal proof
+/// using `shrink.blood`'s generic `ddmin_reduce`, `tighten_u64_threshold`, and `ddmin_sweep_singles`.
+pub fn shrink_target_trace(
+    cfg: TargetConfig,
+    schedule: Vec<TargetOp>,
+    target_inv: TargetInvariant,
+) -> TargetShrinkResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let evals: u64 = 1u64
+
+    // 1. Prefix trim at the failing step.
+    let initial = exec_target_trace(cfg, schedule, false)?
+    let orig_steps = initial.steps_executed
+    let trimmed = if orig_steps < schedule.len() {
+        seq_only_range(schedule, 0u64, orig_steps)
+    } else {
+        schedule.clone()
+    }
+
+    // 2. Reuse shrink.blood's ddmin + pairwise removal.
+    let reduced = ddmin_reduce(trimmed, |cand| target_reproduces(cfg, cand, target_inv))
+    let best = reduced.items
+    evals = evals + reduced.evals
+
+    // 3. Coalesce adjacent Tick ops.
+    let coal_progress = true
+    while coal_progress && best.len() > 1u64 {
+        coal_progress = false
+        let len = best.len()
+        for i in 0..(len - 1u64) {
+            match (best[i], best[i + 1u64]) {
+                (.Tick { delta_ms: a }, .Tick { delta_ms: b }) => {
+                    let cand = seq_coalesce_pair(best, i, move TargetOp.Tick { delta_ms: a + b })
+                    evals = evals + 1u64
+                    if target_reproduces(cfg, cand, target_inv) {
+                        best = cand
+                        coal_progress = true
+                        break
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // 4. Binary-search tighten Tick jump durations via shrink.blood's `tighten_u64_threshold`.
+    for i in 0..best.len() {
+        if best[i] is .Tick { delta_ms } {
+            if delta_ms > 1u64 {
+                let snap = best.clone()
+                let (tight, used) = tighten_u64_threshold(delta_ms, |mid| {
+                    let cand = seq_replace_at(snap, i, move TargetOp.Tick { delta_ms: mid })
+                    target_reproduces(cfg, cand, target_inv)
+                })
+                evals = evals + used
+                if tight != delta_ms {
+                    best = seq_replace_at(best, i, move TargetOp.Tick { delta_ms: tight })
+                }
+            }
+        }
+    }
+
+    // 5. Final 1-element fixed-point sweep via shrink.blood's `ddmin_sweep_singles`.
+    let swept = ddmin_sweep_singles(best, |cand| target_reproduces(cfg, cand, target_inv))
+    best = swept.items
+    evals = evals + swept.evals
+
+    // 6. Re-execute final minimal proof with verbose step trace enabled.
+    let final_exec = exec_target_trace(cfg, best, true)?
+    TargetShrinkResult {
+        original_steps: orig_steps,
+        shrunk_ops: best,
+        shrink_evals: evals,
+        exec: final_exec,
+    }
+}
+
+// ============================================================================
+// Target Hunt, Replay, and Brief Builders
+// ============================================================================
+
+priv fn target_display_label(cfg: TargetConfig) -> str {
+    match cfg.demo {
+        .Some(d) => "demo:${d.name()}",
+        .None => cfg.script_path.clone(),
+    }
+}
+
+priv fn record_target_violation_count(
+    mut counts: Vec<TargetViolationCount>,
+    inv: TargetInvariant,
+    seed: u64,
+) {
+    let n = counts.len()
+    for i in 0..n {
+        if counts[i].invariant == inv {
+            counts[i].count = counts[i].count + 1u64
+            return
+        }
+    }
+    counts.push(TargetViolationCount { invariant: inv, count: 1u64, first_seed: seed })
+}
+
+pub fn hunt_target(cfg: TargetConfig) -> TargetHuntReport
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let timer = std.time.Timer.start()
+    let runs_executed: u64 = 0u64
+    let violations_found: u64 = 0u64
+    let total_commits: u64 = 0u64
+    let total_spawns: u64 = 0u64
+    let breakdown = Vec.new<TargetViolationCount>()
+    let first_seed: Option<u64> = .None
+    let first_inv: Option<TargetInvariant> = .None
+    let first_sched: Vec<TargetOp> = []
+
+    for i in 0..cfg.runs {
+        let seed = mix_seed(cfg.base_seed, i)
+        let sched = generate_target_schedule(cfg.ops.len(), cfg.workers, seed, cfg.max_steps)
+        let res = exec_target_trace(cfg, sched, false)?
+        runs_executed = runs_executed + 1u64
+        total_commits = total_commits + res.committed_count
+        total_spawns = total_spawns + res.process_spawns
+
+        if res.violation is .Some(v) {
+            violations_found = violations_found + 1u64
+            record_target_violation_count(mut breakdown, v.invariant, seed)
+            if first_seed is .None {
+                first_seed = .Some(seed)
+                first_inv = .Some(v.invariant)
+                first_sched = sched
+                if cfg.fail_fast {
+                    break
+                }
+            }
+        }
+    }
+
+    let elapsed_ns = timer.elapsed_ns()
+    let shrunk: Option<TargetShrinkResult> = match first_inv {
+        .Some(inv) => .Some(shrink_target_trace(cfg, first_sched, inv)?),
+        .None => .None,
+    }
+
+    TargetHuntReport {
+        target_label: target_display_label(cfg),
+        ops: cfg.ops.clone(),
+        invariants: cfg.invariants.clone(),
+        runs_requested: cfg.runs,
+        runs_executed,
+        max_steps: cfg.max_steps,
+        base_seed: cfg.base_seed,
+        elapsed_ns,
+        violations_found,
+        total_commits,
+        total_spawns,
+        violation_breakdown: breakdown,
+        first_failure_seed: first_seed,
+        shrunk,
+    }
+}
+
+pub fn replay_target(cfg: TargetConfig, seed: u64) -> TargetReplayReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let sched = generate_target_schedule(cfg.ops.len(), cfg.workers, seed, cfg.max_steps)
+    let res = exec_target_trace(cfg, sched, false)?
+    match res.violation {
+        .Some(v) => {
+            let shrunk = shrink_target_trace(cfg, sched, v.invariant)?
+            TargetReplayReport {
+                target_label: target_display_label(cfg),
+                ops: cfg.ops.clone(),
+                invariants: cfg.invariants.clone(),
+                seed,
+                max_steps: cfg.max_steps,
+                reproduced: true,
+                shrunk: .Some(shrunk),
+                clean_steps: 0u64,
+            }
+        },
+        .None => TargetReplayReport {
+            target_label: target_display_label(cfg),
+            ops: cfg.ops.clone(),
+            invariants: cfg.invariants.clone(),
+            seed,
+            max_steps: cfg.max_steps,
+            reproduced: false,
+            shrunk: .None,
+            clean_steps: res.steps_executed,
+        },
+    }
+}
+
+priv fn target_replay_cmd(
+    target_label: str,
+    ops: Vec<str>,
+    invs: Vec<TargetInvariant>,
+    seed: u64,
+    max_steps: u64,
+    brief_mode: bool,
+) -> str {
+    let hex = hex_u64(seed)
+    let ops_csv = std.text.join(ops, ",")
+    let inv_csv = join_invariants_csv(invs)
+    let flag = if brief_mode { "--brief" } else { "--replay" }
+    if target_label.starts_with("demo:") {
+        let dname = target_label[5..target_label.len()]
+        "bsynth target --demo ${dname} --ops \"${ops_csv}\" --invariants \"${inv_csv}\" --max-steps ${max_steps} --seed ${hex} ${flag}"
+    } else {
+        "bsynth target --script ${target_label} --ops \"${ops_csv}\" --invariants \"${inv_csv}\" --max-steps ${max_steps} --seed ${hex} ${flag}"
+    }
+}
+
+priv fn convert_target_trace(steps: Vec<TargetTraceStep>) -> Vec<TargetBriefStep> {
+    let out = Vec.with_capacity<TargetBriefStep>(steps.len())
+    for s in steps {
+        out.push(TargetBriefStep {
+            step: s.step,
+            clock_ms: s.clock_ms,
+            op: s.op.clone(),
+            exit_code: s.exit_code,
+            note: s.note.clone(),
+        })
+    }
+    out
+}
+
+pub fn build_target_brief(cfg: TargetConfig, seed: u64) -> Option<TargetFixBrief>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let rep = replay_target(cfg, seed)?
+    let .Some(sh) = rep.shrunk else { return .None }
+    let .Some(v) = sh.exec.violation else { return .None }
+    let inv_names = Vec.with_capacity<str>(rep.invariants.len())
+    for iv in rep.invariants {
+        inv_names.push(iv.name())
+    }
+    .Some(TargetFixBrief {
+        schema_version: "bsynth.target.brief.v1",
+        target: rep.target_label.clone(),
+        ops: rep.ops.clone(),
+        invariants: inv_names,
+        invariant: v.invariant.code(),
+        detail: v.detail.clone(),
+        seed: hex_u64(seed),
+        max_steps: rep.max_steps,
+        original_steps: sh.original_steps,
+        shrunk_steps: sh.shrunk_ops.len(),
+        shrink_evals: sh.shrink_evals,
+        replay_command: target_replay_cmd(rep.target_label, rep.ops, rep.invariants, seed, rep.max_steps, false),
+        fix_guidance: v.invariant.fix_guidance(),
+        recommended_worker: "gpt-6.3-astra (high)",
+        trace: convert_target_trace(sh.exec.trace),
+    })
+}
+
+// ============================================================================
+// Formatting (Text, Markdown Brief, JSON)
+// ============================================================================
+
+priv fn target_pretty_json(compact: str) -> str {
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_target_brief_json(b: TargetFixBrief) -> str {
+    target_pretty_json(std.json.encode(b))
+}
+
+pub fn format_target_brief_markdown(b: TargetFixBrief) -> str {
+    let ops_csv = std.text.join(b.ops, ",")
+    let inv_csv = std.text.join(b.invariants, ",")
+    let out = "# bsynth Real-Target Autonomous Fix Brief\n\n"
+    out.push("- **Target:** `${b.target}`\n")
+    out.push("- **Operations:** `${ops_csv}`\n")
+    out.push("- **Invariants Checked:** `${inv_csv}`\n")
+    out.push("- **Violated Invariant:** `${b.invariant}`\n")
+    out.push("- **Failure Detail:** ${b.detail}\n")
+    out.push("- **Deterministic Seed:** `${b.seed}`\n")
+    out.push("- **Counterexample Shrinking:** ${b.original_steps} steps -> **${b.shrunk_steps} minimal steps** (${b.shrink_evals} shrink evals)\n")
+    out.push("- **Recommended Fix Worker:** `${b.recommended_worker}`\n\n")
+    out.push("## Deterministic Replay\n\n```sh\n${b.replay_command}\n```\n\n")
+    out.push("## Minimal Counterexample Trace\n\n")
+    out.push("| Step | Clock (ms) | Operation | Exit | Observation |\n")
+    out.push("|---:|---:|---|---:|---|\n")
+    for t in b.trace {
+        out.push("| ${t.step} | ${t.clock_ms} | `${t.op}` | ${t.exit_code} | ${t.note} |\n")
+    }
+    out.push("\n## Recommended Fix Direction\n\n")
+    out.push("${b.fix_guidance}\n\n")
+    out.push("## Verification Checklist (Done When)\n\n")
+    out.push("1. Add a regression test executing the ${b.shrunk_steps}-step chaos sequence above and confirm it fails before the fix.\n")
+    out.push("2. Apply the minimal atomic/fencing fix to `${b.target}`.\n")
+    out.push("3. Confirm `${b.replay_command}` no longer violates `${b.invariant}`.\n")
+    out.push("4. Re-run `bsynth target` across `--runs 50` and prove `0` invariant violations.\n")
+    out
+}
+
+pub fn build_target_hunt_json(r: TargetHuntReport) -> TargetHuntJsonReport {
+    let breakdown = Vec.with_capacity<TargetViolationSummaryJson>(r.violation_breakdown.len())
+    for b in r.violation_breakdown {
+        breakdown.push(TargetViolationSummaryJson {
+            invariant: b.invariant.code(),
+            count: b.count,
+            first_seed: hex_u64(b.first_seed),
+        })
+    }
+    let inv_names = Vec.with_capacity<str>(r.invariants.len())
+    for iv in r.invariants {
+        inv_names.push(iv.name())
+    }
+    let elapsed_ms = r.elapsed_ns.to_f64() / 1000000.0
+    match (r.first_failure_seed, r.shrunk) {
+        (.Some(seed), .Some(sh)) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.invariant.code(), v.detail.clone()),
+                .None => ("", ""),
+            }
+            TargetHuntJsonReport {
+                target: r.target_label.clone(),
+                status: "VIOLATION_FOUND",
+                ops: r.ops.clone(),
+                invariants: inv_names,
+                runs_requested: r.runs_requested,
+                runs_executed: r.runs_executed,
+                max_steps: r.max_steps,
+                base_seed: hex_u64(r.base_seed),
+                elapsed_ms,
+                violations_found: r.violations_found,
+                total_commits: r.total_commits,
+                total_spawns: r.total_spawns,
+                violation_breakdown: breakdown,
+                first_failure_seed: hex_u64(seed),
+                invariant: inv,
+                detail: det,
+                original_steps: sh.original_steps,
+                shrunk_steps: sh.shrunk_ops.len(),
+                shrink_evals: sh.shrink_evals,
+                replay_command: target_replay_cmd(r.target_label, r.ops, r.invariants, seed, r.max_steps, false),
+                brief_command: target_replay_cmd(r.target_label, r.ops, r.invariants, seed, r.max_steps, true),
+                trace: convert_target_trace(sh.exec.trace),
+            }
+        },
+        _ => TargetHuntJsonReport {
+            target: r.target_label.clone(),
+            status: "PASS",
+            ops: r.ops.clone(),
+            invariants: inv_names,
+            runs_requested: r.runs_requested,
+            runs_executed: r.runs_executed,
+            max_steps: r.max_steps,
+            base_seed: hex_u64(r.base_seed),
+            elapsed_ms,
+            violations_found: 0u64,
+            total_commits: r.total_commits,
+            total_spawns: r.total_spawns,
+            violation_breakdown: breakdown,
+            first_failure_seed: "",
+            invariant: "",
+            detail: "",
+            original_steps: 0u64,
+            shrunk_steps: 0u64,
+            shrink_evals: 0u64,
+            replay_command: "",
+            brief_command: "",
+            trace: [],
+        },
+    }
+}
+
+pub fn format_target_hunt_json(r: TargetHuntReport) -> str {
+    target_pretty_json(std.json.encode(build_target_hunt_json(r)))
+}
+
+pub fn format_target_hunt_text(r: TargetHuntReport) -> str {
+    let elapsed_ms_int = r.elapsed_ns / 1000000u64
+    let elapsed_frac = (r.elapsed_ns % 1000000u64) / 10000u64
+    let elapsed_frac_str = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
+    let base_hex = hex_u64(r.base_seed)
+    let ops_csv = std.text.join(r.ops, ",")
+    let inv_csv = join_invariants_csv(r.invariants)
+
+    let out = "bsynth target | target=${r.target_label} | runs=${r.runs_executed}/${r.runs_requested} | max_steps=${r.max_steps} | seed=${base_hex}\n"
+    out.push("config        | ops=${ops_csv} | invariants=${inv_csv}\n")
+    out.push("execution     | ${elapsed_ms_int}.${elapsed_frac_str} ms | spawns=${r.total_spawns} | commits=${r.total_commits}\n")
+
+    match (r.first_failure_seed, r.shrunk) {
+        (.Some(seed), .Some(sh)) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.invariant.code(), v.detail.clone()),
+                .None => ("UNKNOWN", ""),
+            }
+            let seed_hex = hex_u64(seed)
+            out.push("result        | VIOLATION_FOUND (${r.violations_found}/${r.runs_executed} failing timelines)\n")
+            out.push("invariant     | ${inv}: ${det}\n")
+            out.push("shrunk        | ${sh.original_steps} -> ${sh.shrunk_ops.len()} steps (${sh.shrink_evals} evals)\n")
+            if r.violation_breakdown.len() > 1u64 {
+                out.push("breakdown     |")
+                for b in r.violation_breakdown {
+                    let bcode = b.invariant.code()
+                    let bseed = hex_u64(b.first_seed)
+                    out.push(" ${bcode}=${b.count} (seed=${bseed});")
+                }
+                out.push("\n")
+            }
+            out.push("\nMinimal Counterexample (seed=${seed_hex}):\n")
+            for t in sh.exec.trace {
+                out.push("  ${t.step}. [t=${t.clock_ms}ms] ${t.op} (exit=${t.exit_code})  // ${t.note}\n")
+            }
+            let rcmd = target_replay_cmd(r.target_label, r.ops, r.invariants, seed, r.max_steps, false)
+            let bcmd = target_replay_cmd(r.target_label, r.ops, r.invariants, seed, r.max_steps, true)
+            out.push("\nReplay : ${rcmd}\n")
+            out.push("Brief  : ${bcmd}\n")
+        },
+        _ => {
+            out.push("result        | PASS (0 violations across ${r.runs_executed} isolated real-target chaos timelines)\n")
+        },
+    }
+    out
+}
+
+pub fn build_target_replay_json(r: TargetReplayReport) -> TargetReplayJsonReport {
+    match r.shrunk {
+        .Some(sh) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.invariant.code(), v.detail.clone()),
+                .None => ("", ""),
+            }
+            TargetReplayJsonReport {
+                target: r.target_label.clone(),
+                seed: hex_u64(r.seed),
+                max_steps: r.max_steps,
+                reproduced: true,
+                invariant: inv,
+                detail: det,
+                original_steps: sh.original_steps,
+                shrunk_steps: sh.shrunk_ops.len(),
+                shrink_evals: sh.shrink_evals,
+                trace: convert_target_trace(sh.exec.trace),
+            }
+        },
+        .None => TargetReplayJsonReport {
+            target: r.target_label.clone(),
+            seed: hex_u64(r.seed),
+            max_steps: r.max_steps,
+            reproduced: false,
+            invariant: "",
+            detail: "",
+            original_steps: r.clean_steps,
+            shrunk_steps: 0u64,
+            shrink_evals: 0u64,
+            trace: [],
+        },
+    }
+}
+
+pub fn format_target_replay_json(r: TargetReplayReport) -> str {
+    target_pretty_json(std.json.encode(build_target_replay_json(r)))
+}
+
+pub fn format_target_replay_text(r: TargetReplayReport) -> str {
+    let seed_hex = hex_u64(r.seed)
+    let out = "bsynth target replay | target=${r.target_label} | seed=${seed_hex} | max_steps=${r.max_steps}\n"
+    match r.shrunk {
+        .Some(sh) => {
+            let (inv, det) = match sh.exec.violation {
+                .Some(v) => (v.invariant.code(), v.detail.clone()),
+                .None => ("UNKNOWN", ""),
+            }
+            out.push("status               | REPRODUCED (${inv})\n")
+            out.push("detail               | ${det}\n")
+            out.push("shrunk               | ${sh.original_steps} -> ${sh.shrunk_ops.len()} steps (${sh.shrink_evals} evals)\n\n")
+            for t in sh.exec.trace {
+                out.push("  ${t.step}. [t=${t.clock_ms}ms] ${t.op} (exit=${t.exit_code})  // ${t.note}\n")
+            }
+        },
+        .None => {
+            out.push("status               | CLEAN (0 violations in ${r.clean_steps} steps)\n")
+        },
+    }
+    out
+}
