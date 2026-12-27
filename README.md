@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bsynth" height="56">
 </picture>
 
-bsynth finds crash, race, SQLite durability, and timing bugs in locks, handoffs, queues, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.go`/`.rs`/`.blood`) in sub-second time with SARIF 2.1.0 + shrunk proofs, guards PR diffs in `<15 ms`, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
+bsynth finds crash, race, SQLite durability, deploy-workflow, async UI, and Bicep state-loss bugs in locks, handoffs, queues, infrastructure, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.vue`/`.bicep`/`.github/workflows/*.yml`/`.go`/`.rs`/`.blood`) in sub-second time with SARIF 2.1.0 + shrunk proofs, guards PR diffs in `<15 ms`, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
 
 ## From failing run to proof
 
@@ -16,7 +16,7 @@ The seven kinds of failure found in 10,000 timelines of the core broken models, 
 </picture>
 <!-- end picture -->
 
-Each proof came out identical in 100 replays. All five hardened reference models (`lock-lease`, `lane-handoff`, `queue-worker`, `toctou-race`, `sqlite-wal`) survive 100,000 chaos timelines each with 0 violations (`210k–1.49M` timelines/sec in `~2.1 MiB` RAM).
+Each proof came out identical in 100 replays. All eight hardened reference models (`lock-lease`, `lane-handoff`, `queue-worker`, `toctou-race`, `sqlite-wal`, `workflow-deploy`, `vue-async`, `bicep-deploy`) survive 100,000 chaos timelines each with 0 violations (`210k–2.41M` timelines/sec in `~2.1 MiB` RAM).
 
 This is the whole proof for two owners of one lock:
 
@@ -31,7 +31,7 @@ Worker 2's lease runs out, worker 0 takes the lock, and worker 2 writes anyway.
 
 ## Mega-OSS stress benchmark (`bsynth scan --prove --json`)
 
-Read-only parallel scanning (`PoolTasks`) across 6 hazard classes (`LEASE_WITHOUT_FENCING`, `NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `TOCTOU_CHECK_THEN_ACT`, `SQLITE_UNSAFE_TX`) and 5 languages (Python, TypeScript/JS, Go, Rust, Blood) with shrunk `<= 4`-step `CrashFs`/`DetClock` proofs attached (plus GitHub Code Scanning `--sarif` 2.1.0 output):
+Read-only parallel scanning (`PoolTasks`) across 9 hazard classes (`LEASE_WITHOUT_FENCING`, `NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `TOCTOU_CHECK_THEN_ACT`, `SQLITE_UNSAFE_TX`, `WORKFLOW_CONCURRENCY_RACE`, `VUE_ASYNC_RACE`, `BICEP_STATE_HAZARD`) and 8 ecosystems (Python, TypeScript/JS, Vue SFC, GitHub Actions, Azure Bicep, Go, Rust, Blood) with shrunk `<= 4`-step `CrashFs`/`DetClock` proofs attached (plus GitHub Code Scanning `--sarif` 2.1.0 output):
 
 | Repository | Prod Files | LOC Scanned | Wall Time | Peak RSS | Verified Findings |
 |---|---:|---:|---:|---:|---|
@@ -44,7 +44,7 @@ Read-only parallel scanning (`PoolTasks`) across 6 hazard classes (`LEASE_WITHOU
 - **Offline stdio MCP (`bsynth mcp`):** zero-network JSON-RPC 2.0 server supporting both NDJSON and `Content-Length` framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `BSYNTH_OFF=1` fail-open kill switch, `-32700` malformed-JSON recovery, secret-file fencing, and 4 surgical tools (`bsynth_check_file` at **`0.35 ms`** live stdio p50, `bsynth_pr_check`, `bsynth_scan`, `bsynth_replay`).
 - **Overnight multi-fix `bsynth nightwatch --max-fixes N`:** clones each target into a disposable isolated worktree, dispatches a minimal proof packet (`gpt-6.3-astra (high)`), enforces a 3-part anti-BS proof gate + syntax check before emitting per-fix `fix-1/`, `fix-2/`, ... (`draft_pr.md` + `fix.patch`, never auto-pushed) plus morning `summary.md` and `summary.json` (`VERIFIED_PR_READY`, `REJECTED_FAKE_FIX`, `SKIPPED`).
 - **Verified live E2E (`VERIFIED_PR_READY`):** real Python `RENAME_WITHOUT_FSYNC` module hardened with `flush()` + `os.fsync(fd)` before `os.replace` + parent-dir `os.fsync`, passing **`50,000/50,000`** fresh chaos timelines in **413 ms** (`0` violations) and `37/37` real unit tests.
-- **Adversarial torture suite (`bsynth torture-check --all`):** **`10/10 PASS`** across 500k hardened chaos timelines, polyglot 6-class matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, and real subprocess target cleanup.
+- **Adversarial torture suite (`bsynth torture-check --all`):** **`10/10 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 9-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, and real subprocess target cleanup.
 
 ## Build
 
@@ -55,7 +55,7 @@ blood build --release -o bsynth    # needs Blood 0.0.23
 ## Use
 
 ```sh
-./bsynth models                                                       # list all 10 built-in models
+./bsynth models                                                       # list all 16 built-in models
 ./bsynth hunt     --model sqlite-wal-buggy                            # explore 10k timelines; exits 1 on violation
 ./bsynth replay   --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # reproduce the shrunk proof deterministically
 ./bsynth brief    --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # emit agent-ready fix packet

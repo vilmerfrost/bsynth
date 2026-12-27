@@ -9,6 +9,9 @@ pub enum HazardKind {
     LeaseWithoutFencing,
     ToctouCheckThenAct,
     SqliteUnsafeTx,
+    WorkflowConcurrencyRace,
+    VueAsyncRace,
+    BicepStateHazard,
 }
 
 pub fn HazardKind.all() -> Vec<HazardKind> {
@@ -19,6 +22,9 @@ pub fn HazardKind.all() -> Vec<HazardKind> {
         .RenameWithoutFsync,
         .ToctouCheckThenAct,
         .SqliteUnsafeTx,
+        .WorkflowConcurrencyRace,
+        .VueAsyncRace,
+        .BicepStateHazard,
     ]
 }
 
@@ -30,6 +36,9 @@ pub fn HazardKind.code(h: HazardKind) -> str {
         .LeaseWithoutFencing => "LEASE_WITHOUT_FENCING",
         .ToctouCheckThenAct => "TOCTOU_CHECK_THEN_ACT",
         .SqliteUnsafeTx => "SQLITE_UNSAFE_TX",
+        .WorkflowConcurrencyRace => "WORKFLOW_CONCURRENCY_RACE",
+        .VueAsyncRace => "VUE_ASYNC_RACE",
+        .BicepStateHazard => "BICEP_STATE_HAZARD",
     }
 }
 
@@ -40,6 +49,9 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     if code == "LEASE_WITHOUT_FENCING" { return .Some(.LeaseWithoutFencing) }
     if code == "TOCTOU_CHECK_THEN_ACT" { return .Some(.ToctouCheckThenAct) }
     if code == "SQLITE_UNSAFE_TX" { return .Some(.SqliteUnsafeTx) }
+    if code == "WORKFLOW_CONCURRENCY_RACE" { return .Some(.WorkflowConcurrencyRace) }
+    if code == "VUE_ASYNC_RACE" { return .Some(.VueAsyncRace) }
+    if code == "BICEP_STATE_HAZARD" { return .Some(.BicepStateHazard) }
     .None
 }
 
@@ -52,13 +64,23 @@ pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
         .LeaseWithoutFencing => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
         .ToctouCheckThenAct => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
         .SqliteUnsafeTx => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
+        .WorkflowConcurrencyRace => (.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x51a7000000000001u64),
+        .VueAsyncRace => (.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64),
+        .BicepStateHazard => (.BicepDeployBuggy, .BicepDeployFixed, 0x51a7000000000001u64),
     }
 }
 
 pub fn HazardKind.severity(h: HazardKind) -> str {
     match h {
         .LeaseWithoutFencing => "CRITICAL",
-        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync | .ToctouCheckThenAct | .SqliteUnsafeTx => "HIGH",
+        .NonAtomicStateWrite
+        | .UnlockedRmw
+        | .RenameWithoutFsync
+        | .ToctouCheckThenAct
+        | .SqliteUnsafeTx
+        | .WorkflowConcurrencyRace
+        | .VueAsyncRace
+        | .BicepStateHazard => "HIGH",
     }
 }
 
@@ -70,6 +92,9 @@ pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
         .RenameWithoutFsync => 3u64,
         .ToctouCheckThenAct => 4u64,
         .SqliteUnsafeTx => 5u64,
+        .WorkflowConcurrencyRace => 6u64,
+        .VueAsyncRace => 7u64,
+        .BicepStateHazard => 8u64,
     }
 }
 
@@ -81,6 +106,9 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .LeaseWithoutFencing => "TTL/stale-lease takeover without monotonic fencing token or epoch check (vulnerable to split-brain dual owners)",
         .ToctouCheckThenAct => "Check-then-act filesystem race (exists() followed by unprotected open/unlink/create without FileNotFoundError/ENOENT, O_EXCL, or lock)",
         .SqliteUnsafeTx => "Unsafe SQLite durability or WAL write transaction (PRAGMA synchronous=OFF left enabled, or deferred BEGIN / missing busy_timeout under WAL)",
+        .WorkflowConcurrencyRace => "GitHub Actions deploy/infra/migration workflow missing concurrency lock group or setting cancel-in-progress: true (vulnerable to colliding/torn deploys)",
+        .VueAsyncRace => "Vue async watch/watchEffect fetch without AbortController/sequence fencing or unguarded double-submit async mutation",
+        .BicepStateHazard => "Azure Bicep catastrophic state-loss or idempotency hazard (Complete mode wipe, disabled/missing soft-delete/purge-protection/backup, or non-idempotent deploymentScript)",
     }
 }
 
@@ -92,6 +120,9 @@ pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: 
         .LeaseWithoutFencing => "In ${file}:${line} (${func}), persist a strictly monotonic fencing token/epoch in the lease file, increment it on every reclaim, and reject any protected write or release whose token does not match the durable lease.",
         .ToctouCheckThenAct => "In ${file}:${line} (${func}), eliminate the racy exists()/Stat() pre-check; perform the operation directly and handle FileNotFoundError/ENOENT/ErrNotExist (or use missing_ok=True / exist_ok=True / O_EXCL / create_new(true) / exclusive lock).",
         .SqliteUnsafeTx => "In ${file}:${line} (${func}), remove PRAGMA synchronous=OFF (use PRAGMA synchronous=NORMAL in WAL mode or FULL), set PRAGMA busy_timeout=5000 on connection setup, and start write transactions with BEGIN IMMEDIATE.",
+        .WorkflowConcurrencyRace => "In ${file}:${line} (${func}), add a `concurrency:` block with an environment-scoped `group:` and set `cancel-in-progress: false` so deploy/infra/migration runs serialize cleanly without aborting mid-apply.",
+        .VueAsyncRace => "In ${file}:${line} (${func}), cancel stale fetches with `AbortController` + `onCleanup(() => controller.abort())` (or fence commits with a monotonic `requestId`), and guard async submit handlers with `if (isSubmitting.value) return`.",
+        .BicepStateHazard => "In ${file}:${line} (${func}), use `mode: 'Incremental'`, enable soft-delete/purge-protection/backup durability policies on stateful Azure resources, and guard `deploymentScripts` with deterministic `forceUpdateTag`, `cleanupPreference: 'OnSuccess'`, and idempotent script logic.",
     }
 }
 
@@ -157,6 +188,9 @@ priv enum SourceLang {
     Blood,
     Go,
     Rust,
+    GhWorkflow,
+    Vue,
+    Bicep,
 }
 
 priv struct RawFinding {
@@ -298,7 +332,6 @@ priv fn is_test_dir_name(name: str) -> bool {
         || low == "scripts"
         || low == "script"
         || low == "buildscript"
-        || low == ".github"
         || low == ".vscode"
     {
         return true
@@ -372,6 +405,12 @@ priv fn is_ignored(rules: Vec<IgnoreRule>, rel_path: str, name: str, is_dir: boo
     ignored
 }
 
+priv fn is_gh_workflow_rel(rel_path: str) -> bool {
+    let low = to_ascii_lower(rel_path)
+    (low.starts_with(".github/workflows/") || low.contains("/.github/workflows/"))
+        && (low.ends_with(".yml") || low.ends_with(".yaml"))
+}
+
 priv fn detect_lang(name: str) -> Option<SourceLang> {
     if name.ends_with(".py") { return .Some(.Python) }
     if name.ends_with(".d.ts") { return .None }
@@ -379,7 +418,16 @@ priv fn detect_lang(name: str) -> Option<SourceLang> {
     if name.ends_with(".blood") { return .Some(.Blood) }
     if name.ends_with(".go") { return .Some(.Go) }
     if name.ends_with(".rs") { return .Some(.Rust) }
+    if name.ends_with(".vue") { return .Some(.Vue) }
+    if name.ends_with(".bicep") { return .Some(.Bicep) }
     .None
+}
+
+priv fn detect_lang_for_rel(rel_path: str, base: str) -> Option<SourceLang> {
+    if is_gh_workflow_rel(rel_path) {
+        return .Some(.GhWorkflow)
+    }
+    detect_lang(base)
 }
 
 priv const MAX_SCAN_DIR_DEPTH: u64 = 64u64
@@ -454,8 +502,13 @@ priv fn collect_repo_files(
     }
     for e in entries {
         let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        let in_dot_github_root = rel_prefix == ".github" || rel_prefix.ends_with("/.github")
         match e.kind {
             .Dir => {
+                if in_dot_github_root && e.name != "workflows" {
+                    skipped = skipped + 1u64
+                    continue
+                }
                 if is_always_skipped_dir(e.name) {
                     skipped = skipped + 1u64
                     continue
@@ -472,11 +525,15 @@ priv fn collect_repo_files(
                 collect_repo_files(full, rel, rules, include_tests, depth + 1u64, mut files, mut skipped)
             },
             .File => {
+                if in_dot_github_root {
+                    skipped = skipped + 1u64
+                    continue
+                }
                 if is_secret_file_name(e.name) {
                     skipped = skipped + 1u64
                     continue
                 }
-                if detect_lang(e.name).is_none() {
+                if detect_lang_for_rel(rel, e.name).is_none() {
                     continue
                 }
                 if !include_tests && is_test_file_name(e.name) {
@@ -632,12 +689,12 @@ priv fn strip_line_comment(line: str, lang: SourceLang) -> str {
         }
         if !in_sq && !in_dq {
             match lang {
-                .Python => {
+                .Python | .GhWorkflow => {
                     if b == 35u8 {
                         return line[0..i].clone()
                     }
                 },
-                .JsTs | .Blood | .Go | .Rust => {
+                .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep => {
                     if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
                         return line[0..i].clone()
                     }
@@ -793,7 +850,8 @@ priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
             }
             .None
         },
-        .JsTs => {
+        .GhWorkflow | .Bicep => .None,
+        .JsTs | .Vue => {
             if find_substr(trimmed, "function ") is .Some(pos) {
                 let nm = extract_ident_after(trimmed, pos + 9u64)
                 if !nm.is_empty() { return .Some(nm) }
@@ -996,8 +1054,8 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
         }
 
         let no_block = match lang {
-            .JsTs | .Blood | .Go | .Rust => strip_block_comments_line(raw_ln, mut in_block_comment),
-            .Python => raw_ln.clone(),
+            .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .Python | .GhWorkflow => raw_ln.clone(),
         }
         let code_raw = strip_line_comment(no_block, lang)
         let trimmed = code_raw.trim()
@@ -1371,7 +1429,7 @@ priv fn is_direct_write_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("json.dump(")
                 || is_python_open_write(code)
         },
-        .JsTs => is_js_node_fs_write(code),
+        .JsTs | .Vue => is_js_node_fs_write(code),
         .Blood => {
             let stripped = strip_string_literals(code)
             stripped.contains("write_direct(")
@@ -1394,6 +1452,7 @@ priv fn is_direct_write_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("std::fs::write(")
                 || stripped.contains("tokio::fs::write(")
         },
+        .GhWorkflow | .Bicep => false,
     }
 }
 
@@ -1487,7 +1546,7 @@ priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("os.rename(")
                 || is_single_arg_dot_replace(code)
         },
-        .JsTs => is_js_node_fs_rename(code),
+        .JsTs | .Vue => is_js_node_fs_rename(code),
         .Blood => {
             let stripped = strip_string_literals(code)
             stripped.contains("Fs.rename(")
@@ -1503,6 +1562,7 @@ priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("std::fs::rename(")
                 || stripped.contains("tokio::fs::rename(")
         },
+        .GhWorkflow | .Bicep => false,
     }
 }
 
@@ -1527,7 +1587,7 @@ priv fn extract_read_target(code: str, lang: SourceLang) -> Option<str> {
             }
             .None
         },
-        .JsTs => {
+        .JsTs | .Vue => {
             if find_substr(code, "readFileSync(") is .Some(pos) {
                 let arg = extract_first_arg_token(code, pos + 12u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
@@ -1573,6 +1633,7 @@ priv fn extract_read_target(code: str, lang: SourceLang) -> Option<str> {
             }
             .None
         },
+        .GhWorkflow | .Bicep => .None,
     }
 }
 
@@ -1856,7 +1917,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             .None
         },
-        .JsTs => {
+        .JsTs | .Vue => {
             if !(trim.starts_with("if ") || trim.starts_with("if(") || trim.starts_with("else if")) {
                 return .None
             }
@@ -1922,6 +1983,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             .None
         },
+        .GhWorkflow | .Bicep => .None,
     }
 }
 
@@ -1945,7 +2007,7 @@ priv fn is_py_fs_open_on_target(stripped: str, target: str) -> bool {
 priv fn act_is_wrapped_in_try_catch(lines: Vec<SourceLine>, act_idx: u64, lang: SourceLang) -> bool {
     let n = lines.len()
     match lang {
-        .JsTs => {
+        .JsTs | .Vue => {
             let saw_try = for i in 0..act_idx {
                 let s = strip_string_literals(lines[i].code).trim()
                 if s.starts_with("try") || s.contains(" try ") || s.contains("try{") {
@@ -2037,6 +2099,7 @@ priv fn act_is_wrapped_in_try_catch(lines: Vec<SourceLine>, act_idx: u64, lang: 
             }
             false
         },
+        .GhWorkflow | .Bicep => false,
     }
 }
 
@@ -2092,7 +2155,7 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
                     || stripped.contains("shutil.rmtree(")
             }
         },
-        .JsTs => {
+        .JsTs | .Vue => {
             if negated {
                 is_js_node_fs_write(code) || stripped.contains("mkdirSync(")
             } else {
@@ -2148,6 +2211,7 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
                     || stripped.contains("fs::rename(")
             }
         },
+        .GhWorkflow | .Bicep => false,
     }
 }
 
@@ -2762,6 +2826,726 @@ priv fn analyze_fn_block(
 }
 
 // ============================================================================
+// GitHub Actions Workflow Analyzer (.github/workflows/*.yml | *.yaml)
+// ============================================================================
+
+priv fn is_gh_deploy_mutation_line(code_lower: str) -> bool {
+    let trim = code_lower.trim()
+    if trim.starts_with("environment:") {
+        return true
+    }
+    if trim.contains("az deployment")
+        && !trim.contains("what-if")
+        && !trim.contains("validate")
+    {
+        return true
+    }
+    if trim.contains("azure/arm-deploy") && !trim.contains("validate") {
+        return true
+    }
+    has_any_marker(trim, [
+        "azure/webapps-deploy",
+        "azure/functions-action",
+        "azure/container-apps-deploy-action",
+        "azure/static-web-apps-deploy",
+        "terraform apply",
+        "tofu apply",
+        "pulumi up",
+        "kubectl apply",
+        "helm upgrade",
+        "helm install",
+        "prisma migrate deploy",
+        "alembic upgrade",
+        "flyway migrate",
+        "liquibase update",
+        "cdk deploy",
+        "aws deploy",
+        "sam deploy",
+        "serverless deploy",
+        "wrangler deploy",
+        "vercel --prod",
+        "flyctl deploy",
+        "gh release create",
+        "npm publish",
+        "cargo publish",
+        "twine upload",
+        "pypi-publish",
+    ])
+}
+
+priv fn is_gh_cancel_in_progress_true(code_lower: str) -> bool {
+    let trim = code_lower.trim()
+    if !trim.starts_with("cancel-in-progress:") {
+        return false
+    }
+    let rest = trim[19..trim.len()].trim()
+    rest == "true" || rest == "'true'" || rest == "\"true\""
+}
+
+priv fn is_shell_non_atomic_state_redirect(code_lower: str) -> bool {
+    // Detect direct single `>` redirect into a state/lock/config/json file (never `>>`, `2>`, `&>`, `/dev/null`, or `.tmp`).
+    if code_lower.contains(">>") || code_lower.contains("/dev/null") || is_temp_target(code_lower) {
+        return false
+    }
+    let .Some(pos) = find_substr(code_lower, "> ") else {
+        return false
+    }
+    if pos > 0u64 {
+        let prev = code_lower.byte(pos - 1u64)
+        // Skip `2> `, `1> `, `&> `, `-> `, `=> `
+        if prev == 50u8 || prev == 49u8 || prev == 38u8 || prev == 45u8 || prev == 61u8 || prev == 62u8 {
+            return false
+        }
+    }
+    let rhs = code_lower[(pos + 2u64)..code_lower.len()].trim()
+    has_any_marker(rhs, [".json", ".toml", ".lock", ".state", ".meta"]) && !is_temp_target(rhs)
+}
+
+priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFinding>) {
+    let has_concurrency = false
+    let cancel_true_line: Option<(u64, str)> = .None
+    let deploy_line: Option<(u64, str)> = .None
+    let saw_shell_non_atomic = false
+    let in_run_block = false
+    let run_indent: u64 = 0u64
+    let run_lines = Vec.new<(u64, str, str)>()
+
+    let line_no: u64 = 0u64
+    for raw_ln in raw_text.lines() {
+        line_no = line_no + 1u64
+        let code_raw = strip_line_comment(raw_ln, .GhWorkflow)
+        let trim = code_raw.trim()
+        if trim.is_empty() {
+            continue
+        }
+        let ind = indent_width(raw_ln)
+        let low = to_ascii_lower(trim)
+
+        if in_run_block && ind <= run_indent {
+            // Flush completed `run:` block checking for non-atomic redirects without `mv`.
+            if !saw_shell_non_atomic && !run_lines.is_empty() {
+                let has_mv = for (_, _, rlow) in run_lines {
+                    if rlow.contains("mv ") || rlow.contains("\tmv ") || rlow.starts_with("mv ") {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_mv {
+                    for (rln, rraw, rlow) in run_lines {
+                        if is_shell_non_atomic_state_redirect(rlow) {
+                            saw_shell_non_atomic = true
+                            out.push(RawFinding {
+                                kind: .NonAtomicStateWrite,
+                                file: rel_file.clone(),
+                                line: rln,
+                                function: "<workflow>",
+                                detail: "Inline workflow `run:` step directly overwrites state/config file with `>` without temp file + `mv`",
+                                snippet: redact_secret_snippet(rraw),
+                            })
+                            break
+                        }
+                    }
+                }
+            }
+            run_lines = Vec.new<(u64, str, str)>()
+            in_run_block = false
+        }
+
+        if low.starts_with("concurrency:") {
+            has_concurrency = true
+        }
+        if cancel_true_line.is_none() && is_gh_cancel_in_progress_true(low) {
+            cancel_true_line = .Some((line_no, raw_ln.trim()))
+        }
+        if deploy_line.is_none() && is_gh_deploy_mutation_line(low) {
+            deploy_line = .Some((line_no, raw_ln.trim()))
+        }
+
+        if low.starts_with("run:") || low.starts_with("- run:") {
+            let after_run = if find_substr(low, "run:") is .Some(rp) {
+                low[(rp + 4u64)..low.len()].trim()
+            } else {
+                ""
+            }
+            if after_run == "|" || after_run == "|-" || after_run == ">" || after_run == ">-" || after_run.is_empty() {
+                in_run_block = true
+                run_indent = ind
+                run_lines = Vec.new<(u64, str, str)>()
+            } else if !saw_shell_non_atomic && !after_run.contains("mv ") && is_shell_non_atomic_state_redirect(after_run) {
+                saw_shell_non_atomic = true
+                out.push(RawFinding {
+                    kind: .NonAtomicStateWrite,
+                    file: rel_file.clone(),
+                    line: line_no,
+                    function: "<workflow>",
+                    detail: "Inline workflow `run:` step directly overwrites state/config file with `>` without temp file + `mv`",
+                    snippet: redact_secret_snippet(raw_ln.trim()),
+                })
+            }
+        } else if in_run_block {
+            run_lines.push((line_no, raw_ln.trim(), low.clone()))
+        }
+    }
+
+    // Flush trailing `run:` block at EOF.
+    if in_run_block && !saw_shell_non_atomic && !run_lines.is_empty() {
+        let has_mv = for (_, _, rlow) in run_lines {
+            if rlow.contains("mv ") || rlow.contains("\tmv ") || rlow.starts_with("mv ") {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_mv {
+            for (rln, rraw, rlow) in run_lines {
+                if is_shell_non_atomic_state_redirect(rlow) {
+                    out.push(RawFinding {
+                        kind: .NonAtomicStateWrite,
+                        file: rel_file.clone(),
+                        line: rln,
+                        function: "<workflow>",
+                        detail: "Inline workflow `run:` step directly overwrites state/config file with `>` without temp file + `mv`",
+                        snippet: redact_secret_snippet(rraw),
+                    })
+                    break
+                }
+            }
+        }
+    }
+
+    if deploy_line is .Some((dline, draw)) {
+        if !has_concurrency {
+            out.push(RawFinding {
+                kind: .WorkflowConcurrencyRace,
+                file: rel_file.clone(),
+                line: dline,
+                function: "<workflow>",
+                detail: "Deploy/infra/migration workflow has no `concurrency:` lock group (parallel runs can collide and corrupt target state)",
+                snippet: redact_secret_snippet(draw),
+            })
+        }
+        if cancel_true_line is .Some((cline, craw)) {
+            out.push(RawFinding {
+                kind: .WorkflowConcurrencyRace,
+                file: rel_file.clone(),
+                line: cline,
+                function: "<workflow>",
+                detail: "`cancel-in-progress: true` on deploy/infra/migration workflow can abort mid-apply and leave torn/half-applied state (use `cancel-in-progress: false`)",
+                snippet: redact_secret_snippet(craw),
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Vue SFC Analyzer (.vue: <script> extraction + JS/TS checks + VUE_ASYNC_RACE)
+// ============================================================================
+
+priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
+    let out = ""
+    let in_script = false
+    let found_script = false
+    let first = true
+    for raw_ln in raw_text.lines() {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        let low = to_ascii_lower(raw_ln.trim())
+        if !in_script {
+            if low.starts_with("<script") && (low.len() == 7u64 || low.byte(7u64) == 32u8 || low.byte(7u64) == 62u8 || low.byte(7u64) == 9u8) {
+                found_script = true
+                if !low.contains("</script>") {
+                    in_script = true
+                }
+            }
+            // Keep empty line to preserve exact 1-based `.vue` line numbers!
+        } else {
+            if low.contains("</script>") {
+                in_script = false
+            } else {
+                out.push(raw_ln)
+            }
+        }
+    }
+    (out, found_script)
+}
+
+priv fn vue_block_has_watch_race_guard(block_lower: str) -> bool {
+    has_any_marker(block_lower, [
+        "abortcontroller",
+        ".abort(",
+        "signal",
+        "oncleanup",
+        "oninvalidate",
+        "requestid",
+        "reqid",
+        "fetchid",
+        "currentseq",
+        "latestseq",
+        "seq",
+        "nonce",
+        "cancelled",
+        "canceled",
+        "isstale",
+        "stale",
+        "isactive",
+        "generation",
+        "callid",
+        "runid",
+        "token",
+    ])
+}
+
+priv fn vue_is_submit_handler_name(fn_lower: str) -> bool {
+    has_any_marker(fn_lower, [
+        "submit",
+        "save",
+        "create",
+        "delete",
+        "remove",
+        "checkout",
+        "pay",
+        "purchase",
+        "publish",
+        "confirm",
+        "update",
+        "order",
+        "apply",
+    ])
+}
+
+priv fn vue_has_async_mutation_call(body_lower: str) -> bool {
+    if !body_lower.contains("await ") {
+        return false
+    }
+    has_any_marker(body_lower, [
+        "await fetch(",
+        "await $$fetch(",
+        "await axios.post(",
+        "await axios.put(",
+        "await axios.patch(",
+        "await axios.delete(",
+        "method: 'post'",
+        "method: \"post\"",
+        "method: 'put'",
+        "method: \"put\"",
+        "method: 'patch'",
+        "method: \"patch\"",
+        "method: 'delete'",
+        "method: \"delete\"",
+        "await api.",
+        "await mutate",
+        "await submit",
+        "await create",
+        "await save",
+        "await delete",
+    ])
+}
+
+priv fn vue_has_inflight_submit_guard(lines: Vec<SourceLine>, body_lower: str) -> bool {
+    if has_any_marker(body_lower, [
+        "abortcontroller",
+        "idempotency",
+        "debounce",
+        "throttle",
+        "singleflight",
+        "mutex",
+    ]) {
+        return true
+    }
+    for ln in lines {
+        let low = to_ascii_lower(ln.code)
+        if (low.starts_with("if ") || low.starts_with("if("))
+            && has_any_marker(low, [
+                "submitting",
+                "loading",
+                "saving",
+                "pending",
+                "inflight",
+                "in_flight",
+                "busy",
+                "locked",
+                "processing",
+                "running",
+            ])
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn analyze_vue_async_races(rel_file: str, masked_script: str, blocks: Vec<FnBlock>, mut out: Vec<RawFinding>) {
+    // Collect comment-stripped lines with exact 1-based `.vue` line numbers.
+    let slines = Vec.new<SourceLine>()
+    let in_block_comment = false
+    let line_no: u64 = 0u64
+    for raw_ln in masked_script.lines() {
+        line_no = line_no + 1u64
+        let no_blk = strip_block_comments_line(raw_ln, mut in_block_comment)
+        let code = strip_line_comment(no_blk, .JsTs).trim()
+        if !code.is_empty() {
+            slines.push(SourceLine {
+                line_no,
+                indent: indent_width(raw_ln),
+                code,
+                raw: raw_ln.trim(),
+            })
+        }
+    }
+
+    // 1. Async watch(...) / watchEffect(...) fetch race without AbortController / sequence fencing.
+    let n = slines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ln = slines[i]
+        let stripped = strip_string_literals(ln.code)
+        let is_watch_start = (stripped.contains("watch(") || stripped.contains("watchEffect("))
+            && !stripped.contains("watchDebounced(")
+            && !stripped.contains("watchThrottled(")
+        if is_watch_start {
+            let depth: i64 = 0i64
+            let body = ""
+            let j = i
+            while j < n && j < i + 60u64 {
+                let c = slines[j].code
+                body.push(c)
+                body.push("\n")
+                depth = depth + count_parens_outside_strings(c)
+                if depth <= 0i64 && j >= i {
+                    break
+                }
+                j = j + 1u64
+            }
+            let body_low = to_ascii_lower(body)
+            let is_async_cb = body_low.contains("async (") || body_low.contains("async(") || body_low.contains("async function")
+            let has_fetch = has_any_marker(body_low, [
+                "await fetch(",
+                "await $$fetch(",
+                "await axios",
+                "await usefetch(",
+                "await api.",
+                "await client.",
+                "await load",
+                "await get",
+            ])
+            let mutates_reactive = body_low.contains(".value =")
+                || body_low.contains(".value=")
+                || body_low.contains(".value.push(")
+                || body_low.contains(".value.splice(")
+                || body_low.contains("object.assign(")
+            if is_async_cb && has_fetch && mutates_reactive && !vue_block_has_watch_race_guard(body_low) {
+                out.push(RawFinding {
+                    kind: .VueAsyncRace,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: "watch",
+                    detail: "Async Vue watch/watchEffect fetches and mutates reactive state without AbortController, onCleanup, or sequence-token fencing (stale response can overwrite newer state)",
+                    snippet: redact_secret_snippet(ln.raw),
+                })
+            }
+            i = j + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+
+    // 2. Unguarded double-submit async mutation handlers.
+    for blk in blocks {
+        if blk.name == "<module>" || blk.name.is_empty() {
+            continue
+        }
+        let fn_low = to_ascii_lower(blk.name)
+        if !vue_is_submit_handler_name(fn_low) {
+            continue
+        }
+        let body = ""
+        for ln in blk.lines {
+            body.push(ln.code)
+            body.push("\n")
+        }
+        let body_low = to_ascii_lower(body)
+        let is_async_fn = body_low.contains("async function") || body_low.contains("= async") || body_low.contains("async (") || body_low.contains("async(")
+        if is_async_fn && vue_has_async_mutation_call(body_low) && !vue_has_inflight_submit_guard(blk.lines, body_low) {
+            let hdr_raw = if blk.lines.is_empty() { blk.name.clone() } else { blk.lines[0].raw.clone() }
+            out.push(RawFinding {
+                kind: .VueAsyncRace,
+                file: rel_file.clone(),
+                line: blk.header_line,
+                function: blk.name.clone(),
+                detail: "Async Vue submit/mutation handler `${blk.name}` lacks an in-flight guard (`if (isSubmitting.value) return`) or idempotency lock (vulnerable to double-submit mutations)",
+                snippet: redact_secret_snippet(hdr_raw),
+            })
+        }
+    }
+}
+
+priv fn analyze_vue_file(rel_file: str, raw_text: str, mut out: Vec<RawFinding>) {
+    let (masked, found_script) = extract_vue_script_masked(raw_text)
+    if !found_script {
+        return
+    }
+    let blocks = extract_fn_blocks(masked, .JsTs)
+    analyze_file_blocks(rel_file, .JsTs, masked, blocks, mut out)
+    analyze_vue_async_races(rel_file, masked, blocks, mut out)
+}
+
+// ============================================================================
+// Azure Bicep Analyzer (.bicep: catastrophic state-loss & idempotency hazards)
+// ============================================================================
+
+priv fn bicep_is_complete_mode_line(code_lower: str) -> bool {
+    let trim = code_lower.trim()
+    if !trim.starts_with("mode:") && !trim.contains(" mode:") {
+        return false
+    }
+    trim.contains("'complete'") || trim.contains("\"complete\"")
+}
+
+priv fn extract_bicep_quoted_type(line: str) -> str {
+    let n = line.len()
+    for i in 0..n {
+        if line.byte(i) == 39u8 {
+            let j = i + 1u64
+            while j < n && line.byte(j) != 39u8 {
+                j = j + 1u64
+            }
+            if j > i + 1u64 && j < n {
+                return line[(i + 1u64)..j].clone()
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn analyze_bicep_file(rel_file: str, raw_text: str, mut out: Vec<RawFinding>) {
+    let lines = Vec.new<SourceLine>()
+    let in_block_comment = false
+    let line_no: u64 = 0u64
+    let full_code = ""
+    for raw_ln in raw_text.lines() {
+        line_no = line_no + 1u64
+        let no_blk = strip_block_comments_line(raw_ln, mut in_block_comment)
+        let code = strip_line_comment(no_blk, .Bicep).trim()
+        if !code.is_empty() {
+            lines.push(SourceLine {
+                line_no,
+                indent: indent_width(raw_ln),
+                code: code.clone(),
+                raw: raw_ln.trim(),
+            })
+            full_code.push(code)
+            full_code.push("\n")
+        }
+    }
+    let file_low = to_ascii_lower(full_code)
+    let file_has_delete_lock = file_low.contains("microsoft.authorization/locks")
+        && (file_low.contains("'cannotdelete'") || file_low.contains("\"cannotdelete\"") || file_low.contains("'readonly'"))
+    let file_has_blob_services = file_low.contains("microsoft.storage/storageaccounts/blobservices")
+    let file_has_blob_soft_delete = file_has_blob_services
+        && file_low.contains("deleteretentionpolicy")
+        && file_low.contains("enabled: true")
+        && !file_low.contains("enabled: false")
+    let file_has_sql_backup_resource = file_low.contains("backupshorttermretentionpolicies")
+        || file_low.contains("backuplongtermretentionpolicies")
+
+    // 1. Destructive `mode: 'Complete'` deployment anywhere in template (inside resource, module, or top-level).
+    for cln in lines {
+        let clow = to_ascii_lower(cln.code)
+        if bicep_is_complete_mode_line(clow) {
+            out.push(RawFinding {
+                kind: .BicepStateHazard,
+                file: rel_file.clone(),
+                line: cln.line_no,
+                function: "<deployment>",
+                detail: "Destructive ARM deployment `mode: 'Complete'` wipes every existing resource in scope not declared in this template (use `mode: 'Incremental'`)",
+                snippet: redact_secret_snippet(cln.raw),
+            })
+        }
+    }
+
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ln = lines[i]
+        let low = to_ascii_lower(ln.code)
+
+        // 2. Resource blocks (`resource <sym> '<Type>@<ver>' = { ... }`, skipping `existing` read-only refs!).
+        if low.starts_with("resource ") && !low.contains(" existing") {
+            let res_sym = extract_ident_after(ln.code, 9u64)
+            let res_type_raw = extract_bicep_quoted_type(ln.code)
+            let res_type_low = to_ascii_lower(res_type_raw)
+
+            // Collect full `{ ... }` resource block body.
+            let depth: i64 = 0i64
+            let saw_open = false
+            let block_body = ""
+            let j = i
+            while j < n {
+                let c = lines[j].code
+                block_body.push(c)
+                block_body.push("\n")
+                let (d, op) = count_braces_outside_strings(c)
+                if op { saw_open = true }
+                depth = depth + d
+                if saw_open && depth <= 0i64 {
+                    break
+                }
+                j = j + 1u64
+            }
+            let body_low = to_ascii_lower(block_body)
+            let fn_label = if res_sym.is_empty() { "<resource>" } else { res_sym }
+
+            if res_type_low.starts_with("microsoft.keyvault/vaults@") {
+                if body_low.contains("enablesoftdelete: false") {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "Key Vault explicitly disables `enableSoftDelete` (unrecoverable secret/key loss on accidental delete)",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                } else if body_low.contains("enablepurgeprotection: false") || !body_low.contains("enablepurgeprotection: true") {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "Key Vault missing `enablePurgeProtection: true` (vulnerable to irreversible secret/key purge)",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                }
+            } else if res_type_low.starts_with("microsoft.storage/storageaccounts/blobservices@") {
+                let disables_retention = body_low.contains("enabled: false")
+                if disables_retention || !body_low.contains("deleteretentionpolicy") {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "Storage `blobServices` disables or omits `deleteRetentionPolicy` soft-delete durability",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                }
+            } else if res_type_low.starts_with("microsoft.storage/storageaccounts@") {
+                if !file_has_blob_soft_delete && !file_has_blob_services && !file_has_delete_lock {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "Stateful Storage Account has no `blobServices` `deleteRetentionPolicy` soft-delete or `CanNotDelete` lock",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                }
+            } else if res_type_low.starts_with("microsoft.sql/servers/databases@") {
+                let is_master = body_low.contains("name: 'master'") || body_low.contains("/master'")
+                if !is_master {
+                    let disables_backup = body_low.contains("retentiondays: 0") || body_low.contains("geobackupenabled: false")
+                    let has_durability = file_has_delete_lock
+                        || file_has_sql_backup_resource
+                        || has_any_marker(body_low, [
+                            "shorttermretentionpolicies",
+                            "longtermretentionpolicies",
+                            "backupshorttermretentionpolicies",
+                            "requestedbackupstorageredundancy",
+                            "zoneredundant: true",
+                        ])
+                    if disables_backup || !has_durability {
+                        out.push(RawFinding {
+                            kind: .BicepStateHazard,
+                            file: rel_file.clone(),
+                            line: ln.line_no,
+                            function: fn_label,
+                            detail: "Azure SQL database disables or omits backup retention/redundancy policy and `CanNotDelete` lock",
+                            snippet: redact_secret_snippet(ln.raw),
+                        })
+                    }
+                }
+            } else if res_type_low.starts_with("microsoft.sql/servers@") {
+                if body_low.contains("retentiondays: 0") || body_low.contains("geobackupenabled: false") {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "Azure SQL server explicitly disables backup retention/geo-backup durability",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                }
+            } else if res_type_low.starts_with("microsoft.documentdb/databaseaccounts@") {
+                let disables_backup = body_low.contains("backupretentionintervalinhours: 0")
+                if disables_backup || (!body_low.contains("backuppolicy") && !file_has_delete_lock) {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "Cosmos DB account disables or omits `backupPolicy` (`Continuous`/`Periodic`) and `CanNotDelete` lock",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                }
+            } else if res_type_low.starts_with("microsoft.resources/deploymentscripts@") {
+                let non_det_tag = body_low.contains("utcnow(") || body_low.contains("newguid(")
+                let has_idempotent_guard = has_any_marker(body_low, [
+                    "if not",
+                    "|| true",
+                    "exist",
+                    "upsert",
+                    "idempotent",
+                    "create-if-not-exists",
+                    "--only-show-errors",
+                ])
+                if non_det_tag && !has_idempotent_guard {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "`deploymentScripts` uses `utcNow()`/`newGuid()` `forceUpdateTag` without idempotent script guards (re-runs destructively on every deploy)",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                } else if !body_low.contains("forceupdatetag") || !body_low.contains("cleanuppreference") {
+                    out.push(RawFinding {
+                        kind: .BicepStateHazard,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_label,
+                        detail: "`deploymentScripts` missing deterministic `forceUpdateTag` or `cleanupPreference` (stale/leaked script state across redeploys)",
+                        snippet: redact_secret_snippet(ln.raw),
+                    })
+                }
+            }
+
+            i = j + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn analyze_source_file(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut raw_findings: Vec<RawFinding>,
+) {
+    match lang {
+        .GhWorkflow => analyze_gh_workflow(rel_file, raw_text, mut raw_findings),
+        .Vue => analyze_vue_file(rel_file, raw_text, mut raw_findings),
+        .Bicep => analyze_bicep_file(rel_file, raw_text, mut raw_findings),
+        .Python | .JsTs | .Blood | .Go | .Rust => {
+            let blocks = extract_fn_blocks(raw_text, lang)
+            analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
+        },
+    }
+}
+
+// ============================================================================
 // Auto-Chaos Prover (--prove): Targeted <=4-Step CrashFs + DetClock Proofs
 // ============================================================================
 
@@ -2877,6 +3661,10 @@ priv fn should_skip_selected_rel(rel: str, rules: Vec<IgnoreRule>, include_tests
     for i in 0..(n - 1u64) {
         let dir_name = parts[i]
         if dir_name.is_empty() { continue }
+        let prev_is_dot_github = prefix == ".github" || prefix.ends_with("/.github")
+        if prev_is_dot_github && dir_name != "workflows" {
+            return true
+        }
         prefix = if prefix.is_empty() { dir_name.clone() } else { "${prefix}/${dir_name}" }
         if is_always_skipped_dir(dir_name) {
             return true
@@ -2892,7 +3680,7 @@ priv fn should_skip_selected_rel(rel: str, rules: Vec<IgnoreRule>, include_tests
     if is_secret_file_name(base) {
         return true
     }
-    if detect_lang(base).is_none() {
+    if detect_lang_for_rel(rel, base).is_none() {
         return true
     }
     if !include_tests && is_test_file_name(base) {
@@ -2922,6 +3710,9 @@ priv fn finalize_scan_report(
     let c_lease: u64 = 0u64
     let c_toctou: u64 = 0u64
     let c_sqlite: u64 = 0u64
+    let c_workflow: u64 = 0u64
+    let c_vue: u64 = 0u64
+    let c_bicep: u64 = 0u64
     for rf in raw_findings {
         match rf.kind {
             .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
@@ -2930,6 +3721,9 @@ priv fn finalize_scan_report(
             .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
             .ToctouCheckThenAct => { c_toctou = c_toctou + 1u64 },
             .SqliteUnsafeTx => { c_sqlite = c_sqlite + 1u64 },
+            .WorkflowConcurrencyRace => { c_workflow = c_workflow + 1u64 },
+            .VueAsyncRace => { c_vue = c_vue + 1u64 },
+            .BicepStateHazard => { c_bicep = c_bicep + 1u64 },
         }
     }
 
@@ -2942,13 +3736,16 @@ priv fn finalize_scan_report(
         max_findings
     }
 
-    // Cache at most one shrunk proof template per HazardKind (6 total) to keep `--prove` <1 ms even on mega-repos.
+    // Cache at most one shrunk proof template per HazardKind (9 total) to keep `--prove` <1 ms even on mega-repos.
     let cache_lease: Option<HazardProof> = .None
     let cache_non_atomic: Option<HazardProof> = .None
     let cache_rmw: Option<HazardProof> = .None
     let cache_rename: Option<HazardProof> = .None
     let cache_toctou: Option<HazardProof> = .None
     let cache_sqlite: Option<HazardProof> = .None
+    let cache_workflow: Option<HazardProof> = .None
+    let cache_vue: Option<HazardProof> = .None
+    let cache_bicep: Option<HazardProof> = .None
 
     let findings = Vec.with_capacity<ScanFinding>(cap)
     for idx in 0..cap {
@@ -2956,56 +3753,65 @@ priv fn finalize_scan_report(
         let proof_opt: Option<HazardProof> = if prove {
             let tpl = match rf.kind {
                 .LeaseWithoutFencing => {
-                    if cache_lease is .Some(p) {
-                        p
-                    } else {
+                    if cache_lease is .Some(p) { p } else {
                         let p = prove_hazard_template(.LeaseWithoutFencing)
                         cache_lease = .Some(p.clone())
                         p
                     }
                 },
                 .NonAtomicStateWrite => {
-                    if cache_non_atomic is .Some(p) {
-                        p
-                    } else {
+                    if cache_non_atomic is .Some(p) { p } else {
                         let p = prove_hazard_template(.NonAtomicStateWrite)
                         cache_non_atomic = .Some(p.clone())
                         p
                     }
                 },
                 .UnlockedRmw => {
-                    if cache_rmw is .Some(p) {
-                        p
-                    } else {
+                    if cache_rmw is .Some(p) { p } else {
                         let p = prove_hazard_template(.UnlockedRmw)
                         cache_rmw = .Some(p.clone())
                         p
                     }
                 },
                 .RenameWithoutFsync => {
-                    if cache_rename is .Some(p) {
-                        p
-                    } else {
+                    if cache_rename is .Some(p) { p } else {
                         let p = prove_hazard_template(.RenameWithoutFsync)
                         cache_rename = .Some(p.clone())
                         p
                     }
                 },
                 .ToctouCheckThenAct => {
-                    if cache_toctou is .Some(p) {
-                        p
-                    } else {
+                    if cache_toctou is .Some(p) { p } else {
                         let p = prove_hazard_template(.ToctouCheckThenAct)
                         cache_toctou = .Some(p.clone())
                         p
                     }
                 },
                 .SqliteUnsafeTx => {
-                    if cache_sqlite is .Some(p) {
-                        p
-                    } else {
+                    if cache_sqlite is .Some(p) { p } else {
                         let p = prove_hazard_template(.SqliteUnsafeTx)
                         cache_sqlite = .Some(p.clone())
+                        p
+                    }
+                },
+                .WorkflowConcurrencyRace => {
+                    if cache_workflow is .Some(p) { p } else {
+                        let p = prove_hazard_template(.WorkflowConcurrencyRace)
+                        cache_workflow = .Some(p.clone())
+                        p
+                    }
+                },
+                .VueAsyncRace => {
+                    if cache_vue is .Some(p) { p } else {
+                        let p = prove_hazard_template(.VueAsyncRace)
+                        cache_vue = .Some(p.clone())
+                        p
+                    }
+                },
+                .BicepStateHazard => {
+                    if cache_bicep is .Some(p) { p } else {
+                        let p = prove_hazard_template(.BicepStateHazard)
+                        cache_bicep = .Some(p.clone())
                         p
                     }
                 },
@@ -3033,6 +3839,9 @@ priv fn finalize_scan_report(
         HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
         HazardClassCount { hazard: HazardKind.ToctouCheckThenAct.code(), count: c_toctou },
         HazardClassCount { hazard: HazardKind.SqliteUnsafeTx.code(), count: c_sqlite },
+        HazardClassCount { hazard: HazardKind.WorkflowConcurrencyRace.code(), count: c_workflow },
+        HazardClassCount { hazard: HazardKind.VueAsyncRace.code(), count: c_vue },
+        HazardClassCount { hazard: HazardKind.BicepStateHazard.code(), count: c_bicep },
     ]
 
     ScanReport {
@@ -3081,7 +3890,7 @@ pub fn scan_selected_files(
             continue
         }
         let base = path_basename(rel)
-        let .Some(lang) = detect_lang(base) else {
+        let .Some(lang) = detect_lang_for_rel(rel, base) else {
             files_skipped = files_skipped + 1u64
             continue
         }
@@ -3100,8 +3909,7 @@ pub fn scan_selected_files(
         if !file_might_have_hazard(text, lang) {
             continue
         }
-        let blocks = extract_fn_blocks(text, lang)
-        analyze_file_blocks(rel, lang, text, blocks, mut raw_findings)
+        analyze_source_file(rel, lang, text, mut raw_findings)
     }
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
@@ -3136,7 +3944,18 @@ pub fn scan_single_file(
     let files_skipped: u64 = 0u64
     let lines_scanned: u64 = 0u64
 
-    match detect_lang(base) {
+    let detected_lang: Option<SourceLang> = match detect_lang_for_rel(resolved, base) {
+        .Some(l) => .Some(l),
+        .None => {
+            if base.ends_with(".yml") || base.ends_with(".yaml") {
+                .Some(.GhWorkflow)
+            } else {
+                .None
+            }
+        },
+    }
+
+    match detected_lang {
         .None => {
             files_skipped = 1u64
         },
@@ -3152,12 +3971,13 @@ pub fn scan_single_file(
                         let line_count = count_lines_fast(text)
                         if is_minified_blob(text, line_count) {
                             files_skipped = 1u64
+                        } else if lang == .GhWorkflow && !is_gh_workflow_rel(resolved) && !(text.contains("jobs:") && (text.contains("on:") || text.contains("'on':") || text.contains("\"on\":"))) {
+                            files_skipped = 1u64
                         } else {
                             files_scanned = 1u64
                             lines_scanned = line_count
                             if file_might_have_hazard(text, lang) {
-                                let blocks = extract_fn_blocks(text, lang)
-                                analyze_file_blocks(file_path, lang, text, blocks, mut raw_findings)
+                                analyze_source_file(file_path, lang, text, mut raw_findings)
                             }
                         }
                     },
@@ -3300,8 +4120,8 @@ priv fn verify_balanced_delimiters(text: str, lang: SourceLang) -> (bool, str) {
             }
         }
         let no_block = match lang {
-            .JsTs | .Blood | .Go | .Rust => strip_block_comments_line(raw_ln, mut in_block_comment),
-            .Python => raw_ln.clone(),
+            .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .Python | .GhWorkflow => raw_ln.clone(),
         }
         let code = strip_line_comment(no_block, lang)
         let in_sq = false
@@ -3362,32 +4182,63 @@ pub fn verify_hardened_file_contract(
         return (false, "post-fix file '${rel_file}' is empty")
     }
     let base = path_basename(rel_file)
-    let .Some(lang) = detect_lang(base) else {
+    let .Some(lang) = detect_lang_for_rel(rel_file, base) else {
         return (false, "unsupported file language for '${rel_file}'")
     }
-    let (bal_ok, bal_msg) = verify_balanced_delimiters(text, lang)
-    if !bal_ok {
-        return (false, "post-fix '${rel_file}' failed syntax check: ${bal_msg}")
+    if lang != .GhWorkflow && lang != .Vue {
+        let (bal_ok, bal_msg) = verify_balanced_delimiters(text, lang)
+        if !bal_ok {
+            return (false, "post-fix '${rel_file}' failed syntax check: ${bal_msg}")
+        }
     }
 
-    let blocks = extract_fn_blocks(text, lang)
-    let found_fn = target_fn == "<module>" || target_fn.is_empty()
     let raw_findings = Vec.new<RawFinding>()
+    analyze_source_file(rel_file, lang, text, mut raw_findings)
 
+    if !raw_findings.is_empty() {
+        let first = raw_findings[0]
+        return (false, "post-fix scan still found ${raw_findings.len()} hazard(s): ${first.kind.code()} at ${first.file}:${first.line} (${first.function})")
+    }
+
+    if lang == .GhWorkflow || lang == .Bicep {
+        let low_all = to_ascii_lower(text)
+        return match kind {
+            .WorkflowConcurrencyRace => {
+                if !low_all.contains("concurrency:") || low_all.contains("cancel-in-progress: true") {
+                    (false, "post-fix '${rel_file}' still lacks concurrency group or safe cancel-in-progress: false")
+                } else {
+                    (true, "verified workflow concurrency hardening with 0 remaining hazards")
+                }
+            },
+            .BicepStateHazard => {
+                if low_all.contains("mode: 'complete'") || low_all.contains("mode: \"complete\"") {
+                    (false, "post-fix '${rel_file}' still uses destructive Complete mode")
+                } else {
+                    (true, "verified Bicep state/durability hardening with 0 remaining hazards")
+                }
+            },
+            _ => (true, "verified hardening with 0 remaining hazards"),
+        }
+    }
+
+    let eff_text = if lang == .Vue {
+        let (masked, _) = extract_vue_script_masked(text)
+        masked
+    } else {
+        text.clone()
+    }
+    let eff_lang = if lang == .Vue { SourceLang.JsTs } else { lang }
+    let blocks = extract_fn_blocks(eff_text, eff_lang)
+    let found_fn = target_fn == "<module>" || target_fn == "watch" || target_fn.is_empty()
     for blk in blocks {
         if blk.name == target_fn {
             found_fn = true
         }
     }
     let (fsync_helpers, _) = collect_verified_file_helpers(blocks)
-    analyze_file_blocks(rel_file, lang, text, blocks, mut raw_findings)
 
     if !found_fn {
         return (false, "target function '${target_fn}' was removed from '${rel_file}' (refusing destructive deletion)")
-    }
-    if !raw_findings.is_empty() {
-        let first = raw_findings[0]
-        return (false, "post-fix scan still found ${raw_findings.len()} hazard(s): ${first.kind.code()} at ${first.file}:${first.line} (${first.function})")
     }
 
     let scope_indices = collect_target_scope_indices(blocks, target_fn)
@@ -3462,6 +4313,16 @@ pub fn verify_hardened_file_contract(
             }
             (true, "verified SQLite WAL/durability hardening with 0 remaining hazards")
         },
+        .WorkflowConcurrencyRace => (true, "verified workflow concurrency hardening with 0 remaining hazards"),
+        .VueAsyncRace => {
+            let safe = vue_block_has_watch_race_guard(scope_lower)
+                || has_any_marker(scope_lower, ["submitting", "loading", "saving", "pending", "inflight", "busy", "idempotency", "debounce", "throttle"])
+            if !safe {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks AbortController/sequence-token or in-flight submit guard")
+            }
+            (true, "verified Vue async concurrency guard with 0 remaining hazards")
+        },
+        .BicepStateHazard => (true, "verified Bicep state/durability hardening with 0 remaining hazards"),
     }
 }
 
@@ -3557,6 +4418,13 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
                 || text.contains("fs::remove_file(")
                 || text.contains(".transaction()")
         },
+        .GhWorkflow => true,
+        .Vue => {
+            text.contains("<script")
+        },
+        .Bicep => {
+            text.contains("resource ") || text.contains("mode:")
+        },
     }
 }
 
@@ -3600,7 +4468,7 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) 
     while idx < n {
         let rel = rel_files[idx]
         idx = idx + step
-        let .Some(lang) = detect_lang(rel) else { continue }
+        let .Some(lang) = detect_lang_for_rel(rel, path_basename(rel)) else { continue }
         let full = std.path.join(root, rel)
         let .Some(text) = read_bounded_source(full) else {
             files_skipped = files_skipped + 1u64
@@ -3617,8 +4485,7 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) 
         if !file_might_have_hazard(text, lang) {
             continue
         }
-        let blocks = extract_fn_blocks(text, lang)
-        analyze_file_blocks(rel, lang, text, blocks, mut findings)
+        analyze_source_file(rel, lang, text, mut findings)
     }
 
     WorkerScanChunk {

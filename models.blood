@@ -1,6 +1,6 @@
 namespace bsynth
 
-/// Built-in chaos models: 5 realistic buggy vs. hardened reference pairs.
+/// Built-in chaos models: 8 realistic buggy vs. hardened reference pairs.
 @derive(Copy, Eq, Show)
 pub enum ModelId {
     LockLeaseBuggy,
@@ -13,6 +13,12 @@ pub enum ModelId {
     ToctouRaceFixed,
     SqliteWalBuggy,
     SqliteWalFixed,
+    WorkflowDeployBuggy,
+    WorkflowDeployFixed,
+    VueAsyncBuggy,
+    VueAsyncFixed,
+    BicepDeployBuggy,
+    BicepDeployFixed,
 }
 
 pub fn ModelId.name(m: ModelId) -> str {
@@ -27,6 +33,12 @@ pub fn ModelId.name(m: ModelId) -> str {
         .ToctouRaceFixed => "toctou-race-fixed",
         .SqliteWalBuggy => "sqlite-wal-buggy",
         .SqliteWalFixed => "sqlite-wal-fixed",
+        .WorkflowDeployBuggy => "workflow-deploy-buggy",
+        .WorkflowDeployFixed => "workflow-deploy-fixed",
+        .VueAsyncBuggy => "vue-async-buggy",
+        .VueAsyncFixed => "vue-async-fixed",
+        .BicepDeployBuggy => "bicep-deploy-buggy",
+        .BicepDeployFixed => "bicep-deploy-fixed",
     }
 }
 
@@ -41,6 +53,12 @@ pub fn ModelId.parse(s: str) -> Option<ModelId> {
     if s == "toctou-race-fixed" { return .Some(.ToctouRaceFixed) }
     if s == "sqlite-wal-buggy" { return .Some(.SqliteWalBuggy) }
     if s == "sqlite-wal-fixed" { return .Some(.SqliteWalFixed) }
+    if s == "workflow-deploy-buggy" { return .Some(.WorkflowDeployBuggy) }
+    if s == "workflow-deploy-fixed" { return .Some(.WorkflowDeployFixed) }
+    if s == "vue-async-buggy" { return .Some(.VueAsyncBuggy) }
+    if s == "vue-async-fixed" { return .Some(.VueAsyncFixed) }
+    if s == "bicep-deploy-buggy" { return .Some(.BicepDeployBuggy) }
+    if s == "bicep-deploy-fixed" { return .Some(.BicepDeployFixed) }
     .None
 }
 
@@ -56,6 +74,12 @@ pub fn ModelId.all() -> Vec<ModelId> {
         .ToctouRaceFixed,
         .SqliteWalBuggy,
         .SqliteWalFixed,
+        .WorkflowDeployBuggy,
+        .WorkflowDeployFixed,
+        .VueAsyncBuggy,
+        .VueAsyncFixed,
+        .BicepDeployBuggy,
+        .BicepDeployFixed,
     ]
     out
 }
@@ -72,6 +96,12 @@ pub fn ModelId.description(m: ModelId) -> str {
         .ToctouRaceFixed => "Hardened atomic filesystem action handling ENOENT/EEXIST directly with O_EXCL or try/except",
         .SqliteWalBuggy => "SQLite WAL with synchronous=OFF and deferred BEGIN without IMMEDIATE/busy_timeout (vulnerable to crash corruption & write deadlocks)",
         .SqliteWalFixed => "Hardened SQLite WAL with synchronous=NORMAL, busy_timeout, and BEGIN IMMEDIATE serialized writes",
+        .WorkflowDeployBuggy => "GitHub Actions deploy workflow without concurrency lock or with cancel-in-progress: true (vulnerable to concurrent deploy collisions & torn state)",
+        .WorkflowDeployFixed => "Hardened GitHub Actions deploy workflow with concurrency group and cancel-in-progress: false",
+        .VueAsyncBuggy => "Vue component with un-aborted async watch fetch and unguarded double-submit handler (vulnerable to stale response overwrites & duplicate mutations)",
+        .VueAsyncFixed => "Hardened Vue component with AbortController/sequence-token fencing and in-flight submit lock",
+        .BicepDeployBuggy => "Azure Bicep template with Complete mode, disabled soft-delete/purge-protection, or non-idempotent deploymentScript",
+        .BicepDeployFixed => "Hardened Azure Bicep template with Incremental mode, soft-delete/purge-protection/backup durability, and idempotent deploymentScript",
     }
 }
 
@@ -82,6 +112,9 @@ pub fn ModelId.target_hint(m: ModelId) -> str {
         .QueueWorkerBuggy | .QueueWorkerFixed => "queue worker (at-least-once delivery dedup & side-effect commit)",
         .ToctouRaceBuggy | .ToctouRaceFixed => "filesystem check-then-act path (atomic open/unlink with ENOENT/O_EXCL handling)",
         .SqliteWalBuggy | .SqliteWalFixed => "SQLite WAL connection & transaction helper (synchronous=NORMAL, busy_timeout, BEGIN IMMEDIATE)",
+        .WorkflowDeployBuggy | .WorkflowDeployFixed => "GitHub Actions deploy/infra workflow (concurrency group + cancel-in-progress: false)",
+        .VueAsyncBuggy | .VueAsyncFixed => "Vue async watch/submit handler (AbortController/sequence-token + in-flight submit guard)",
+        .BicepDeployBuggy | .BicepDeployFixed => "Azure Bicep deployment template (Incremental mode, durability policies, idempotent deploymentScripts)",
     }
 }
 
@@ -97,6 +130,12 @@ pub fn ModelId.fix_guidance(m: ModelId) -> str {
         .ToctouRaceFixed => "Hardened reference model (no fix required).",
         .SqliteWalBuggy => "Remove PRAGMA synchronous=OFF (use PRAGMA synchronous=NORMAL in WAL mode or FULL), configure PRAGMA busy_timeout=5000 on every connection, and acquire write locks up front with BEGIN IMMEDIATE.",
         .SqliteWalFixed => "Hardened reference model (no fix required).",
+        .WorkflowDeployBuggy => "Add a workflow- or job-level `concurrency:` block with an environment-scoped `group:` and set `cancel-in-progress: false` on deploy/infra/migration workflows so runs serialize cleanly without aborting mid-apply.",
+        .WorkflowDeployFixed => "Hardened reference model (no fix required).",
+        .VueAsyncBuggy => "Use `AbortController` with `onCleanup(() => controller.abort())` or a monotonic `requestId` guard in async `watch`/`watchEffect` callbacks, and guard async submit handlers with an `if (isSubmitting.value) return` in-flight lock.",
+        .VueAsyncFixed => "Hardened reference model (no fix required).",
+        .BicepDeployBuggy => "Use `mode: 'Incremental'`, enable soft-delete/purge-protection/backup policies on stateful Azure resources, and guard `deploymentScripts` with deterministic `forceUpdateTag`, `cleanupPreference: 'OnSuccess'`, and idempotent script logic.",
+        .BicepDeployFixed => "Hardened reference model (no fix required).",
     }
 }
 
@@ -113,6 +152,13 @@ pub enum ViolationKind {
     ToctouRace,
     SqliteWalCorruption,
     SqliteWriteDeadlock,
+    ConcurrentDeployCollision,
+    TornDeployState,
+    StaleAsyncOverwrite,
+    DoubleSubmitMutation,
+    CompleteModeResourceWipe,
+    UnrecoverableStatePurge,
+    NonIdempotentScriptCorruption,
 }
 
 pub fn ViolationKind.code(k: ViolationKind) -> str {
@@ -127,6 +173,13 @@ pub fn ViolationKind.code(k: ViolationKind) -> str {
         .ToctouRace => "TOCTOU_RACE",
         .SqliteWalCorruption => "SQLITE_WAL_CORRUPTION",
         .SqliteWriteDeadlock => "SQLITE_WRITE_DEADLOCK",
+        .ConcurrentDeployCollision => "CONCURRENT_DEPLOY_COLLISION",
+        .TornDeployState => "TORN_DEPLOY_STATE",
+        .StaleAsyncOverwrite => "STALE_ASYNC_OVERWRITE",
+        .DoubleSubmitMutation => "DOUBLE_SUBMIT_MUTATION",
+        .CompleteModeResourceWipe => "COMPLETE_MODE_RESOURCE_WIPE",
+        .UnrecoverableStatePurge => "UNRECOVERABLE_STATE_PURGE",
+        .NonIdempotentScriptCorruption => "NON_IDEMPOTENT_SCRIPT_CORRUPTION",
     }
 }
 
@@ -163,6 +216,17 @@ pub enum Op {
     SqliteUpgradeWrite { worker: u8 },
     SqliteCommit { worker: u8 },
     SqliteCheckpoint,
+    WorkflowStart { run: u8 },
+    WorkflowApplyStep { run: u8 },
+    WorkflowCancelInProgress { by_run: u8 },
+    WorkflowFinish { run: u8 },
+    VueTriggerFetch { req: u8 },
+    VueResolveFetch { req: u8 },
+    VueSubmitClick,
+    VueSubmitResolve,
+    BicepDeploy { complete_mode: bool },
+    BicepDeleteResource,
+    BicepRunScript,
 }
 
 pub fn describe_op(op: Op) -> str {
@@ -190,6 +254,17 @@ pub fn describe_op(op: Op) -> str {
         .SqliteUpgradeWrite { worker } => "SqliteUpgradeWrite(worker=${worker})",
         .SqliteCommit { worker } => "SqliteCommit(worker=${worker})",
         .SqliteCheckpoint => "SqliteCheckpoint",
+        .WorkflowStart { run } => "WorkflowStart(run=${run})",
+        .WorkflowApplyStep { run } => "WorkflowApplyStep(run=${run})",
+        .WorkflowCancelInProgress { by_run } => "WorkflowCancelInProgress(by_run=${by_run})",
+        .WorkflowFinish { run } => "WorkflowFinish(run=${run})",
+        .VueTriggerFetch { req } => "VueTriggerFetch(req=${req})",
+        .VueResolveFetch { req } => "VueResolveFetch(req=${req})",
+        .VueSubmitClick => "VueSubmitClick",
+        .VueSubmitResolve => "VueSubmitResolve",
+        .BicepDeploy { complete_mode } => if complete_mode { "BicepDeploy(mode=Complete)" } else { "BicepDeploy(mode=Incremental)" },
+        .BicepDeleteResource => "BicepDeleteResource",
+        .BicepRunScript => "BicepRunScript",
     }
 }
 
@@ -316,6 +391,51 @@ pub fn generate_schedule(model: ModelId, seed: u64, max_steps: u64) -> Vec<Op> {
                 } else if roll < 86u64 {
                     Op.SqliteCheckpoint
                 } else if roll < 92u64 {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                } else {
+                    Op.Crash { mode: pick_crash_mode(mut rng) }
+                }
+            },
+            .WorkflowDeployBuggy | .WorkflowDeployFixed => {
+                let r = (rng.next_u64() % 2u64).to_u8()
+                if roll < 28u64 {
+                    Op.WorkflowStart { run: r }
+                } else if roll < 56u64 {
+                    Op.WorkflowApplyStep { run: r }
+                } else if roll < 74u64 {
+                    Op.WorkflowCancelInProgress { by_run: r }
+                } else if roll < 90u64 {
+                    Op.WorkflowFinish { run: r }
+                } else if roll < 95u64 {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                } else {
+                    Op.Crash { mode: pick_crash_mode(mut rng) }
+                }
+            },
+            .VueAsyncBuggy | .VueAsyncFixed => {
+                let req = (rng.next_u64() % 3u64).to_u8()
+                if roll < 32u64 {
+                    Op.VueTriggerFetch { req }
+                } else if roll < 64u64 {
+                    Op.VueResolveFetch { req }
+                } else if roll < 82u64 {
+                    Op.VueSubmitClick
+                } else if roll < 94u64 {
+                    Op.VueSubmitResolve
+                } else {
+                    Op.Tick { delta_ms: pick_tick_ms(mut rng) }
+                }
+            },
+            .BicepDeployBuggy | .BicepDeployFixed => {
+                if roll < 28u64 {
+                    Op.BicepDeploy { complete_mode: true }
+                } else if roll < 52u64 {
+                    Op.BicepDeploy { complete_mode: false }
+                } else if roll < 72u64 {
+                    Op.BicepDeleteResource
+                } else if roll < 88u64 {
+                    Op.BicepRunScript
+                } else if roll < 94u64 {
                     Op.Tick { delta_ms: pick_tick_ms(mut rng) }
                 } else {
                     Op.Crash { mode: pick_crash_mode(mut rng) }
@@ -1733,6 +1853,432 @@ priv fn exec_sqlite_wal(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecRe
     }
 }
 
+// ============================================================================
+// Model 6: GitHub Actions Deploy Workflow Concurrency & Mid-Apply Cancellation
+// Durable state file: "deploy.state" ("D:<version>:E")
+// ============================================================================
+
+priv fn exec_workflow_deploy(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    fs.write_atomic("deploy.state", "D:0:E")
+    let running = [false, false]
+    let applied_half = [false, false]
+    let active_group_owner: Option<u8> = .None
+    let version_seq: u64 = 0u64
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                if record_trace { note = "runner crash (${mode.label()}); deploy.state intact" }
+            },
+            .WorkflowStart { run } => {
+                let ri = run.to_u64()
+                if fixed {
+                    // Hardened: concurrency group serializes deploys; pending run waits while active run finishes.
+                    match active_group_owner {
+                        .None => {
+                            active_group_owner = .Some(run)
+                            running[ri] = true
+                            applied_half[ri] = false
+                            if record_trace { note = "run ${run} acquired concurrency lock (cancel-in-progress: false)" }
+                        },
+                        .Some(holder) => {
+                            if record_trace { note = "run ${run} queued behind active run ${holder} (concurrency group)" }
+                        },
+                    }
+                } else {
+                    // Buggy: no concurrency group -> both runs start simultaneously!
+                    if !running[ri] {
+                        running[ri] = true
+                        applied_half[ri] = false
+                        if record_trace { note = "run ${run} started deploy without concurrency lock" }
+                    } else {
+                        if record_trace { note = "no-op (run ${run} already active)" }
+                    }
+                }
+            },
+            .WorkflowApplyStep { run } => {
+                let ri = run.to_u64()
+                if running[ri] {
+                    if fixed {
+                        if active_group_owner == .Some(run) {
+                            applied_half[ri] = true
+                            if record_trace { note = "run ${run} staged infra/migration changes exclusively" }
+                        }
+                    } else {
+                        let other_i = if ri == 0u64 { 1u64 } else { 0u64 }
+                        if running[other_i] && applied_half[other_i] {
+                            found = .Some(Violation {
+                                kind: .ConcurrentDeployCollision,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "deploy run ${run} mutated prod state simultaneously with active run ${other_i} (missing workflow concurrency group)",
+                            })
+                            if record_trace { note = "VIOLATION: CONCURRENT_DEPLOY_COLLISION (run ${run} vs run ${other_i})" }
+                        } else {
+                            applied_half[ri] = true
+                            fs.write_direct("deploy.state", "D:${version_seq + 1u64}:PARTIAL")
+                            if record_trace { note = "run ${run} began unguarded infra apply (half-applied)" }
+                        }
+                    }
+                } else {
+                    if record_trace { note = "no-op (run ${run} not running)" }
+                }
+            },
+            .WorkflowCancelInProgress { by_run } => {
+                let target_i = if by_run == 0u8 { 1u64 } else { 0u64 }
+                if fixed {
+                    // cancel-in-progress: false refuses to abort an active deployment!
+                    if record_trace { note = "cancel-in-progress: false preserved active deploy (queued run ${by_run})" }
+                } else {
+                    if running[target_i] && applied_half[target_i] {
+                        running[target_i] = false
+                        applied_half[target_i] = false
+                        found = .Some(Violation {
+                            kind: .TornDeployState,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "cancel-in-progress: true aborted run ${target_i} mid-apply when run ${by_run} arrived -> torn/half-applied prod state",
+                        })
+                        if record_trace { note = "VIOLATION: TORN_DEPLOY_STATE (run ${target_i} killed mid-apply by run ${by_run})" }
+                    } else {
+                        if record_trace { note = "no-op (no mid-apply run to cancel)" }
+                    }
+                }
+            },
+            .WorkflowFinish { run } => {
+                let ri = run.to_u64()
+                if running[ri] && applied_half[ri] {
+                    version_seq = version_seq + 1u64
+                    fs.write_atomic("deploy.state", "D:${version_seq}:E")
+                    running[ri] = false
+                    applied_half[ri] = false
+                    if fixed && active_group_owner == .Some(run) {
+                        active_group_owner = .None
+                    }
+                    work_done = work_done + 1u64
+                    if record_trace { note = "run ${run} completed deploy atomically (version=${version_seq})" }
+                } else {
+                    if record_trace { note = "no-op (run ${run} has no staged apply)" }
+                }
+            },
+            _ => {},
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
+// ============================================================================
+// Model 7: Vue Async Watch Fetch Race & Double-Submit Mutation
+// ============================================================================
+
+priv fn exec_vue_async(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let in_flight = [false, false, false]
+    let req_seq = [0u64, 0u64, 0u64]
+    let latest_seq: u64 = 0u64
+    let displayed_seq: u64 = 0u64
+    let submit_in_flight: u64 = 0u64
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .VueTriggerFetch { req } => {
+                let ri = req.to_u64()
+                latest_seq = latest_seq + 1u64
+                if fixed {
+                    // AbortController cancels all older in-flight fetches on new reactive watch trigger.
+                    in_flight = [false, false, false]
+                }
+                in_flight[ri] = true
+                req_seq[ri] = latest_seq
+                if record_trace {
+                    let guard = if fixed { "aborted older fetches (seq=${latest_seq})" } else { "un-aborted fetch started (seq=${latest_seq})" }
+                    note = "watch triggered req ${req}: ${guard}"
+                }
+            },
+            .VueResolveFetch { req } => {
+                let ri = req.to_u64()
+                if in_flight[ri] {
+                    in_flight[ri] = false
+                    let my_seq = req_seq[ri]
+                    if fixed {
+                        if my_seq == latest_seq && my_seq >= displayed_seq {
+                            displayed_seq = my_seq
+                            work_done = work_done + 1u64
+                            if record_trace { note = "req ${req} (seq=${my_seq}) committed fresh state" }
+                        } else {
+                            if record_trace { note = "req ${req} (seq=${my_seq}) discarded as stale by sequence fence" }
+                        }
+                    } else {
+                        if my_seq < displayed_seq {
+                            found = .Some(Violation {
+                                kind: .StaleAsyncOverwrite,
+                                step_index: step,
+                                clock_ms: clock.now(),
+                                detail: "stale fetch req ${req} (seq=${my_seq}) resolved after newer state (seq=${displayed_seq}) and overwrote reactive ref.value",
+                            })
+                            if record_trace { note = "VIOLATION: STALE_ASYNC_OVERWRITE (seq=${my_seq} clobbered seq=${displayed_seq})" }
+                        } else {
+                            displayed_seq = my_seq
+                            work_done = work_done + 1u64
+                            if record_trace { note = "req ${req} (seq=${my_seq}) wrote reactive ref.value" }
+                        }
+                    }
+                } else {
+                    if record_trace { note = "no-op (req ${req} not in flight)" }
+                }
+            },
+            .VueSubmitClick => {
+                if fixed {
+                    if submit_in_flight == 0u64 {
+                        submit_in_flight = 1u64
+                        if record_trace { note = "isSubmitting=true acquired; POST mutation started" }
+                    } else {
+                        if record_trace { note = "duplicate click ignored by isSubmitting in-flight guard" }
+                    }
+                } else {
+                    submit_in_flight = submit_in_flight + 1u64
+                    if submit_in_flight > 1u64 {
+                        found = .Some(Violation {
+                            kind: .DoubleSubmitMutation,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "double-click triggered ${submit_in_flight} concurrent POST mutations without an isSubmitting in-flight lock",
+                        })
+                        if record_trace { note = "VIOLATION: DOUBLE_SUBMIT_MUTATION (${submit_in_flight} concurrent submits)" }
+                    } else {
+                        if record_trace { note = "unguarded async submit started" }
+                    }
+                }
+            },
+            .VueSubmitResolve => {
+                if submit_in_flight > 0u64 {
+                    submit_in_flight = submit_in_flight - 1u64
+                    work_done = work_done + 1u64
+                    if record_trace { note = "submit completed (in_flight=${submit_in_flight})" }
+                } else {
+                    if record_trace { note = "no-op (no submit in flight)" }
+                }
+            },
+            _ => {},
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
+// ============================================================================
+// Model 8: Azure Bicep Stateful Deployment & Durability Hazards
+// Durable state files: "rg.state", "vault.state", "script.runs"
+// ============================================================================
+
+priv fn exec_bicep_deploy(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecResult {
+    let clock = DetClock.new()
+    let fs = CrashFs.new()
+    fs.write_atomic("rg.state", "RG:shared-db+vault:E")
+    fs.write_atomic("vault.state", "V:active:E")
+    let script_applied_count: u64 = 0u64
+    let work_done: u64 = 0u64
+    let trace = if record_trace {
+        Vec.with_capacity<TraceStep>(ops.len())
+    } else {
+        Vec.new<TraceStep>()
+    }
+
+    let n = ops.len()
+    for step in 0..n {
+        let op = ops[step]
+        let note = ""
+        let found: Option<Violation> = .None
+
+        match op {
+            .Tick { delta_ms } => {
+                clock.advance(delta_ms)
+                if record_trace { note = "clock -> ${clock.now()}ms" }
+            },
+            .Crash { mode } => {
+                match mode {
+                    .TruncateDirect => fs.crash(),
+                    .DropUnflushed => fs.crash_with(.DropUnflushed),
+                }
+                if record_trace { note = "arm control-plane transient retry (${mode.label()})" }
+            },
+            .BicepDeploy { complete_mode } => {
+                if complete_mode && !fixed {
+                    fs.unlink("rg.state")
+                    fs.fsync("rg.state")
+                    found = .Some(Violation {
+                        kind: .CompleteModeResourceWipe,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "mode: 'Complete' deployment deleted undeclared stateful resource 'shared-db' from resource group",
+                    })
+                    if record_trace { note = "VIOLATION: COMPLETE_MODE_RESOURCE_WIPE (undeclared prod DB wiped)" }
+                } else {
+                    fs.write_atomic("rg.state", "RG:shared-db+vault:E")
+                    work_done = work_done + 1u64
+                    if record_trace { note = "Incremental deployment preserved existing stateful resources" }
+                }
+            },
+            .BicepDeleteResource => {
+                if fixed {
+                    // Soft-delete + purge protection allows full recovery!
+                    fs.write_atomic("vault.state", "V:soft-deleted:E")
+                    fs.write_atomic("vault.state", "V:active:E")
+                    work_done = work_done + 1u64
+                    if record_trace { note = "soft-delete + purge-protection recovered deleted resource cleanly" }
+                } else {
+                    fs.unlink("vault.state")
+                    fs.fsync("vault.state")
+                    found = .Some(Violation {
+                        kind: .UnrecoverableStatePurge,
+                        step_index: step,
+                        clock_ms: clock.now(),
+                        detail: "stateful resource permanently purged (soft-delete / purge-protection / backup disabled)",
+                    })
+                    if record_trace { note = "VIOLATION: UNRECOVERABLE_STATE_PURGE (no soft-delete/purge-protection)" }
+                }
+            },
+            .BicepRunScript => {
+                if fixed {
+                    // Deterministic forceUpdateTag + idempotent script -> safe on repeated deploys.
+                    if script_applied_count == 0u64 {
+                        script_applied_count = 1u64
+                        fs.write_atomic("script.runs", "S:1:E")
+                    }
+                    work_done = work_done + 1u64
+                    if record_trace { note = "idempotent deploymentScript converged cleanly (applied=1)" }
+                } else {
+                    script_applied_count = script_applied_count + 1u64
+                    if script_applied_count > 1u64 {
+                        found = .Some(Violation {
+                            kind: .NonIdempotentScriptCorruption,
+                            step_index: step,
+                            clock_ms: clock.now(),
+                            detail: "non-idempotent deploymentScript re-executed ${script_applied_count}x (forceUpdateTag: utcNow() without idempotency guard)",
+                        })
+                        if record_trace { note = "VIOLATION: NON_IDEMPOTENT_SCRIPT_CORRUPTION (run #${script_applied_count})" }
+                    } else {
+                        fs.write_direct("script.runs", "S:1:E")
+                        if record_trace { note = "non-idempotent deploymentScript executed (run #1)" }
+                    }
+                }
+            },
+            _ => {},
+        }
+
+        if record_trace {
+            trace.push(TraceStep {
+                step: step + 1u64,
+                clock_ms: clock.now(),
+                op: describe_op(op),
+                note,
+            })
+        }
+        if found is .Some(v) {
+            return ExecResult {
+                violation: .Some(v),
+                steps_executed: step + 1u64,
+                final_clock_ms: clock.now(),
+                work_completed: work_done,
+                trace,
+            }
+        }
+    }
+
+    ExecResult {
+        violation: .None,
+        steps_executed: n,
+        final_clock_ms: clock.now(),
+        work_completed: work_done,
+        trace,
+    }
+}
+
 /// Execute an operation trace on a model. Set `record_trace = false` in hot chaos sweeps.
 pub fn exec_trace(model: ModelId, ops: Vec<Op>, record_trace: bool) -> ExecResult {
     match model {
@@ -1746,5 +2292,11 @@ pub fn exec_trace(model: ModelId, ops: Vec<Op>, record_trace: bool) -> ExecResul
         .ToctouRaceFixed => exec_toctou_race(ops, true, record_trace),
         .SqliteWalBuggy => exec_sqlite_wal(ops, false, record_trace),
         .SqliteWalFixed => exec_sqlite_wal(ops, true, record_trace),
+        .WorkflowDeployBuggy => exec_workflow_deploy(ops, false, record_trace),
+        .WorkflowDeployFixed => exec_workflow_deploy(ops, true, record_trace),
+        .VueAsyncBuggy => exec_vue_async(ops, false, record_trace),
+        .VueAsyncFixed => exec_vue_async(ops, true, record_trace),
+        .BicepDeployBuggy => exec_bicep_deploy(ops, false, record_trace),
+        .BicepDeployFixed => exec_bicep_deploy(ops, true, record_trace),
     }
 }

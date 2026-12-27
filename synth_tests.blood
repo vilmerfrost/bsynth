@@ -144,6 +144,9 @@ test "all_four_buggy_models_caught_and_shrunk_to_le_5_steps" {
             .QueueWorkerBuggy,
             .ToctouRaceBuggy,
             .SqliteWalBuggy,
+            .WorkflowDeployBuggy,
+            .VueAsyncBuggy,
+            .BicepDeployBuggy,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -231,6 +234,9 @@ test "deterministic_replay_100_of_100_across_all_buggy_models" {
             .QueueWorkerBuggy,
             .ToctouRaceBuggy,
             .SqliteWalBuggy,
+            .WorkflowDeployBuggy,
+            .VueAsyncBuggy,
+            .BicepDeployBuggy,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -265,6 +271,9 @@ test "all_four_fixed_models_survive_chaos_and_make_progress" {
             .QueueWorkerFixed,
             .ToctouRaceFixed,
             .SqliteWalFixed,
+            .WorkflowDeployFixed,
+            .VueAsyncFixed,
+            .BicepDeployFixed,
         ]
         for m in models {
             let report = hunt(HuntConfig {
@@ -362,5 +371,44 @@ test "sqlite_wal_buggy_shrinks_both_violations_and_fixed_survives_50k_timelines"
         })
         assert fixed_rep.violations_found == 0u64
         assert fixed_rep.total_work_completed > 10000u64
+    }
+}
+
+test "workflow_vue_bicep_models_shrink_to_le_4_steps_and_hardened_survive_50k" {
+    provide { std.sys.Clock.Fixed } {
+        let wf_torn = shrink_trace(.WorkflowDeployBuggy, [
+            Op.Tick { delta_ms: 10u64 },
+            Op.WorkflowStart { run: 0u8 },
+            Op.WorkflowApplyStep { run: 0u8 },
+            Op.WorkflowCancelInProgress { by_run: 1u8 },
+        ], .TornDeployState)
+        assert wf_torn.shrunk_ops.len() <= 3u64
+
+        let vue_stale = shrink_trace(.VueAsyncBuggy, [
+            Op.VueTriggerFetch { req: 0u8 },
+            Op.VueTriggerFetch { req: 1u8 },
+            Op.VueResolveFetch { req: 1u8 },
+            Op.VueResolveFetch { req: 0u8 },
+        ], .StaleAsyncOverwrite)
+        assert vue_stale.shrunk_ops.len() <= 4u64
+
+        let bicep_wipe = shrink_trace(.BicepDeployBuggy, [
+            Op.Tick { delta_ms: 25u64 },
+            Op.BicepDeploy { complete_mode: true },
+        ], .CompleteModeResourceWipe)
+        assert bicep_wipe.shrunk_ops.len() == 1u64
+
+        let fixed_models: Vec<ModelId> = [.WorkflowDeployFixed, .VueAsyncFixed, .BicepDeployFixed]
+        for m in fixed_models {
+            let rep = hunt(HuntConfig {
+                model: m,
+                runs: 50000u64,
+                max_steps: 40u64,
+                base_seed: 0x51a7000000000001u64,
+                fail_fast: false,
+            })
+            assert rep.violations_found == 0u64
+            assert rep.total_work_completed > 10000u64
+        }
     }
 }

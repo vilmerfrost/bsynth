@@ -734,3 +734,284 @@ test "sarif_2_1_0_output_on_scan_and_pr_check_includes_schema_rules_locations_an
         assert run_cli(["pr-check", "--repo", repo, "--json", "--sarif"]) == 2u8
     }
 }
+
+test "scan_github_actions_workflows_catches_deploy_races_and_zero_fps_on_ci_or_hardened" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-gha-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.Fs.make_dir_all(dir.join(".github/workflows")?)?
+        std.sys.Fs.make_dir_all(dir.join(".github/ISSUE_TEMPLATE")?)?
+
+        // 1. Buggy deploy workflow: no concurrency group + inline non-atomic state write.
+        let wf_no_conc = "name: Deploy Bicep\n"
+        wf_no_conc.push("on:\n  push:\n    branches: [main]\n")
+        wf_no_conc.push("jobs:\n  deploy:\n    runs-on: ubuntu-latest\n")
+        wf_no_conc.push("    environment: production\n")
+        wf_no_conc.push("    steps:\n")
+        wf_no_conc.push("      - run: az deployment group create --resource-group prod --template-file main.bicep\n")
+        wf_no_conc.push("      - run: echo '{\"v\":1}' > deploy_state.json\n")
+
+        // 2. Buggy migration workflow: cancel-in-progress: true on deploy/migration!
+        let wf_cancel_true = "name: DB Migrate\n"
+        wf_cancel_true.push("on: [push]\n")
+        wf_cancel_true.push("concurrency:\n  group: db-migrate-prod\n  cancel-in-progress: true\n")
+        wf_cancel_true.push("jobs:\n  migrate:\n    runs-on: ubuntu-latest\n")
+        wf_cancel_true.push("    steps:\n      - run: npx prisma migrate deploy\n")
+
+        // 3. Hardened deploy workflow: concurrency group + cancel-in-progress: false -> 0 FPs!
+        let wf_hardened = "name: Deploy Hardened\n"
+        wf_hardened.push("on: [push]\n")
+        wf_hardened.push("concurrency:\n  group: deploy-prod\n  cancel-in-progress: false\n")
+        wf_hardened.push("jobs:\n  deploy:\n    runs-on: ubuntu-latest\n")
+        wf_hardened.push("    environment: production\n")
+        wf_hardened.push("    steps:\n")
+        wf_hardened.push("      - run: az deployment group create --resource-group prod --template-file main.bicep\n")
+        wf_hardened.push("      - run: |\n          echo '{\"v\":1}' > deploy_state.json.tmp\n          mv deploy_state.json.tmp deploy_state.json\n")
+
+        // 4. Pure read-only CI/lint/test + what-if workflow WITH cancel-in-progress: true -> 0 FPs!
+        let wf_ci_only = "name: CI Lint Test\n"
+        wf_ci_only.push("on: [pull_request]\n")
+        wf_ci_only.push("concurrency:\n  group: ci-pr\n  cancel-in-progress: true\n")
+        wf_ci_only.push("jobs:\n  test:\n    runs-on: ubuntu-latest\n")
+        wf_ci_only.push("    steps:\n")
+        wf_ci_only.push("      - run: pytest\n")
+        wf_ci_only.push("      - run: az deployment group what-if --resource-group prod --template-file main.bicep\n")
+
+        // Non-workflow .github file + root docker-compose.yml MUST be skipped!
+        std.sys.write_text(dir.join(".github/workflows/deploy_bad.yml")?, wf_no_conc)?
+        std.sys.write_text(dir.join(".github/workflows/migrate_cancel.yaml")?, wf_cancel_true)?
+        std.sys.write_text(dir.join(".github/workflows/deploy_safe.yml")?, wf_hardened)?
+        std.sys.write_text(dir.join(".github/workflows/ci_readonly.yml")?, wf_ci_only)?
+        std.sys.write_text(dir.join(".github/ISSUE_TEMPLATE/bug.yml")?, wf_no_conc)?
+        std.sys.write_text(dir.join("docker-compose.yml")?, wf_no_conc)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 4u64
+        assert rep.total_hazards == 3u64
+        let saw_no_conc = false
+        let saw_shell_write = false
+        let saw_cancel = false
+        for f in rep.findings {
+            assert f.file != ".github/workflows/deploy_safe.yml"
+            assert f.file != ".github/workflows/ci_readonly.yml"
+            let .Some(p) = f.proof else {
+                assert false
+                return
+            }
+            assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
+            if f.file == ".github/workflows/deploy_bad.yml" && f.hazard == "WORKFLOW_CONCURRENCY_RACE" { saw_no_conc = true }
+            if f.file == ".github/workflows/deploy_bad.yml" && f.hazard == "NON_ATOMIC_STATE_WRITE" { saw_shell_write = true }
+            if f.file == ".github/workflows/migrate_cancel.yaml" && f.hazard == "WORKFLOW_CONCURRENCY_RACE" { saw_cancel = true }
+        }
+        assert saw_no_conc && saw_shell_write && saw_cancel
+    }
+}
+
+test "scan_vue_sfc_preserves_line_numbers_catches_async_races_and_zero_fps_on_guarded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-vue-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Buggy Vue SFC: lines 1-4 template, line 7 un-aborted async watch fetch, line 13 unguarded double-submit, line 17 Electron fs.writeFileSync.
+        let vue_buggy = "<template>\n"                                                      // line 1
+        vue_buggy.push("  <div>{{ item }}</div>\n")                                          // line 2
+        vue_buggy.push("</template>\n\n")                                                    // line 3-4
+        vue_buggy.push("<script setup lang=\"ts\">\n")                                       // line 5
+        vue_buggy.push("import { ref, watch } from 'vue'\n")                                 // line 6
+        vue_buggy.push("import * as fs from 'node:fs'\n")                                    // line 7
+        vue_buggy.push("const item = ref(null)\n")                                           // line 8
+        vue_buggy.push("watch(queryId, async (id) => {\n")                                   // line 9: VUE_ASYNC_RACE
+        vue_buggy.push("  const res = await fetch('/api/items/' + id)\n")                    // line 10
+        vue_buggy.push("  item.value = await res.json()\n")                                  // line 11
+        vue_buggy.push("})\n")                                                               // line 12
+        vue_buggy.push("async function submitOrder(payload: object) {\n")                    // line 13: VUE_ASYNC_RACE
+        vue_buggy.push("  await fetch('/api/orders', { method: 'POST', body: JSON.stringify(payload) })\n") // line 14
+        vue_buggy.push("}\n")                                                                // line 15
+        vue_buggy.push("function saveLocalState(statePath: string, data: string) {\n")       // line 16
+        vue_buggy.push("  fs.writeFileSync(statePath, data)\n")                              // line 17: NON_ATOMIC_STATE_WRITE
+        vue_buggy.push("}\n")                                                                // line 18
+        vue_buggy.push("</script>\n")                                                        // line 19
+
+        // Hardened Vue SFC: AbortController + onCleanup on watch, isSubmitting guard on submit -> 0 FPs!
+        let vue_clean = "<template>\n  <button @click=\"submitOrder\">Go</button>\n</template>\n\n"
+        vue_clean.push("<script setup lang=\"ts\">\n")
+        vue_clean.push("import { ref, watch } from 'vue'\n")
+        vue_clean.push("const item = ref(null)\n")
+        vue_clean.push("const isSubmitting = ref(false)\n")
+        vue_clean.push("watch(queryId, async (id, _old, onCleanup) => {\n")
+        vue_clean.push("  const controller = new AbortController()\n")
+        vue_clean.push("  onCleanup(() => controller.abort())\n")
+        vue_clean.push("  const res = await fetch('/api/items/' + id, { signal: controller.signal })\n")
+        vue_clean.push("  item.value = await res.json()\n")
+        vue_clean.push("})\n")
+        vue_clean.push("async function submitOrder(payload: object) {\n")
+        vue_clean.push("  if (isSubmitting.value) return\n")
+        vue_clean.push("  isSubmitting.value = true\n")
+        vue_clean.push("  try {\n")
+        vue_clean.push("    await fetch('/api/orders', { method: 'POST', body: JSON.stringify(payload) })\n")
+        vue_clean.push("  } finally {\n")
+        vue_clean.push("    isSubmitting.value = false\n")
+        vue_clean.push("  }\n")
+        vue_clean.push("}\n")
+        vue_clean.push("</script>\n")
+
+        std.sys.write_text(dir.join("OrderFormBuggy.vue")?, vue_buggy)?
+        std.sys.write_text(dir.join("OrderFormClean.vue")?, vue_clean)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 2u64
+        assert rep.total_hazards == 3u64
+        let saw_watch = false
+        let saw_submit = false
+        let saw_fs = false
+        for f in rep.findings {
+            assert f.file == "OrderFormBuggy.vue"
+            let .Some(p) = f.proof else {
+                assert false
+                return
+            }
+            assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
+            if f.hazard == "VUE_ASYNC_RACE" && f.line == 9u64 && f.function == "watch" { saw_watch = true }
+            if f.hazard == "VUE_ASYNC_RACE" && f.line == 13u64 && f.function == "submitOrder" { saw_submit = true }
+            if f.hazard == "NON_ATOMIC_STATE_WRITE" && f.line == 17u64 && f.function == "saveLocalState" { saw_fs = true }
+        }
+        assert saw_watch && saw_submit && saw_fs
+    }
+}
+
+test "scan_bicep_catches_catastrophic_state_hazards_and_zero_fps_on_hardened" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-scan-bicep-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let bicep_buggy = "param location string = resourceGroup().location\n"
+        bicep_buggy.push("resource dep 'Microsoft.Resources/deployments@2022-09-01' = {\n")
+        bicep_buggy.push("  name: 'wipe-all'\n")
+        bicep_buggy.push("  properties: {\n")
+        bicep_buggy.push("    mode: 'Complete'\n")
+        bicep_buggy.push("  }\n")
+        bicep_buggy.push("}\n")
+        bicep_buggy.push("resource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n")
+        bicep_buggy.push("  name: 'prod-kv'\n")
+        bicep_buggy.push("  location: location\n")
+        bicep_buggy.push("  properties: {\n")
+        bicep_buggy.push("    enableSoftDelete: false\n")
+        bicep_buggy.push("    enablePurgeProtection: false\n")
+        bicep_buggy.push("  }\n")
+        bicep_buggy.push("}\n")
+        bicep_buggy.push("resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n")
+        bicep_buggy.push("  name: 'prodstore01'\n")
+        bicep_buggy.push("  location: location\n")
+        bicep_buggy.push("  kind: 'StorageV2'\n")
+        bicep_buggy.push("  sku: { name: 'Standard_GRS' }\n")
+        bicep_buggy.push("}\n")
+        bicep_buggy.push("resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2023-04-15' = {\n")
+        bicep_buggy.push("  name: 'prod-cosmos'\n")
+        bicep_buggy.push("  location: location\n")
+        bicep_buggy.push("  properties: {\n")
+        bicep_buggy.push("    databaseAccountOfferType: 'Standard'\n")
+        bicep_buggy.push("  }\n")
+        bicep_buggy.push("}\n")
+        bicep_buggy.push("resource initScript 'Microsoft.Resources/deploymentScripts@2023-08-01' = {\n")
+        bicep_buggy.push("  name: 'seed-db'\n")
+        bicep_buggy.push("  location: location\n")
+        bicep_buggy.push("  kind: 'AzureCLI'\n")
+        bicep_buggy.push("  properties: {\n")
+        bicep_buggy.push("    forceUpdateTag: utcNow()\n")
+        bicep_buggy.push("    retentionInterval: 'PT1H'\n")
+        bicep_buggy.push("    scriptContent: 'az sql db create --name app'\n")
+        bicep_buggy.push("  }\n")
+        bicep_buggy.push("}\n")
+
+        // Hardened Bicep: Incremental mode, soft-delete + purge protection, blobServices retention, SQL & Cosmos backups, deterministic idempotent deploymentScript, plus existing read-only ref -> 0 FPs!
+        let bicep_clean = "param location string = resourceGroup().location\nparam scriptVersion string = 'v1'\n"
+        bicep_clean.push("resource existingKv 'Microsoft.KeyVault/vaults@2023-07-01' existing = {\n")
+        bicep_clean.push("  name: 'shared-kv'\n")
+        bicep_clean.push("}\n")
+        bicep_clean.push("resource dep 'Microsoft.Resources/deployments@2022-09-01' = {\n")
+        bicep_clean.push("  name: 'safe-inc'\n")
+        bicep_clean.push("  properties: { mode: 'Incremental' }\n")
+        bicep_clean.push("}\n")
+        bicep_clean.push("resource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n")
+        bicep_clean.push("  name: 'prod-kv'\n")
+        bicep_clean.push("  location: location\n")
+        bicep_clean.push("  properties: {\n")
+        bicep_clean.push("    enableSoftDelete: true\n")
+        bicep_clean.push("    enablePurgeProtection: true\n")
+        bicep_clean.push("  }\n")
+        bicep_clean.push("}\n")
+        bicep_clean.push("resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n")
+        bicep_clean.push("  name: 'prodstore01'\n")
+        bicep_clean.push("  location: location\n")
+        bicep_clean.push("  kind: 'StorageV2'\n")
+        bicep_clean.push("  sku: { name: 'Standard_GRS' }\n")
+        bicep_clean.push("}\n")
+        bicep_clean.push("resource blobSvc 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' = {\n")
+        bicep_clean.push("  parent: st\n")
+        bicep_clean.push("  name: 'default'\n")
+        bicep_clean.push("  properties: {\n")
+        bicep_clean.push("    deleteRetentionPolicy: { enabled: true, days: 14 }\n")
+        bicep_clean.push("  }\n")
+        bicep_clean.push("}\n")
+        bicep_clean.push("resource sqlDb 'Microsoft.Sql/servers/databases@2023-05-01-preview' = {\n")
+        bicep_clean.push("  name: 'srv/appdb'\n")
+        bicep_clean.push("  location: location\n")
+        bicep_clean.push("  properties: { requestedBackupStorageRedundancy: 'Geo' }\n")
+        bicep_clean.push("}\n")
+        bicep_clean.push("resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2023-04-15' = {\n")
+        bicep_clean.push("  name: 'prod-cosmos'\n")
+        bicep_clean.push("  location: location\n")
+        bicep_clean.push("  properties: {\n")
+        bicep_clean.push("    databaseAccountOfferType: 'Standard'\n")
+        bicep_clean.push("    backupPolicy: { type: 'Continuous' }\n")
+        bicep_clean.push("  }\n")
+        bicep_clean.push("}\n")
+        bicep_clean.push("resource initScript 'Microsoft.Resources/deploymentScripts@2023-08-01' = {\n")
+        bicep_clean.push("  name: 'seed-db'\n")
+        bicep_clean.push("  location: location\n")
+        bicep_clean.push("  kind: 'AzureCLI'\n")
+        bicep_clean.push("  properties: {\n")
+        bicep_clean.push("    forceUpdateTag: scriptVersion\n")
+        bicep_clean.push("    cleanupPreference: 'OnSuccess'\n")
+        bicep_clean.push("    retentionInterval: 'PT1H'\n")
+        bicep_clean.push("    scriptContent: 'az sql db show --name app || az sql db create --name app'\n")
+        bicep_clean.push("  }\n")
+        bicep_clean.push("}\n")
+
+        std.sys.write_text(dir.join("infra_buggy.bicep")?, bicep_buggy)?
+        std.sys.write_text(dir.join("infra_clean.bicep")?, bicep_clean)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 2u64
+        assert rep.total_hazards == 5u64
+        for f in rep.findings {
+            assert f.file == "infra_buggy.bicep"
+            assert f.hazard == "BICEP_STATE_HAZARD"
+            let .Some(p) = f.proof else {
+                assert false
+                return
+            }
+            assert p.model == "bicep-deploy-buggy"
+            assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
+        }
+    }
+}

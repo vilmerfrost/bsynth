@@ -196,6 +196,9 @@ priv fn torture_1_chaos_determinism_100x(fixed_runs: u64) -> Result<str, str>
         .QueueWorkerBuggy,
         .ToctouRaceBuggy,
         .SqliteWalBuggy,
+        .WorkflowDeployBuggy,
+        .VueAsyncBuggy,
+        .BicepDeployBuggy,
     ]
     for m in buggy_models {
         let rep = hunt(HuntConfig {
@@ -233,6 +236,9 @@ priv fn torture_1_chaos_determinism_100x(fixed_runs: u64) -> Result<str, str>
         .QueueWorkerFixed,
         .ToctouRaceFixed,
         .SqliteWalFixed,
+        .WorkflowDeployFixed,
+        .VueAsyncFixed,
+        .BicepDeployFixed,
     ]
     let total_timelines: u64 = 0u64
     for m in fixed_models {
@@ -252,7 +258,7 @@ priv fn torture_1_chaos_determinism_100x(fixed_runs: u64) -> Result<str, str>
         total_timelines = total_timelines + rep.runs_executed
     }
 
-    .Ok("5 buggy models 100/100 deterministic & shrunk <=5 steps; 5 hardened models ${total_timelines} timelines / 0 violations")
+    .Ok("8 buggy models 100/100 deterministic & shrunk <=5 steps; 8 hardened models ${total_timelines} timelines / 0 violations")
 }
 
 // ============================================================================
@@ -331,7 +337,20 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
     bl_clean.push("pub fn bl_save_safe(cfg_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {\n  std.sys.Fs.with_lock(cfg_path, .Exclusive) { =>\n    let cur = std.sys.Fs.read_text(cfg_path)?\n    std.sys.write_text(cfg_path, cur)?\n  }?\n}\n")
     bl_clean.push("pub fn bl_sqlite_safe() -> str {\n  let _a = \"PRAGMA journal_mode = WAL\"\n  let _b = \"PRAGMA synchronous = NORMAL\"\n  \"PRAGMA busy_timeout = 5000\"\n}\n")
 
+    // 6. GitHub Actions workflow (.github/workflows/*.yml: buggy vs hardened)
+    let wf_buggy = "name: Deploy Prod\non: [push]\nconcurrency:\n  group: prod\n  cancel-in-progress: true\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: az deployment group create --resource-group prod --template-file main.bicep\n"
+    let wf_clean = "name: Deploy Prod Safe\non: [push]\nconcurrency:\n  group: prod\n  cancel-in-progress: false\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: az deployment group create --resource-group prod --template-file main.bicep\n"
+
+    // 7. Vue SFC (.vue: buggy vs hardened)
+    let vue_buggy = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst data = ref(null)\nwatch(id, async (v) => {\n  const r = await fetch('/api/' + v)\n  data.value = await r.json()\n})\n</script>\n"
+    let vue_clean = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst data = ref(null)\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  data.value = await r.json()\n})\n</script>\n"
+
+    // 8. Azure Bicep (.bicep: buggy vs hardened)
+    let bicep_buggy = "resource dep 'Microsoft.Resources/deployments@2022-09-01' = {\n  name: 'wipe'\n  properties: { mode: 'Complete' }\n}\nresource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: 'kv'\n  location: 'eastus'\n  properties: { enableSoftDelete: false }\n}\n"
+    let bicep_clean = "resource dep 'Microsoft.Resources/deployments@2022-09-01' = {\n  name: 'safe'\n  properties: { mode: 'Incremental' }\n}\nresource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: 'kv'\n  location: 'eastus'\n  properties: { enableSoftDelete: true, enablePurgeProtection: true }\n}\n"
+
     let write_res: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(dir.join(".github/workflows")?)?
         std.sys.write_text(dir.join("buggy.py")?, py_buggy)?
         std.sys.write_text(dir.join("clean.py")?, py_clean)?
         std.sys.write_text(dir.join("buggy.ts")?, ts_buggy)?
@@ -342,6 +361,12 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         std.sys.write_text(dir.join("clean.rs")?, rs_clean)?
         std.sys.write_text(dir.join("buggy.blood")?, bl_buggy)?
         std.sys.write_text(dir.join("clean.blood")?, bl_clean)?
+        std.sys.write_text(dir.join(".github/workflows/buggy.yml")?, wf_buggy)?
+        std.sys.write_text(dir.join(".github/workflows/clean.yml")?, wf_clean)?
+        std.sys.write_text(dir.join("buggy.vue")?, vue_buggy)?
+        std.sys.write_text(dir.join("clean.vue")?, vue_clean)?
+        std.sys.write_text(dir.join("buggy.bicep")?, bicep_buggy)?
+        std.sys.write_text(dir.join("clean.bicep")?, bicep_clean)?
         .Ok(())
     } catch {
         std.sys.IoError { path, kind } => .Err("write failed (${kind.message()}): ${path}"),
@@ -359,13 +384,13 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         std.sys.IoError { path, kind } => { return .Err("scan failed (${kind.message()}): ${path}") },
     }
 
-    if rep.files_scanned != 10u64 {
-        return .Err("expected 10 polyglot files scanned, got ${rep.files_scanned}")
+    if rep.files_scanned != 16u64 {
+        return .Err("expected 16 polyglot files scanned, got ${rep.files_scanned}")
     }
 
     // Zero false positives allowed on any clean.* file!
     for f in rep.findings {
-        if f.file.starts_with("clean.") {
+        if f.file.starts_with("clean.") || f.file.ends_with("/clean.yml") {
             return .Err("FALSE POSITIVE on hardened file ${f.file}:${f.line} (${f.function}): ${f.hazard}")
         }
         let .Some(p) = f.proof else {
@@ -376,7 +401,7 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         }
     }
 
-    // Verify all 6 hazard classes AND all 5 languages caught!
+    // Verify all 9 hazard classes AND all 8 ecosystems caught!
     for c in rep.counts_by_class {
         if c.count == 0u64 {
             return .Err("hazard class ${c.hazard} had 0 detections in polyglot matrix")
@@ -387,21 +412,27 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
     let saw_go = false
     let saw_rs = false
     let saw_bl = false
+    let saw_wf = false
+    let saw_vue = false
+    let saw_bicep = false
     for f in rep.findings {
         if f.file == "buggy.py" { saw_py = true }
         if f.file == "buggy.ts" { saw_ts = true }
         if f.file == "buggy.go" { saw_go = true }
         if f.file == "buggy.rs" { saw_rs = true }
         if f.file == "buggy.blood" { saw_bl = true }
+        if f.file == ".github/workflows/buggy.yml" { saw_wf = true }
+        if f.file == "buggy.vue" { saw_vue = true }
+        if f.file == "buggy.bicep" { saw_bicep = true }
     }
-    if !(saw_py && saw_ts && saw_go && saw_rs && saw_bl) {
-        return .Err("missed at least one language in polyglot matrix")
+    if !(saw_py && saw_ts && saw_go && saw_rs && saw_bl && saw_wf && saw_vue && saw_bicep) {
+        return .Err("missed at least one language/ecosystem in polyglot matrix")
     }
-    if rep.total_hazards < 22u64 {
-        return .Err("expected >= 22 polyglot buggy hazards, got ${rep.total_hazards}")
+    if rep.total_hazards < 26u64 {
+        return .Err("expected >= 26 polyglot buggy hazards, got ${rep.total_hazards}")
     }
 
-    .Ok("10 polyglot files (Py/TS/Go/Rust/Blood+SQLite): ${rep.total_hazards} real hazards caught across all 6 classes, 0 FPs on hardened files")
+    .Ok("16 polyglot files (Py/TS/Go/Rust/Blood+SQLite/GHA/Vue/Bicep): ${rep.total_hazards} real hazards caught across all 9 classes, 0 FPs on hardened files")
 }
 
 // ============================================================================
