@@ -1,7 +1,7 @@
 namespace bsynth
 
 // Monster Adversarial Torture Suite (`bsynth torture-check --all [--json]`)
-// 10 end-to-end adversarial suites hammering every subsystem of bsynth inside disposable TempDirs.
+// 11 end-to-end adversarial suites hammering every subsystem of bsynth inside disposable TempDirs.
 
 @derive(std.Json, Eq)
 pub struct TortureSuiteResult {
@@ -1323,6 +1323,174 @@ priv fn torture_10_real_target_crash_fs_and_temp_cleanup() -> Result<str, str>
 }
 
 // ============================================================================
+// Torture 11: Real-World Fixture/Eval & Ephemeral CI Temp Redirect Precision
+// ============================================================================
+
+priv fn torture_11_fixture_and_ephemeral_ci_noise_filter() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    let dir = try {
+        std.r#test.TempDir.with_prefix("bsynth-t11-noise-")?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("TempDir failed (${kind.message()}): ${path}") },
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let py_direct = "import json\nfrom pathlib import Path\n\ndef put(root: Path, run_id: str, record: dict) -> None:\n    (root / f\"{run_id}.json\").write_text(json.dumps(record))\n"
+    let ts_direct = "import * as fs from 'node:fs'\nexport function saveMock(statePath: string, data: string): void {\n  fs.writeFileSync(statePath, data)\n}\n"
+    let go_direct = "package seed\nimport \"os\"\nfunc WriteSeed(statePath string, b []byte) error { return os.WriteFile(statePath, b, 0644) }\n"
+
+    let wf_ephemeral = "name: CI Ephemeral Scratch\n"
+    wf_ephemeral.push("on: [push]\n")
+    wf_ephemeral.push("concurrency:\n  group: deploy-staging\n  cancel-in-progress: false\n")
+    wf_ephemeral.push("jobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: staging\n    steps:\n")
+    wf_ephemeral.push("      - run: |\n")
+    wf_ephemeral.push("          printf '%s' \"$$SERVICE_ACCOUNT_JSON\" > /tmp/sa.json\n")
+    wf_ephemeral.push("          echo '{}' > \"$$RUNNER_TEMP/foo.json\"\n")
+    wf_ephemeral.push("          echo '{}' > \"$${{ runner.temp }}/evidence.json\"\n")
+    wf_ephemeral.push("          echo \"digest=123\" > \"$$GITHUB_OUTPUT\"\n")
+    wf_ephemeral.push("          echo \"MODE=prod\" > \"$$GITHUB_ENV\"\n")
+    wf_ephemeral.push("          echo \"## OK\" > \"$$GITHUB_STEP_SUMMARY\"\n")
+
+    let wf_race = "name: Deploy Without Concurrency\n"
+    wf_race.push("on: [push]\n")
+    wf_race.push("jobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n")
+    wf_race.push("      - run: |\n")
+    wf_race.push("          if ! bash infra/deploy-pr.sh \"$$PR_NUMBER\" > \"$$RUNNER_TEMP/deployment.json\"; then\n")
+    wf_race.push("            exit 1\n")
+    wf_race.push("          fi\n")
+
+    let wf_durable = "name: Deploy Durable Overwrite\n"
+    wf_durable.push("on: [push]\n")
+    wf_durable.push("concurrency:\n  group: deploy-durable\n  cancel-in-progress: false\n")
+    wf_durable.push("jobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n")
+    wf_durable.push("      - run: ./infra/deploy.sh > deployment.json\n")
+
+    let vue_bug = "<template><button @click=\"submitDecision\">Approve</button></template>\n"
+    vue_bug.push("<script setup lang=\"ts\">\n")
+    vue_bug.push("async function submitDecision(payload: object) {\n")
+    vue_bug.push("  await fetch('/api/review', { method: 'POST', body: JSON.stringify(payload) })\n")
+    vue_bug.push("}\n")
+    vue_bug.push("</script>\n")
+
+    let bicep_bug = "param location string = resourceGroup().location\n"
+    bicep_bug.push("resource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n")
+    bicep_bug.push("  name: 'prod-kv'\n")
+    bicep_bug.push("  location: location\n")
+    bicep_bug.push("  properties: {\n")
+    bicep_bug.push("    enableSoftDelete: true\n")
+    bicep_bug.push("  }\n")
+    bicep_bug.push("}\n")
+
+    let lease_bug = "import os, time\nfrom pathlib import Path\n\ndef clear_stale_lock(lock_path: Path) -> None:\n    if time.time() - lock_path.stat().st_mtime > 30:\n        os.unlink(lock_path)\n"
+
+    let setup: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(dir.join("config/evals")?)?
+        std.sys.Fs.make_dir_all(dir.join("pkg/fixtures")?)?
+        std.sys.Fs.make_dir_all(dir.join("pkg/testdata")?)?
+        std.sys.Fs.make_dir_all(dir.join("pkg/__mocks__")?)?
+        std.sys.Fs.make_dir_all(dir.join("ci")?)?
+        std.sys.Fs.make_dir_all(dir.join(".github/workflows")?)?
+        std.sys.Fs.make_dir_all(dir.join("web")?)?
+        std.sys.Fs.make_dir_all(dir.join("infra")?)?
+
+        // 7 noise files: fixtures, evals, testdata, __mocks__, canary harness, ephemeral CI temp redirects
+        std.sys.write_text(dir.join("config/evals/guard_fixture.py")?, py_direct)?
+        std.sys.write_text(dir.join("pkg/db_fixtures.py")?, py_direct)?
+        std.sys.write_text(dir.join("pkg/fixtures/state_helper.py")?, py_direct)?
+        std.sys.write_text(dir.join("pkg/testdata/seed_state.go")?, go_direct)?
+        std.sys.write_text(dir.join("pkg/__mocks__/session.ts")?, ts_direct)?
+        std.sys.write_text(dir.join("ci/app_canary_shadow.py")?, py_direct)?
+        std.sys.write_text(dir.join(".github/workflows/ci_ephemeral.yml")?, wf_ephemeral)?
+
+        // 6 real production hazard files covering store.py, WORKFLOW_CONCURRENCY_RACE, durable workflow write, VUE_ASYNC_RACE, BICEP_STATE_HAZARD, LEASE_WITHOUT_FENCING
+        std.sys.write_text(dir.join("store.py")?, py_direct)?
+        std.sys.write_text(dir.join(".github/workflows/deploy_race.yml")?, wf_race)?
+        std.sys.write_text(dir.join(".github/workflows/deploy_durable.yml")?, wf_durable)?
+        std.sys.write_text(dir.join("web/ReviewPanel.vue")?, vue_bug)?
+        std.sys.write_text(dir.join("infra/keyvault.bicep")?, bicep_bug)?
+        std.sys.write_text(dir.join("lock_manager.py")?, lease_bug)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("write fixture failed (${kind.message()}): ${path}"),
+    }
+    let _ = setup?
+
+    let rep = try {
+        scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("scan_repo failed (${kind.message()}): ${path}") },
+    }
+
+    if rep.files_scanned != 7u64 {
+        return .Err("expected 7 prod/workflow files scanned by default, got ${rep.files_scanned}")
+    }
+    if rep.total_hazards != 6u64 {
+        return .Err("expected exactly 6 real hazards (0 fixture/ephemeral-CI FPs), got ${rep.total_hazards}")
+    }
+
+    let saw_store = false
+    let saw_wf_race = false
+    let saw_wf_durable = false
+    let saw_vue = false
+    let saw_bicep = false
+    let saw_lease = false
+
+    for f in rep.findings {
+        if f.file == ".github/workflows/ci_ephemeral.yml"
+            || f.file.contains("_fixture")
+            || f.file.contains("fixtures/")
+            || f.file.contains("evals/")
+            || f.file.contains("testdata/")
+            || f.file.contains("__mocks__/")
+            || f.file.contains("_canary_")
+        {
+            return .Err("false alarm leaked through noise filter: ${f.hazard} in ${f.file}:${f.line}")
+        }
+        let .Some(p) = f.proof else {
+            return .Err("missing --prove trace for ${f.hazard} in ${f.file}")
+        }
+        if p.shrunk_steps == 0u64 || p.shrunk_steps > 4u64 {
+            return .Err("shrunk proof out of bounds (${p.shrunk_steps}) for ${f.hazard}")
+        }
+        if f.file == "store.py" && f.hazard == "NON_ATOMIC_STATE_WRITE" { saw_store = true }
+        if f.file == ".github/workflows/deploy_race.yml" && f.hazard == "WORKFLOW_CONCURRENCY_RACE" { saw_wf_race = true }
+        if f.file == ".github/workflows/deploy_race.yml" && f.hazard == "NON_ATOMIC_STATE_WRITE" {
+            return .Err("ephemeral $$RUNNER_TEMP redirect in deploy_race.yml falsely flagged as NON_ATOMIC_STATE_WRITE")
+        }
+        if f.file == ".github/workflows/deploy_durable.yml" && f.hazard == "NON_ATOMIC_STATE_WRITE" { saw_wf_durable = true }
+        if f.file == "web/ReviewPanel.vue" && f.hazard == "VUE_ASYNC_RACE" { saw_vue = true }
+        if f.file == "infra/keyvault.bicep" && f.hazard == "BICEP_STATE_HAZARD" { saw_bicep = true }
+        if f.file == "lock_manager.py" && f.hazard == "LEASE_WITHOUT_FENCING" { saw_lease = true }
+    }
+    if !(saw_store && saw_wf_race && saw_wf_durable && saw_vue && saw_bicep && saw_lease) {
+        return .Err("missed real hazard(s): store=${saw_store} wf_race=${saw_wf_race} wf_durable=${saw_wf_durable} vue=${saw_vue} bicep=${saw_bicep} lease=${saw_lease}")
+    }
+
+    // Confirm --include-tests still scans all 6 excluded fixture/eval/testdata/__mocks__/canary files.
+    let rep_inc = try {
+        scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: true,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("scan_repo --include-tests failed (${kind.message()}): ${path}") },
+    }
+    if rep_inc.files_scanned != 13u64 || rep_inc.total_hazards != 12u64 {
+        return .Err("--include-tests expected 13 files / 12 hazards, got ${rep_inc.files_scanned} / ${rep_inc.total_hazards}")
+    }
+
+    .Ok("0 false alarms on *_fixture/_fixtures/fixtures/evals/testdata/__mocks__/canary + CI /tmp & $$RUNNER_TEMP & $${{ runner.temp }} & $$GITHUB_OUTPUT; caught all 6 real hazards (store.py, WORKFLOW_CONCURRENCY_RACE, durable deploy.sh >, VUE_ASYNC_RACE, BICEP_STATE_HAZARD, LEASE_WITHOUT_FENCING)")
+}
+
+// ============================================================================
 // Suite Runner & Formatters (`bsynth torture-check --all [--json]`)
 // ============================================================================
 
@@ -1372,7 +1540,7 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let total_timer = std.time.Timer.start()
-    let suites = Vec.with_capacity<TortureSuiteResult>(10u64)
+    let suites = Vec.with_capacity<TortureSuiteResult>(11u64)
     let runs_fixed = if cfg.fixed_chaos_runs == 0u64 { 100000u64 } else { cfg.fixed_chaos_runs }
 
     if tt_should_run(cfg.only, "torture_1_chaos_determinism_100x") {
@@ -1424,6 +1592,11 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let t = std.time.Timer.start()
         let r = torture_10_real_target_crash_fs_and_temp_cleanup()
         tt_record(mut suites, 10u64, "torture_10_real_target_crash_fs_and_temp_cleanup", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_11_fixture_and_ephemeral_ci_noise_filter") {
+        let t = std.time.Timer.start()
+        let r = torture_11_fixture_and_ephemeral_ci_noise_filter()
+        tt_record(mut suites, 11u64, "torture_11_fixture_and_ephemeral_ci_noise_filter", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
 
     let passed: u64 = 0u64

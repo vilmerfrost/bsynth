@@ -114,3 +114,15 @@ test "torture_10_real_target_crash_fs_and_temp_cleanup_in_unit_test" {
         assert decoded == rep
     }
 }
+
+test "torture_11_fixture_and_ephemeral_ci_noise_filter_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_11_fixture_and_ephemeral_ci_noise_filter",
+            fixed_chaos_runs: 1000u64,
+        })
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+        assert rep.failed == 0u64
+    }
+}
