@@ -34,6 +34,43 @@ test "scan CLI audits all suppressed findings before applying the display cap" {
     }
 }
 
+priv fn suppressed_lines(lang: SourceLang, file: str, src: str) -> (str, str) {
+    let rows = Vec.new<RawFinding>()
+    analyze_source_file(file, lang, src, mut rows)
+    annotate_pragmas(src, lang, mut rows)
+    let open = Vec.new<str>()
+    let hidden = Vec.new<str>()
+    for r in rows {
+        if r.kind != .NonAtomicStateWrite { continue }
+        if r.reason.is_empty() { open.push("${r.line}") } else { hidden.push("${r.line}") }
+    }
+    (std.text.join(open, " "), std.text.join(hidden, " "))
+}
+
+test "a trailing comment covers its own line only" {
+    let py = "def save(state_path, d):\n    state_path.write_text(d) # bsynth-ok: guarded by caller flock\n    state_path.write_text(d)\n"
+    assert suppressed_lines(.Python, "state.py", py) == ("3", "2")
+    let alone = "def save(state_path, d):\n    # bsynth-ok: guarded by caller flock\n    state_path.write_text(d)\n    state_path.write_text(d)\n"
+    assert suppressed_lines(.Python, "state.py", alone) == ("4", "3")
+    let other = "def save(state_path, d):\n    prepare(d) # bsynth-ok: guarded by caller flock\n    state_path.write_text(d)\n"
+    assert suppressed_lines(.Python, "state.py", other) == ("3", "")
+    let go = "package p\nfunc save(b []byte) {\n\tos.WriteFile(\"state.json\", b, 0644) // bsynth-ok: guarded by caller flock\n\tos.WriteFile(\"state.json\", b, 0644)\n}\n"
+    assert suppressed_lines(.Go, "state.go", go) == ("4", "3")
+}
+
+test "every redirect of a workflow step is reported" {
+    let yml = "on: push\njobs:\n  a:\n    steps:\n      - run: |\n          echo 1 > app.state.json # bsynth-ok: single runner only\n          echo 2 > app.state.json\n"
+    assert suppressed_lines(.GhWorkflow, ".github/workflows/ci.yml", yml) == ("7", "6")
+}
+
+test "pr-check reaches a subdirectory and hides no second write" {
+    provide { std.sys.Host } {
+        let result = torture_13_subdir_and_second_write()
+        if result is .Err(why) { dbg(why.clone()) }
+        assert result is .Ok(_)
+    }
+}
+
 test "pr-check keeps critical and audits noncritical hazards" {
     provide { std.sys.Host } {
         let result = torture_12_audited_triage()

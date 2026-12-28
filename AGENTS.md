@@ -24,10 +24,10 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bsynth`)
-- Run `./bsynth torture-check --all --json` (`12/12` torture checks) after scanner, chaos-engine, shrinker, SARIF, or MCP edits.
+- Run `./bsynth torture-check --all --json` (`13/13` torture checks) after scanner, chaos-engine, shrinker, SARIF, or MCP edits.
 - Preserve deterministic seed replay (`--seed`), SARIF 2.1.0 schema compliance (`--sarif`), sub-millisecond MCP `check_file` latency, `bsynth scan` exiting `1` on any hazard (including `HIGH`), and `BSYNTH_OFF=1` scoping (`pr-check`, `nightwatch`, MCP only; does NOT stop `scan`).
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
 ### PR triage and audited exceptions
 
-`pr-check` scans each touched file in full by default. Use `--changed-lines-only` for added or replaced lines only. With `--include-dirty`, this uses working tree line numbers and includes untracked files. `scan` and `pr-check` accept `# bsynth-ok: guarded by caller flock` or `// bsynth-ok: guarded by caller flock` on a finding or the preceding line. Use the source language’s comment syntax. A trimmed reason needs eight characters. CRITICAL findings always remain. Review `suppressed_count` and `suppressed` in JSON, including when display limits apply.
+`pr-check` scans each touched file in full by default. Use `--changed-lines-only` for added or replaced lines only. `--repo` may name a subdirectory: only changed files below it are checked, with paths from the top of the repository. With `--include-dirty`, this uses working tree line numbers and includes untracked files. `scan` and `pr-check` accept `# bsynth-ok: guarded by caller flock` or `// bsynth-ok: guarded by caller flock` behind the finding itself or alone on the line above it. A comment behind code never covers the next line, and every hazard line in a function is its own finding. Use the source language’s comment syntax. A trimmed reason needs eight characters. CRITICAL findings always remain. Review `suppressed_count` and `suppressed` in JSON, including when display limits apply.

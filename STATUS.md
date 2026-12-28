@@ -1,7 +1,7 @@
 # bsynth Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. The torture gate is `12/12`.
+- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. The torture gate is `13/13`.
 
 ## Milestones
 

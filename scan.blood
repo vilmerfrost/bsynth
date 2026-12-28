@@ -2830,13 +2830,6 @@ priv fn analyze_fn_block(
         "replace_atomic",
     ])
 
-    let saw_non_atomic = false
-    let saw_rmw = false
-    let saw_rename_no_fsync = false
-    let saw_lease = false
-    let saw_toctou = false
-    let saw_sqlite = false
-
     let n = blk.lines.len()
 
     // Pre-collect file-rename indices for proximity checks.
@@ -2916,8 +2909,9 @@ priv fn analyze_fn_block(
             }
         }
 
+        // Every hazard line is its own finding: a suppressed first one must not hide a second.
         // 1. NON_ATOMIC_STATE_WRITE
-        if !saw_non_atomic && is_direct_write_line(code, lang) {
+        if is_direct_write_line(code, lang) {
             let followed_by_rename = for ri in rename_indices {
                 if ri >= idx && ri <= idx + 30u64 {
                     break true
@@ -2952,7 +2946,6 @@ priv fn analyze_fn_block(
                 && !in_temp_staging
                 && (is_state_like(low) || is_state_like(fn_lower))
             {
-                saw_non_atomic = true
                 out.push(RawFinding {
                     kind: .NonAtomicStateWrite,
                     file: rel_file.clone(),
@@ -2965,7 +2958,7 @@ priv fn analyze_fn_block(
         }
 
         // 2. UNLOCKED_RMW
-        if !saw_rmw && !has_lock && !read_targets.is_empty() && is_any_write_line(code, lang) {
+        if !has_lock && !read_targets.is_empty() && is_any_write_line(code, lang) {
             let matched_target = for ri in 0..read_targets.len() {
                 let rt = read_targets[ri]
                 let rline = read_lines[ri]
@@ -2976,7 +2969,6 @@ priv fn analyze_fn_block(
                 ""
             }
             if !matched_target.is_empty() && !is_test_fixture_helper_context(fn_lower, body_lower, low) {
-                saw_rmw = true
                 out.push(RawFinding {
                     kind: .UnlockedRmw,
                     file: rel_file.clone(),
@@ -2989,7 +2981,7 @@ priv fn analyze_fn_block(
         }
 
         // 3. RENAME_WITHOUT_FSYNC (fsync MUST occur BEFORE the rename, not only on dir_fd after rename!)
-        if !saw_rename_no_fsync && has_any_temp_write && is_file_rename_line(code, lang) {
+        if has_any_temp_write && is_file_rename_line(code, lang) {
             let write_before = false
             let fsync_before = false
             for prev in 0..idx {
@@ -3013,7 +3005,6 @@ priv fn analyze_fn_block(
                 }
             }
             if write_before && !fsync_before {
-                saw_rename_no_fsync = true
                 let sev = classify_rename_without_fsync_severity(RenameSeverityCtx {
                     rel_file: rel_file.clone(),
                     fn_lower: fn_lower.clone(),
@@ -3033,14 +3024,13 @@ priv fn analyze_fn_block(
         }
 
         // 4. LEASE_WITHOUT_FENCING
-        if !saw_lease && !has_fencing && is_lease_context(body_stripped_lower, fn_lower) {
+        if !has_fencing && is_lease_context(body_stripped_lower, fn_lower) {
             if first_ttl_line is .Some(tline) {
                 if ln.line_no >= tline
                     && (ln.line_no - tline) <= 45u64
                     && is_takeover_mutation(code, lang)
                     && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
                 {
-                    saw_lease = true
                     out.push(RawFinding {
                         kind: .LeaseWithoutFencing,
                         file: rel_file.clone(),
@@ -3054,7 +3044,7 @@ priv fn analyze_fn_block(
         }
 
         // 5. TOCTOU_CHECK_THEN_ACT
-        if !saw_toctou && !has_toctou_guard && !toctou_checks.is_empty() {
+        if !has_toctou_guard && !toctou_checks.is_empty() {
             let matched_toctou = for ci in 0..toctou_checks.len() {
                 let tc = toctou_checks[ci]
                 if ln.line_no >= tc.line_no && (ln.line_no - tc.line_no) <= 25u64 {
@@ -3074,7 +3064,6 @@ priv fn analyze_fn_block(
                 ""
             }
             if !matched_toctou.is_empty() {
-                saw_toctou = true
                 out.push(RawFinding {
                     kind: .ToctouCheckThenAct,
                     file: rel_file.clone(),
@@ -3087,54 +3076,49 @@ priv fn analyze_fn_block(
         }
 
         // 6. SQLITE_UNSAFE_TX (PRAGMA synchronous=OFF left on, WAL missing busy_timeout, or deferred BEGIN write tx)
-        if !saw_sqlite {
-            // 6a. PRAGMA synchronous = OFF left on without restoring NORMAL/FULL later in function.
-            if is_sqlite_sync_off_line(low) {
-                let restored_later = for after in (idx + 1u64)..n {
-                    if is_sqlite_sync_restore_line(to_ascii_lower(blk.lines[after].code)) {
-                        break true
-                    }
-                } else {
-                    false
+        // 6a. PRAGMA synchronous = OFF left on without restoring NORMAL/FULL later in function.
+        if is_sqlite_sync_off_line(low) {
+            let restored_later = for after in (idx + 1u64)..n {
+                if is_sqlite_sync_restore_line(to_ascii_lower(blk.lines[after].code)) {
+                    break true
                 }
-                if !restored_later {
-                    saw_sqlite = true
-                    out.push(RawFinding {
-                        kind: .SqliteUnsafeTx,
-                        file: rel_file.clone(),
-                        line: ln.line_no,
-                        function: blk.name.clone(),
-                        detail: "PRAGMA synchronous=OFF left enabled in '${blk.name}' without restoring NORMAL/FULL (vulnerable to SQLite corruption on crash)",
-                        snippet: redact_secret_snippet(ln.raw),
-                    })
-                }
-            } else if is_sqlite_wal_enable_line(low) && !has_sqlite_busy_timeout(body_lower) && !file_has_busy_timeout {
-                // 6b. WAL-mode connection helper missing busy_timeout.
-                saw_sqlite = true
+            } else {
+                false
+            }
+            if !restored_later {
                 out.push(RawFinding {
                     kind: .SqliteUnsafeTx,
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: blk.name.clone(),
-                    detail: "SQLite WAL mode enabled in '${blk.name}' without configuring PRAGMA busy_timeout (vulnerable to immediate SQLITE_BUSY under concurrent writers)",
-                    snippet: redact_secret_snippet(ln.raw),
-                })
-            } else if file_is_sqlite
-                && is_sqlite_deferred_begin_line(low, lang)
-                && fn_has_sqlite_write_sql(body_lower)
-                && !fn_has_sqlite_immediate_guard(body_lower, file_lower)
-            {
-                // 6c. Multi-writer SQLite write transaction using deferred BEGIN instead of BEGIN IMMEDIATE.
-                saw_sqlite = true
-                out.push(RawFinding {
-                    kind: .SqliteUnsafeTx,
-                    file: rel_file.clone(),
-                    line: ln.line_no,
-                    function: blk.name.clone(),
-                    detail: "SQLite write transaction in '${blk.name}' uses deferred BEGIN without BEGIN IMMEDIATE (vulnerable to SQLITE_BUSY write upgrade deadlock)",
+                    detail: "PRAGMA synchronous=OFF left enabled in '${blk.name}' without restoring NORMAL/FULL (vulnerable to SQLite corruption on crash)",
                     snippet: redact_secret_snippet(ln.raw),
                 })
             }
+        } else if is_sqlite_wal_enable_line(low) && !has_sqlite_busy_timeout(body_lower) && !file_has_busy_timeout {
+            // 6b. WAL-mode connection helper missing busy_timeout.
+            out.push(RawFinding {
+                kind: .SqliteUnsafeTx,
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: blk.name.clone(),
+                detail: "SQLite WAL mode enabled in '${blk.name}' without configuring PRAGMA busy_timeout (vulnerable to immediate SQLITE_BUSY under concurrent writers)",
+                snippet: redact_secret_snippet(ln.raw),
+            })
+        } else if file_is_sqlite
+            && is_sqlite_deferred_begin_line(low, lang)
+            && fn_has_sqlite_write_sql(body_lower)
+            && !fn_has_sqlite_immediate_guard(body_lower, file_lower)
+        {
+            // 6c. Multi-writer SQLite write transaction using deferred BEGIN instead of BEGIN IMMEDIATE.
+            out.push(RawFinding {
+                kind: .SqliteUnsafeTx,
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: blk.name.clone(),
+                detail: "SQLite write transaction in '${blk.name}' uses deferred BEGIN without BEGIN IMMEDIATE (vulnerable to SQLITE_BUSY write upgrade deadlock)",
+                snippet: redact_secret_snippet(ln.raw),
+            })
         }
     }
 }
@@ -3320,7 +3304,6 @@ priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFindin
     let has_concurrency = false
     let cancel_true_line: Option<(u64, str)> = .None
     let deploy_line: Option<(u64, str)> = .None
-    let saw_shell_non_atomic = false
     let in_run_block = false
     let run_indent: u64 = 0u64
     let run_lines = Vec.new<(u64, str, str)>()
@@ -3338,7 +3321,7 @@ priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFindin
 
         if in_run_block && ind <= run_indent {
             // Flush completed `run:` block checking for non-atomic redirects without `mv`.
-            if !saw_shell_non_atomic && !run_lines.is_empty() {
+            if !run_lines.is_empty() {
                 let has_mv = for (_, _, rlow) in run_lines {
                     if rlow.contains("mv ") || rlow.contains("\tmv ") || rlow.starts_with("mv ") {
                         break true
@@ -3349,7 +3332,6 @@ priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFindin
                 if !has_mv {
                     for (rln, rraw, rlow) in run_lines {
                         if is_shell_non_atomic_state_redirect(rlow) {
-                            saw_shell_non_atomic = true
                             out.push(RawFinding {
                                 kind: .NonAtomicStateWrite,
                                 file: rel_file.clone(),
@@ -3358,7 +3340,6 @@ priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFindin
                                 detail: "Inline workflow `run:` step directly overwrites state/config file with `>` without temp file + `mv`",
                                 snippet: redact_secret_snippet(rraw),
                             })
-                            break
                         }
                     }
                 }
@@ -3387,8 +3368,7 @@ priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFindin
                 in_run_block = true
                 run_indent = ind
                 run_lines = Vec.new<(u64, str, str)>()
-            } else if !saw_shell_non_atomic && !after_run.contains("mv ") && is_shell_non_atomic_state_redirect(after_run) {
-                saw_shell_non_atomic = true
+            } else if !after_run.contains("mv ") && is_shell_non_atomic_state_redirect(after_run) {
                 out.push(RawFinding {
                     kind: .NonAtomicStateWrite,
                     file: rel_file.clone(),
@@ -3404,7 +3384,7 @@ priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFindin
     }
 
     // Flush trailing `run:` block at EOF.
-    if in_run_block && !saw_shell_non_atomic && !run_lines.is_empty() {
+    if in_run_block && !run_lines.is_empty() {
         let has_mv = for (_, _, rlow) in run_lines {
             if rlow.contains("mv ") || rlow.contains("\tmv ") || rlow.starts_with("mv ") {
                 break true
@@ -3423,7 +3403,6 @@ priv fn analyze_gh_workflow(rel_file: str, raw_text: str, mut out: Vec<RawFindin
                         detail: "Inline workflow `run:` step directly overwrites state/config file with `>` without temp file + `mv`",
                         snippet: redact_secret_snippet(rraw),
                     })
-                    break
                 }
             }
         }

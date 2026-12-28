@@ -24,7 +24,8 @@ priv fn annotate_pragmas(text: str, lang: SourceLang, mut rows: Vec<RawFinding>)
         let n = rows[i].line
         if n == 0 || n > lines.len() { continue }
         let reason = pragma_reason(lines[n - 1], lang)
-        if reason.is_empty() && n > 1 {
+        // A comment behind code belongs to that code; only a comment on its own line covers the next.
+        if reason.is_empty() && n > 1 && strip_line_comment(lines[n - 2], lang).trim().is_empty() {
             reason = pragma_reason(lines[n - 2], lang)
         }
         rows[i].reason = reason

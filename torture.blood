@@ -1533,6 +1533,46 @@ priv fn torture_12_audited_triage() -> Result<str, str>
     }
 }
 
+priv fn torture_13_subdir_and_second_write() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-subdir-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        for sub_dir in ["services/api", "services/api2"] {
+            std.sys.Fs.make_dir_all(std.path.join(repo, sub_dir))?
+            std.sys.write_text(std.path.join(repo, "$sub_dir/state.py"), "import json\n")?
+        }
+        let _ = tt_commit_all(repo, "baseline")?
+        let _ = tt_git(repo, ["checkout", "-q", "-b", "work"])?
+        let src = "import json\ndef save(state_path, d):\n    state_path.write_text(json.dumps(d)) # bsynth-ok: guarded by caller flock\n    state_path.write_text(json.dumps(d))\n"
+        for sub_dir in ["services/api", "services/api2"] {
+            std.sys.write_text(std.path.join(repo, "$sub_dir/state.py"), src)?
+        }
+        let _ = tt_commit_all(repo, "two writes each")?
+        std.sys.write_text(std.path.join(repo, "services/api/new_state.py"), "def save(state_path, d):\n    state_path.write_text(d)\n")?
+        let cfg = PrCheckConfig { repo_path: std.path.join(repo, "services/api"), base_ref: "main", head_ref: "HEAD",
+            include_dirty: false, prove: false, max_findings: 0, fail_on: .High, include_tests: false }
+        let committed = run_pr_check(cfg)?
+        cfg.changed_lines_only = true
+        cfg.include_dirty = true
+        let dirty = run_pr_check(cfg)?
+        cfg.repo_path = repo.clone()
+        cfg.include_dirty = false
+        let whole = run_pr_check(cfg)?
+        if committed.status != "FAIL" || committed.files_scanned != 1 || committed.changed_files != ["services/api/state.py"] ||
+            committed.total_hazards != 1 || committed.findings[0].line != 4 || committed.suppressed_count != 1 ||
+            dirty.files_scanned != 2 || dirty.total_hazards != 2 || whole.files_scanned != 2 || whole.total_hazards != 2 {
+            return .Err("${format_pr_check_json(committed)}${format_pr_check_json(dirty)}${format_pr_check_json(whole)}")
+        }
+        .Ok("subdir scanned=1 hazards=1 (line 4) suppressed=1, with dirty files=2, whole repo=2")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 pub struct TortureConfig {
     pub only: str,
     pub fixed_chaos_runs: u64,
@@ -1579,7 +1619,7 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let total_timer = std.time.Timer.start()
-    let suites = Vec.with_capacity<TortureSuiteResult>(12u64)
+    let suites = Vec.with_capacity<TortureSuiteResult>(13u64)
     let runs_fixed = if cfg.fixed_chaos_runs == 0u64 { 100000u64 } else { cfg.fixed_chaos_runs }
 
     if tt_should_run(cfg.only, "torture_1_chaos_determinism_100x") {
@@ -1642,6 +1682,11 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let t = std.time.Timer.start()
         let r = torture_12_audited_triage()
         tt_record(mut suites, 12u64, "torture_12_audited_triage", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_13_subdir_and_second_write") {
+        let t = std.time.Timer.start()
+        let r = torture_13_subdir_and_second_write()
+        tt_record(mut suites, 13u64, "torture_13_subdir_and_second_write", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
 
     let passed: u64 = 0u64

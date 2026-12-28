@@ -120,6 +120,16 @@ priv fn run_git_readonly(repo_root: str, git_args: Vec<str>) -> GitReadResult
     }
 }
 
+/// Git names changed files from the top of the repository. For a `--repo` below it, returns that top
+/// and the prefix of the files to check, such as `api/`. Outside a repository, git reports the
+/// error later.
+priv fn repo_top_and_prefix(dir: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let res = run_git_readonly(dir, ["rev-parse", "--show-prefix", "--show-toplevel"])
+    let lines = res.stdout.lines()
+    if !res.ok || lines.len() != 2 || lines[0].is_empty() || lines[1].is_empty() { return (dir.clone(), "") }
+    (std.sys.Fs.resolve(lines[1])?, lines[0].clone())
+}
+
 priv fn strip_surrounding_quotes(s: str) -> str {
     let t = s.trim()
     if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
@@ -284,8 +294,11 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         }
     }
 
-    let root = std.sys.Fs.resolve(cfg.repo_path)?
-    let changed = collect_pr_changed_files(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty)?
+    let (root, prefix) = repo_top_and_prefix(std.sys.Fs.resolve(cfg.repo_path)?)?
+    let changed = Vec.new<str>()
+    for file in collect_pr_changed_files(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty)? {
+        if file.starts_with(prefix) { changed.push(file.clone()) }
+    }
     let scope: Option<Vec<ChangedSpan>> = if cfg.changed_lines_only {
         .Some(pr_line_spans(root, cfg)?)
     } else { .None }
