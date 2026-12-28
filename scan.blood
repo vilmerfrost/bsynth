@@ -195,11 +195,26 @@ priv enum SourceLang {
 
 priv struct RawFinding {
     kind: HazardKind,
+    severity: str = "",
     file: str,
     line: u64,
     function: str,
     detail: str,
     snippet: str,
+}
+
+priv fn raw_finding_severity(rf: RawFinding) -> str {
+    if !rf.severity.is_empty() {
+        return rf.severity.clone()
+    }
+    rf.kind.severity()
+}
+
+priv fn severity_level_rank(sev: str) -> u64 {
+    if sev == "CRITICAL" { return 0u64 }
+    if sev == "HIGH" { return 1u64 }
+    if sev == "MEDIUM" { return 2u64 }
+    3u64
 }
 
 priv struct IgnoreRule {
@@ -1244,6 +1259,136 @@ priv fn is_temp_target(line_lower: str) -> bool {
     ])
 }
 
+priv fn is_test_fixture_helper_context(fn_lower: str, body_lower: str, line_lower: str) -> bool {
+    if has_any_marker(fn_lower, [
+        "fixture",
+        "selftest",
+        "self_test",
+        "test_helper",
+        "make_test_",
+        "setup_test",
+        "mock_",
+        "fake_",
+        "stub_",
+        "_canary",
+        "canary_",
+    ]) {
+        return true
+    }
+    if has_any_marker(line_lower, [
+        "tmp_path",
+        "self.tmp",
+        "tmpdir",
+        "tmp_dir",
+        "mkdtemp",
+        "scratch",
+    ]) {
+        return true
+    }
+    if has_any_marker(body_lower, [
+        "tmp_path",
+        "self.tmp",
+        "tmpdir",
+        "tmp_dir",
+        "mkdtemp(",
+        "temporarydirectory(",
+        "scratch.resolve()",
+    ]) {
+        return true
+    }
+    false
+}
+
+priv struct RenameSeverityCtx {
+    rel_file: str,
+    fn_lower: str,
+    line_lower: str,
+    body_lower: str,
+}
+
+priv fn classify_rename_without_fsync_severity(c: RenameSeverityCtx) -> str {
+    let base_low = to_ascii_lower(path_basename(c.rel_file))
+    let ctx = "${base_low} ${c.fn_lower} ${c.line_lower}"
+    let strong_durable = has_any_marker(ctx, [
+        "lease",
+        "lock",
+        "journal",
+        "ledger",
+        "registry",
+        "register",
+        ".db",
+        "sqlite",
+        "manifest",
+        "receipt",
+        "queue",
+        "checkpoint",
+        "handoff",
+        "approval",
+        "claim",
+        "state",
+        "config",
+        "store",
+        "schema",
+        "migration",
+        "order",
+        "credential",
+        "policy",
+        "profile",
+        "machine",
+        "spend",
+    ])
+    let ephemeral = has_any_marker(ctx, [
+        "cache",
+        "tab",
+        "session",
+        "preview",
+        "wheel",
+        "ui_",
+        "_ui",
+        "sidebar",
+        "badge",
+        "thumb",
+        "scratch",
+        "ephemeral",
+        "timing",
+        "telemetry",
+        "metrics",
+        "notice",
+        "staging",
+    ]) || has_any_marker(to_ascii_lower(c.rel_file), [
+        "/ui/",
+        "/tmp/",
+        "/temp/",
+    ]) || has_any_marker(base_low, [
+        "tmp",
+        "temp",
+    ])
+    if ephemeral && !strong_durable {
+        return "MEDIUM"
+    }
+    // Check rename target specifically when the file/fn name wasn't decisive (e.g. session/cache/tab files using generic `os.replace(tmp, path)`).
+    if !strong_durable && has_any_marker(c.body_lower, [
+        "cache",
+        "preview",
+        "session",
+        "browser",
+        "tabs",
+    ]) && !has_any_marker(c.body_lower, [
+        "lease",
+        "journal",
+        "ledger",
+        "registry",
+        "sqlite",
+        "manifest",
+        "receipt",
+        "queue",
+        "checkpoint",
+    ]) {
+        return "MEDIUM"
+    }
+    "HIGH"
+}
+
 priv fn is_non_state_output_line(line_lower: str, body_lower: str) -> bool {
     // Skip static HTML/CSS/SVG/diagnostic profile dumps (not persistent app state).
     if has_any_marker(line_lower, [
@@ -1831,10 +1976,7 @@ priv fn is_lease_context(body_lower: str, fn_lower: str) -> bool {
     ])
 }
 
-priv fn is_takeover_mutation(code: str, lang: SourceLang) -> bool {
-    if is_any_write_line(code, lang) {
-        return true
-    }
+priv fn is_unlink_or_remove_line(code: str) -> bool {
     let lower = to_ascii_lower(code)
     has_any_marker(lower, [
         ".unlink(",
@@ -1845,6 +1987,56 @@ priv fn is_takeover_mutation(code: str, lang: SourceLang) -> bool {
         "fs::remove_file(",
         "std::fs::remove_file(",
     ])
+}
+
+priv fn is_guarded_or_cleanup_unlink(
+    code: str,
+    low: str,
+    body_lower: str,
+    has_lock: bool,
+) -> bool {
+    if !is_unlink_or_remove_line(code) {
+        return false
+    }
+    // Unlink guarded by an enclosing flock / LOCK_EX / is_locked check or lock-held context.
+    if has_lock || has_any_marker(body_lower, [
+        "lock_ex",
+        "is_locked(",
+        "is_lock_held(",
+        "lock_held",
+        "open_lock(",
+    ]) {
+        return true
+    }
+    // Quarantine / retention / log cleanup sweeps (not active lease takeover).
+    if has_any_marker(low, [
+        ".invalid",
+        ".expired",
+        ".log",
+        ".bak",
+        ".old",
+        "retention",
+        "quarantine",
+    ]) || has_any_marker(body_lower, [
+        ".invalid",
+        ".expired",
+        "retention_s",
+        "retention_days",
+        "retention_sec",
+        "quarantine",
+        "os.walk(",
+        "os.scandir(",
+    ]) {
+        return true
+    }
+    false
+}
+
+priv fn is_takeover_mutation(code: str, lang: SourceLang) -> bool {
+    if is_any_write_line(code, lang) {
+        return true
+    }
+    is_unlink_or_remove_line(code)
 }
 
 priv struct ToctouCheck {
@@ -2128,6 +2320,37 @@ priv fn act_is_wrapped_in_try_catch(lines: Vec<SourceLine>, act_idx: u64, lang: 
     }
 }
 
+priv fn is_py_fs_open_mutating(code: str, stripped: str, target: str) -> bool {
+    if is_python_open_write(code) {
+        return true
+    }
+    if !is_py_fs_open_on_target(stripped, target) {
+        return false
+    }
+    // Check append / read-write modes (`"a"`, `"ab"`, `"r+"`, `"w+"`, `"a+"`) or os.O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND.
+    code.contains(", \"a\"")
+        || code.contains(", 'a'")
+        || code.contains(",\"a\"")
+        || code.contains(",'a'")
+        || code.contains(", \"ab\"")
+        || code.contains(", 'ab'")
+        || code.contains("mode=\"a\"")
+        || code.contains("mode='a'")
+        || code.contains("(\"a\"")
+        || code.contains("('a'")
+        || code.contains("\"r+\"")
+        || code.contains("'r+'")
+        || code.contains("\"w+\"")
+        || code.contains("'w+'")
+        || code.contains("\"a+\"")
+        || code.contains("'a+'")
+        || code.contains("O_WRONLY")
+        || code.contains("O_RDWR")
+        || code.contains("O_CREAT")
+        || code.contains("O_TRUNC")
+        || code.contains("O_APPEND")
+}
+
 priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negated: bool) -> bool {
     if !code.contains(target) {
         return false
@@ -2156,70 +2379,104 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
     ]) {
         return false
     }
+    // Focus strictly on MUTATING check-then-act sequences (never flag benign read-only exists()/is_file() -> read_text()/open("r")).
     match lang {
         .Python => {
             if negated {
-                is_python_open_write(code)
+                is_py_fs_open_mutating(code, stripped, target)
                     || stripped.contains(".write_text(")
                     || stripped.contains(".write_bytes(")
                     || stripped.contains("os.mkdir(")
                     || stripped.contains("os.makedirs(")
                     || stripped.contains(".mkdir(")
+                    || stripped.contains("os.symlink(")
+                    || stripped.contains(".symlink_to(")
             } else {
-                is_py_fs_open_on_target(stripped, target)
+                is_py_fs_open_mutating(code, stripped, target)
                     || stripped.contains("os.unlink(")
                     || stripped.contains("os.remove(")
                     || stripped.contains(".unlink(")
-                    || stripped.contains(".read_text(")
-                    || stripped.contains(".read_bytes(")
+                    || stripped.contains("os.rmdir(")
+                    || stripped.contains(".rmdir(")
+                    || stripped.contains("os.mkdir(")
+                    || stripped.contains("os.makedirs(")
+                    || stripped.contains(".mkdir(")
                     || stripped.contains(".write_text(")
                     || stripped.contains(".write_bytes(")
                     || stripped.contains("os.replace(")
                     || stripped.contains("os.rename(")
+                    || is_single_arg_dot_replace(code)
                     || stripped.contains("os.chmod(")
+                    || stripped.contains(".chmod(")
+                    || stripped.contains("os.chown(")
+                    || stripped.contains("os.symlink(")
+                    || stripped.contains(".symlink_to(")
                     || stripped.contains("shutil.rmtree(")
             }
         },
         .JsTs | .Vue => {
             if negated {
-                is_js_node_fs_write(code) || stripped.contains("mkdirSync(")
+                is_js_node_fs_write(code)
+                    || stripped.contains("mkdirSync(")
+                    || stripped.contains("promises.mkdir(")
+                    || stripped.contains("symlinkSync(")
             } else {
                 is_js_node_fs_write(code)
+                    || stripped.contains("appendFileSync(")
                     || stripped.contains("unlinkSync(")
-                    || stripped.contains("readFileSync(")
-                    || stripped.contains("openSync(")
+                    || stripped.contains("rmSync(")
+                    || stripped.contains("rmdirSync(")
+                    || stripped.contains("mkdirSync(")
                     || stripped.contains("renameSync(")
+                    || stripped.contains("chmodSync(")
+                    || stripped.contains("chownSync(")
+                    || stripped.contains("symlinkSync(")
                     || stripped.contains("promises.unlink(")
-                    || stripped.contains("promises.readFile(")
+                    || stripped.contains("promises.rename(")
+                    || stripped.contains("promises.mkdir(")
+                    || stripped.contains("promises.rm(")
+                    || stripped.contains("promises.chmod(")
             }
         },
         .Blood => {
             if negated {
-                stripped.contains("Fs.create_dir(") || stripped.contains("write_direct(")
+                stripped.contains("Fs.create_dir(")
+                    || stripped.contains("write_direct(")
+                    || stripped.contains("Fs.write(")
             } else {
-                stripped.contains("Fs.read_text(")
-                    || stripped.contains("Fs.read(")
-                    || stripped.contains("Fs.open(")
-                    || stripped.contains("Fs.remove(")
+                stripped.contains("Fs.remove(")
+                    || stripped.contains("Fs.rename(")
+                    || stripped.contains("write_direct(")
+                    || stripped.contains("Fs.write(")
+                    || stripped.contains("OpenHow.Truncate")
+                    || stripped.contains("OpenHow.Append")
             }
         },
         .Go => {
+            let mutating_openfile = stripped.contains("os.OpenFile(")
+                && (code.contains("O_WRONLY")
+                    || code.contains("O_RDWR")
+                    || code.contains("O_CREATE")
+                    || code.contains("O_TRUNC")
+                    || code.contains("O_APPEND"))
             if negated {
                 stripped.contains("os.WriteFile(")
                     || stripped.contains("ioutil.WriteFile(")
                     || stripped.contains("os.Create(")
                     || stripped.contains("os.Mkdir(")
-                    || stripped.contains("os.OpenFile(")
+                    || stripped.contains("os.Symlink(")
+                    || mutating_openfile
             } else {
-                stripped.contains("os.Open(")
-                    || stripped.contains("os.ReadFile(")
-                    || stripped.contains("ioutil.ReadFile(")
-                    || stripped.contains("os.Remove(")
+                stripped.contains("os.Remove(")
+                    || stripped.contains("os.RemoveAll(")
                     || stripped.contains("os.WriteFile(")
                     || stripped.contains("ioutil.WriteFile(")
+                    || stripped.contains("os.Create(")
                     || stripped.contains("os.Rename(")
                     || stripped.contains("os.Chmod(")
-                    || stripped.contains("os.OpenFile(")
+                    || stripped.contains("os.Chown(")
+                    || stripped.contains("os.Symlink(")
+                    || mutating_openfile
             }
         },
         .Rust => {
@@ -2228,12 +2485,12 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
                     || stripped.contains("File::create(")
                     || stripped.contains("fs::create_dir(")
             } else {
-                stripped.contains("fs::read_to_string(")
-                    || stripped.contains("fs::read(")
-                    || stripped.contains("File::open(")
-                    || stripped.contains("fs::remove_file(")
+                stripped.contains("fs::remove_file(")
+                    || stripped.contains("fs::remove_dir(")
                     || stripped.contains("fs::write(")
+                    || stripped.contains("File::create(")
                     || stripped.contains("fs::rename(")
+                    || stripped.contains("fs::set_permissions(")
             }
         },
         .GhWorkflow | .Bicep => false,
@@ -2616,8 +2873,16 @@ priv fn analyze_fn_block(
         let code = ln.code
         let low = to_ascii_lower(code)
 
-        // Record TTL/staleness checks (keep freshest check line for proximity).
-        if is_ttl_or_stale_check(low) {
+        // Record TTL/staleness checks (skip function-header def line itself so naming alone never fakes a TTL check).
+        let trimmed_low = low.trim()
+        let is_fn_hdr_line = idx == 0u64
+            && (trimmed_low.starts_with("def ")
+                || trimmed_low.starts_with("async def ")
+                || trimmed_low.starts_with("fn ")
+                || trimmed_low.starts_with("pub fn ")
+                || trimmed_low.starts_with("func ")
+                || trimmed_low.starts_with("function "))
+        if !is_fn_hdr_line && is_ttl_or_stale_check(low) {
             first_ttl_line = .Some(ln.line_no)
         }
 
@@ -2669,6 +2934,7 @@ priv fn analyze_fn_block(
                 && !is_temp_target(low)
                 && !prev_is_temp_open
                 && !is_non_state_output_line(low, body_lower)
+                && !is_test_fixture_helper_context(fn_lower, body_lower, low)
                 && !(is_atomic_helper && !rename_indices.is_empty())
                 && !followed_by_rename
                 && !in_temp_staging
@@ -2697,7 +2963,7 @@ priv fn analyze_fn_block(
             } else {
                 ""
             }
-            if !matched_target.is_empty() {
+            if !matched_target.is_empty() && !is_test_fixture_helper_context(fn_lower, body_lower, low) {
                 saw_rmw = true
                 out.push(RawFinding {
                     kind: .UnlockedRmw,
@@ -2736,8 +3002,15 @@ priv fn analyze_fn_block(
             }
             if write_before && !fsync_before {
                 saw_rename_no_fsync = true
+                let sev = classify_rename_without_fsync_severity(RenameSeverityCtx {
+                    rel_file: rel_file.clone(),
+                    fn_lower: fn_lower.clone(),
+                    line_lower: low.clone(),
+                    body_lower: body_lower.clone(),
+                })
                 out.push(RawFinding {
                     kind: .RenameWithoutFsync,
+                    severity: move sev,
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: blk.name.clone(),
@@ -2750,7 +3023,11 @@ priv fn analyze_fn_block(
         // 4. LEASE_WITHOUT_FENCING
         if !saw_lease && !has_fencing && is_lease_context(body_stripped_lower, fn_lower) {
             if first_ttl_line is .Some(tline) {
-                if ln.line_no >= tline && (ln.line_no - tline) <= 45u64 && is_takeover_mutation(code, lang) {
+                if ln.line_no >= tline
+                    && (ln.line_no - tline) <= 45u64
+                    && is_takeover_mutation(code, lang)
+                    && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
+                {
                     saw_lease = true
                     out.push(RawFinding {
                         kind: .LeaseWithoutFencing,
@@ -3743,6 +4020,10 @@ priv fn instantiate_hazard_proof(tpl: HazardProof, f: RawFinding) -> HazardProof
 // ============================================================================
 
 priv fn compare_raw_findings(a: RawFinding, b: RawFinding) -> std.Ordering {
+    let sa = severity_level_rank(raw_finding_severity(a))
+    let sb = severity_level_rank(raw_finding_severity(b))
+    if sa < sb { return .Less }
+    if sa > sb { return .Greater }
     let ra = a.kind.severity_rank()
     let rb = b.kind.severity_rank()
     if ra < rb { return .Less }
@@ -3948,7 +4229,7 @@ priv fn finalize_scan_report(
         }
         findings.push(ScanFinding {
             hazard: rf.kind.code(),
-            severity: rf.kind.severity(),
+            severity: raw_finding_severity(rf),
             file: rf.file.clone(),
             line: rf.line,
             function: rf.function.clone(),

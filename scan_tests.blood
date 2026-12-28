@@ -213,13 +213,21 @@ test "scan_toctou_detector_catches_real_races_and_suppresses_safe_guards" {
         py_buggy.push("def ensure_dir_racy(dir_path: str) -> None:\n")
         py_buggy.push("    if dir_path and not os.path.exists(dir_path):\n")
         py_buggy.push("        os.makedirs(dir_path)\n\n")
-        py_buggy.push("def read_racy(cfg_path: Path) -> str:\n")
+        py_buggy.push("def overwrite_racy(cfg_path: Path, body: str) -> None:\n")
         py_buggy.push("    if cfg_path.exists():\n")
-        py_buggy.push("        return cfg_path.read_text(encoding='utf-8')\n")
-        py_buggy.push("    return ''\n")
+        py_buggy.push("        cfg_path.write_text(body, encoding='utf-8')\n")
 
         let py_safe = "import contextlib, os\n"
         py_safe.push("from pathlib import Path\n\n")
+        py_safe.push("def read_only_benign(cfg_path: Path) -> str:\n")
+        py_safe.push("    if cfg_path.is_file():\n")
+        py_safe.push("        return cfg_path.read_text(encoding='utf-8')\n")
+        py_safe.push("    return ''\n\n")
+        py_safe.push("def read_open_benign(cfg_path: str) -> str:\n")
+        py_safe.push("    if os.path.exists(cfg_path):\n")
+        py_safe.push("        with open(cfg_path, 'r') as fh:\n")
+        py_safe.push("            return fh.read()\n")
+        py_safe.push("    return ''\n\n")
         py_safe.push("def remove_safe_catch(path: str) -> None:\n")
         py_safe.push("    if os.path.exists(path):\n")
         py_safe.push("        try:\n")
@@ -264,28 +272,28 @@ test "scan_toctou_detector_catches_real_races_and_suppresses_safe_guards" {
         })?
 
         assert rep.files_scanned == 3u64
-        assert rep.total_hazards == 4u64
         let saw_rotate = false
         let saw_dir = false
-        let saw_read = false
+        let saw_overwrite = false
         let saw_ts = false
         for f in rep.findings {
-            assert f.hazard == "TOCTOU_CHECK_THEN_ACT"
             assert f.file != "safe.py"
             assert f.function != "removeSafeTryCatch"
-            let .Some(p) = f.proof else {
-                assert false
-                return
+            if f.hazard == "TOCTOU_CHECK_THEN_ACT" {
+                let .Some(p) = f.proof else {
+                    assert false
+                    return
+                }
+                assert p.model == "toctou-race-buggy"
+                assert p.invariant == "TOCTOU_RACE"
+                assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
+                if f.file == "racy.py" && f.function == "rotate_racy" { saw_rotate = true }
+                if f.file == "racy.py" && f.function == "ensure_dir_racy" { saw_dir = true }
+                if f.file == "racy.py" && f.function == "overwrite_racy" { saw_overwrite = true }
+                if f.file == "mixed.ts" && f.function == "removeRacy" { saw_ts = true }
             }
-            assert p.model == "toctou-race-buggy"
-            assert p.invariant == "TOCTOU_RACE"
-            assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
-            if f.file == "racy.py" && f.function == "rotate_racy" { saw_rotate = true }
-            if f.file == "racy.py" && f.function == "ensure_dir_racy" { saw_dir = true }
-            if f.file == "racy.py" && f.function == "read_racy" { saw_read = true }
-            if f.file == "mixed.ts" && f.function == "removeRacy" { saw_ts = true }
         }
-        assert saw_rotate && saw_dir && saw_read && saw_ts
+        assert saw_rotate && saw_dir && saw_overwrite && saw_ts
     }
 }
 
@@ -1109,5 +1117,144 @@ test "scan_excludes_fixtures_evals_testdata_mocks_and_ephemeral_ci_temp_redirect
         })?
         assert rep_with_tests.files_scanned == 14u64
         assert rep_with_tests.total_hazards == 13u64
+    }
+}
+
+test "scan_precision_polish_lease_toctou_rename_severity_and_fixture_helpers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-precision-polish-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. LEASE_WITHOUT_FENCING: guarded flock/is_locked unlink & quarantine/retention sweeps skipped;
+        //    real unguarded TTL lease unlink MUST still be caught as CRITICAL!
+        let lease_py = "import fcntl, os, time\nfrom pathlib import Path\n\n"
+        lease_py.push("def sweep_dead_waiters(queue_dir: Path):\n")
+        lease_py.push("    for name in os.listdir(queue_dir):\n")
+        lease_py.push("        ticket = queue_dir / name\n")
+        lease_py.push("        if not is_locked(ticket):\n")
+        lease_py.push("            if time.time() - ticket.stat().st_mtime > 5:\n")
+        lease_py.push("                ticket.unlink(missing_ok=True)\n\n")
+        lease_py.push("def locked_gc_remove(lock_path: Path, item: Path):\n")
+        lease_py.push("    with open(lock_path, 'w') as lf:\n")
+        lease_py.push("        fcntl.flock(lf, fcntl.LOCK_EX)\n")
+        lease_py.push("        if time.time() - item.stat().st_mtime > 60:\n")
+        lease_py.push("            os.unlink(item)\n\n")
+        lease_py.push("def prune_quarantine(queue: Path, now: float):\n")
+        lease_py.push("    with os.scandir(queue) as it:\n")
+        lease_py.push("        for entry in it:\n")
+        lease_py.push("            if entry.name.endswith(('.invalid', '.expired')):\n")
+        lease_py.push("                if now - entry.stat().st_mtime > RETENTION_S:\n")
+        lease_py.push("                    os.unlink(entry.path)\n\n")
+        lease_py.push("def steal_expired_lease(lock_file: Path, ttl: float):\n")
+        lease_py.push("    if time.time() - lock_file.stat().st_mtime > ttl:\n")
+        lease_py.push("        lock_file.unlink()\n")
+
+        // 2. TOCTOU_CHECK_THEN_ACT: read-only is_file()/exists() -> read_text()/open('r') skipped;
+        //    mutating exists() -> open('w') MUST still be caught!
+        let toctou_py = "import os\nfrom pathlib import Path\n\n"
+        toctou_py.push("def read_cfg_safe(cfg_path: Path) -> str:\n")
+        toctou_py.push("    if cfg_path.is_file():\n")
+        toctou_py.push("        return cfg_path.read_text()\n")
+        toctou_py.push("    return ''\n\n")
+        toctou_py.push("def read_open_safe(cfg_path: str) -> str:\n")
+        toctou_py.push("    if os.path.exists(cfg_path):\n")
+        toctou_py.push("        with open(cfg_path, 'r') as fh:\n")
+        toctou_py.push("            return fh.read()\n")
+        toctou_py.push("    return ''\n\n")
+        toctou_py.push("def write_racy_open(target_path: str, data: str) -> None:\n")
+        toctou_py.push("    if os.path.exists(target_path):\n")
+        toctou_py.push("        with open(target_path, 'w') as fh:\n")
+        toctou_py.push("            fh.write(data)\n")
+
+        // 3. RENAME_WITHOUT_FSYNC severity calibration: ephemeral cache/tab/session -> MEDIUM, durable journal -> HIGH!
+        let cache_py = "import json, os\nfrom pathlib import Path\n\n"
+        cache_py.push("def save_tab_cache(cache_path: Path, data: dict) -> None:\n")
+        cache_py.push("    tmp = cache_path.with_suffix('.tmp')\n")
+        cache_py.push("    tmp.write_text(json.dumps(data))\n")
+        cache_py.push("    os.replace(tmp, cache_path)\n")
+
+        let journal_py = "import json, os\nfrom pathlib import Path\n\n"
+        journal_py.push("def commit_journal(journal_path: Path, entry: dict) -> None:\n")
+        journal_py.push("    tmp = journal_path.with_suffix('.tmp')\n")
+        journal_py.push("    tmp.write_text(json.dumps(entry))\n")
+        journal_py.push("    os.replace(tmp, journal_path)\n")
+
+        // 4. NON_ATOMIC_STATE_WRITE / UNLOCKED_RMW: tmp_path fixture helper skipped;
+        //    real production hook RMW `open(state, 'w')` MUST still be caught for BOTH!
+        let state_py = "import json, os\n\n"
+        state_py.push("def seed_tmp_fixture(tmp_path):\n")
+        state_py.push("    p = tmp_path / 'service-state.json'\n")
+        state_py.push("    p.write_text(json.dumps({'ok': True}))\n\n")
+        state_py.push("def grant_live_state(state: str, key: str) -> None:\n")
+        state_py.push("    used = {}\n")
+        state_py.push("    with open(state) as fh:\n")
+        state_py.push("        for line in fh:\n")
+        state_py.push("            used[line.strip()] = 1\n")
+        state_py.push("    used[key] = used.get(key, 0) + 1\n")
+        state_py.push("    with open(state, 'w') as fh:\n")
+        state_py.push("        fh.writelines(f'{k} {v}\\n' for k, v in used.items())\n")
+
+        std.sys.write_text(dir.join("leases.py")?, lease_py)?
+        std.sys.write_text(dir.join("toctou.py")?, toctou_py)?
+        std.sys.write_text(dir.join("tab_cache.py")?, cache_py)?
+        std.sys.write_text(dir.join("journal.py")?, journal_py)?
+        std.sys.write_text(dir.join("live_state.py")?, state_py)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_real_lease = false
+        let saw_false_lease = false
+        let saw_real_toctou = false
+        let saw_false_toctou = false
+        let cache_sev = ""
+        let journal_sev = ""
+        let saw_real_non_atomic = false
+        let saw_real_rmw = false
+        let saw_fixture_fp = false
+
+        for f in rep.findings {
+            if f.file == "leases.py" && f.hazard == "LEASE_WITHOUT_FENCING" {
+                if f.function == "steal_expired_lease" && f.severity == "CRITICAL" {
+                    saw_real_lease = true
+                } else {
+                    saw_false_lease = true
+                }
+            }
+            if f.file == "toctou.py" && f.hazard == "TOCTOU_CHECK_THEN_ACT" {
+                if f.function == "write_racy_open" {
+                    saw_real_toctou = true
+                } else {
+                    saw_false_toctou = true
+                }
+            }
+            if f.file == "tab_cache.py" && f.hazard == "RENAME_WITHOUT_FSYNC" {
+                cache_sev = f.severity.clone()
+            }
+            if f.file == "journal.py" && f.hazard == "RENAME_WITHOUT_FSYNC" {
+                journal_sev = f.severity.clone()
+            }
+            if f.file == "live_state.py" {
+                if f.function == "seed_tmp_fixture" {
+                    saw_fixture_fp = true
+                }
+                if f.function == "grant_live_state" && f.hazard == "NON_ATOMIC_STATE_WRITE" {
+                    saw_real_non_atomic = true
+                }
+                if f.function == "grant_live_state" && f.hazard == "UNLOCKED_RMW" {
+                    saw_real_rmw = true
+                }
+            }
+        }
+
+        assert saw_real_lease && !saw_false_lease
+        assert saw_real_toctou && !saw_false_toctou
+        assert cache_sev == "MEDIUM"
+        assert journal_sev == "HIGH"
+        assert saw_real_non_atomic && saw_real_rmw && !saw_fixture_fp
     }
 }
