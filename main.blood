@@ -6,7 +6,7 @@ pub fn version() -> str {
 
 priv fn usage_text() -> str {
     let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json | --sarif]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json | --sarif]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth mcp\n  bsynth torture-check --all [--only NAME] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
+    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json | --sarif]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--changed-lines-only] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json | --sarif]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth mcp\n  bsynth torture-check --all [--only NAME] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -645,6 +645,7 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
     let base_ref = "main"
     let head_ref = "HEAD"
     let include_dirty = false
+    let changed_lines_only = false
     let prove = false
     let max_findings: u64 = 50u64
     let fail_on = FailOnPolicy.High
@@ -698,6 +699,9 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
             }
             fail_on = p
             i = i + 2u64
+        } else if a == "--changed-lines-only" {
+            changed_lines_only = true
+            i = i + 1u64
         } else if a == "--include-dirty" {
             include_dirty = true
             i = i + 1u64
@@ -732,6 +736,7 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
                 base_ref,
                 head_ref,
                 include_dirty,
+                changed_lines_only,
                 prove: prove || as_sarif,
                 max_findings,
                 fail_on,
@@ -773,6 +778,7 @@ priv fn cmd_pr_check(args: Vec<str>) -> u8
             base_ref,
             head_ref,
             include_dirty,
+            changed_lines_only,
             prove: prove || as_sarif,
             max_findings,
             fail_on,

@@ -1,7 +1,7 @@
 # bsynth Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status:** **Polyglot Expansion (`.github/workflows/*.yml`, `.vue`, `.bicep`) + Fixture/Ephemeral-CI Noise Hardening + Monster Adversarial Torture Suite (`11/11 PASS`) Complete** — `bsynth hunt`, `bsynth replay`, `bsynth brief`, `bsynth target`, `bsynth scan`, `bsynth pr-check`, `bsynth nightwatch`, `bsynth mcp`, `bsynth torture-check`, `bsynth models` (16 built-in models, 9 hazard classes across 8 ecosystems) built and verified (`55/55` tests, `0` lint findings, `11/11` torture suites passing in `12.60 s` at `3.84 MB` peak footprint) on `main`.
+- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. The torture gate is `12/12`.
 
 ## Milestones
 
@@ -86,7 +86,7 @@ Measured with `/usr/bin/time -l` on disposable `--depth=1` clones of upstream `m
 
 ## Monster Adversarial Torture Suite (`./bsynth torture-check --all`, release `-O3`)
 
-Measured with `/usr/bin/time -l ./bsynth torture-check --all` (**`11/11 PASS`**, **12.60 s** total, **3.84 MB** peak memory footprint):
+Historical measurements for suites 1–11 with `/usr/bin/time -l ./bsynth torture-check --all` (**`11/11 PASS`**, **12.60 s** total, **3.84 MB** peak memory footprint):
 
 | # | Suite | Elapsed | Verified Outcome |
 |---:|---|---:|---|

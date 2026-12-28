@@ -44,7 +44,7 @@ Read-only parallel scanning (`PoolTasks`) across 9 hazard classes (`LEASE_WITHOU
 - **Offline stdio MCP (`bsynth mcp`):** zero-network JSON-RPC 2.0 server supporting both NDJSON and `Content-Length` framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `BSYNTH_OFF=1` fail-open kill switch, `-32700` malformed-JSON recovery, secret-file fencing, and 4 surgical tools (`bsynth_check_file` at **`0.35 ms`** live stdio p50, `bsynth_pr_check`, `bsynth_scan`, `bsynth_replay`).
 - **Overnight multi-fix `bsynth nightwatch --max-fixes N`:** clones each target into a disposable isolated worktree, dispatches a minimal proof packet (`gpt-6.3-astra (high)`), enforces a 3-part anti-BS proof gate + syntax check before emitting per-fix `fix-1/`, `fix-2/`, ... (`draft_pr.md` + `fix.patch`, never auto-pushed) plus morning `summary.md` and `summary.json` (`VERIFIED_PR_READY`, `REJECTED_FAKE_FIX`, `SKIPPED`).
 - **Verified live E2E (`VERIFIED_PR_READY`):** real Python `RENAME_WITHOUT_FSYNC` module hardened with `flush()` + `os.fsync(fd)` before `os.replace` + parent-dir `os.fsync`, passing **`50,000/50,000`** fresh chaos timelines in **413 ms** (`0` violations) and `37/37` real unit tests.
-- **Adversarial torture suite (`bsynth torture-check --all`):** **`11/11 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 9-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, and fixture/eval + ephemeral CI temp redirect noise filtering.
+- **Adversarial torture suite (`bsynth torture-check --all`):** **`12/12 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 9-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, and fixture/eval + ephemeral CI temp redirect noise filtering.
 
 ## Build
 
@@ -60,14 +60,21 @@ blood build --release -o bsynth    # needs Blood 0.0.25
 ./bsynth replay   --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # reproduce the shrunk proof deterministically
 ./bsynth brief    --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # emit agent-ready fix packet
 ./bsynth scan     --repo /path/to/repo --prove --sarif                # read-only polyglot scan + shrunk proofs (SARIF 2.1.0)
+./bsynth pr-check --repo . --changed-lines-only --json               # opt-in hunk triage
 ./bsynth pr-check --repo . --base main --head HEAD --prove --sarif    # <15 ms read-only PR diff chaos guard (BSYNTH_OFF=1 bypasses)
 ./bsynth mcp                                                          # offline stdio JSON-RPC 2.0 MCP server (<1 ms check_file)
 ./bsynth target   --demo py-lock-buggy --runs 15 --fail-fast          # real subprocess chaos testing in TempDir
 ./bsynth nightwatch --repo /path/to/repo --max-fixes 3 --dry-run --out-dir /tmp/nw
-./bsynth torture-check --all                                          # run 11-suite adversarial torture verification
+./bsynth torture-check --all                                          # run 12-suite adversarial torture verification
 ```
 
 `--json` works across every subcommand.
+
+## PR triage and audited exceptions
+
+`pr-check` scans each touched file in full by default. Use `--changed-lines-only` for added or replaced lines only. With `--include-dirty`, this uses working tree line numbers and includes untracked files. `scan` and `pr-check` accept `# bsynth-ok: guarded by caller flock` or `// bsynth-ok: guarded by caller flock` on a finding or the preceding line. Use the source language’s comment syntax. A trimmed reason needs eight characters. CRITICAL findings always remain. Review `suppressed_count` and `suppressed` in JSON, including when display limits apply.
+
+The self-scan also reports four intentional direct writes in the simulated crash models. These exercise the unsafe paths during replay.
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 

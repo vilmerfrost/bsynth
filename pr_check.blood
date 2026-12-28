@@ -25,6 +25,7 @@ pub fn FailOnPolicy.label(p: FailOnPolicy) -> str {
 }
 
 pub struct PrCheckConfig {
+    pub changed_lines_only: bool = false,
     pub repo_path: str,
     pub base_ref: str,
     pub head_ref: str,
@@ -37,6 +38,9 @@ pub struct PrCheckConfig {
 
 @derive(std.Json, Eq)
 pub struct PrCheckReport {
+    pub changed_lines_only: bool = false,
+    pub suppressed_count: u64 = 0,
+    pub suppressed: Vec<Suppression> = [],
     pub schema_version: str,
     pub status: str,
     pub bypassed: bool,
@@ -257,6 +261,7 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
             schema_version: "bsynth.pr_check.v1",
             status: "BYPASSED",
             bypassed: true,
+            changed_lines_only: cfg.changed_lines_only,
             repo: cfg.repo_path.clone(),
             base_ref: cfg.base_ref.clone(),
             head_ref: cfg.head_ref.clone(),
@@ -281,7 +286,10 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
 
     let root = std.sys.Fs.resolve(cfg.repo_path)?
     let changed = collect_pr_changed_files(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty)?
-    let scan_rep = scan_selected_files(
+    let scope: Option<Vec<ChangedSpan>> = if cfg.changed_lines_only {
+        .Some(pr_line_spans(root, cfg)?)
+    } else { .None }
+    let scan_rep = scan_scoped_files(
         ScanConfig {
             repo_path: root,
             prove: cfg.prove,
@@ -289,6 +297,8 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
             include_tests: cfg.include_tests,
         },
         changed,
+        scope,
+        true,
     )?
 
     let critical_hazards: u64 = 0u64
@@ -319,6 +329,9 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         schema_version: "bsynth.pr_check.v1",
         status,
         bypassed: false,
+        changed_lines_only: cfg.changed_lines_only,
+        suppressed_count: scan_rep.suppressed_count,
+        suppressed: scan_rep.suppressed,
         repo: cfg.repo_path.clone(),
         base_ref: cfg.base_ref.clone(),
         head_ref: cfg.head_ref.clone(),

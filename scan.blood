@@ -159,7 +159,18 @@ pub struct HazardClassCount {
 }
 
 @derive(std.Json, Eq)
+pub struct Suppression {
+    pub file: str,
+    pub line: u64,
+    pub hazard: str,
+    pub severity: str,
+    pub reason: str,
+}
+
+@derive(std.Json, Eq)
 pub struct ScanReport {
+    pub suppressed_count: u64 = 0,
+    pub suppressed: Vec<Suppression> = [],
     pub schema_version: str,
     pub repo: str,
     pub prove: bool,
@@ -196,6 +207,7 @@ priv enum SourceLang {
 priv struct RawFinding {
     kind: HazardKind,
     severity: str = "",
+    reason: str = "",
     file: str,
     line: u64,
     function: str,
@@ -4110,6 +4122,23 @@ priv fn finalize_scan_report(
     mut raw_findings: Vec<RawFinding>,
     elapsed_ms: f64,
 ) -> ScanReport {
+    // Audit before counting and capping, even when --max-findings hides other rows.
+    let suppressed = Vec.new<Suppression>()
+    let kept = Vec.new<RawFinding>()
+    raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
+    for rf in raw_findings {
+        let severity = raw_finding_severity(rf)
+        if !rf.reason.is_empty() && rf.kind.severity() != "CRITICAL" &&
+            (severity == "HIGH" || severity == "MEDIUM" || severity == "LOW") {
+            suppressed.push(Suppression {
+                file: rf.file.clone(), line: rf.line, hazard: rf.kind.code(),
+                severity, reason: rf.reason.clone(),
+            })
+        } else {
+            kept.push(rf.clone())
+        }
+    }
+    raw_findings = kept
     // Count totals across every class before applying --max-findings cap.
     let c_non_atomic: u64 = 0u64
     let c_rmw: u64 = 0u64
@@ -4133,8 +4162,6 @@ priv fn finalize_scan_report(
             .BicepStateHazard => { c_bicep = c_bicep + 1u64 },
         }
     }
-
-    raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
 
     let total_hazards = raw_findings.len()
     let cap = if max_findings == 0u64 || max_findings > total_hazards {
@@ -4252,6 +4279,8 @@ priv fn finalize_scan_report(
     ]
 
     ScanReport {
+        suppressed_count: suppressed.len(),
+        suppressed,
         schema_version: "bsynth.scan.v1",
         repo: repo_path.clone(),
         prove,
@@ -4272,6 +4301,15 @@ priv fn finalize_scan_report(
 pub fn scan_selected_files(
     cfg: ScanConfig,
     rel_files: Vec<str>,
+) -> ScanReport needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    scan_scoped_files(cfg, rel_files, .None, false)?
+}
+
+priv fn scan_scoped_files(
+    cfg: ScanConfig,
+    rel_files: Vec<str>,
+    scope: Option<Vec<ChangedSpan>>,
+    audit: bool,
 ) -> ScanReport
     needs { std.sys.Clock, std.sys.Fs }
     fails { std.sys.IoError }
@@ -4316,7 +4354,15 @@ pub fn scan_selected_files(
         if !file_might_have_hazard(text, lang) {
             continue
         }
-        analyze_source_file(rel, lang, text, mut raw_findings)
+        let rows = Vec.new<RawFinding>()
+        analyze_source_file(rel, lang, text, mut rows)
+        if audit { annotate_pragmas(text, lang, mut rows) }
+        for row in rows {
+            if scope is .Some(spans) {
+                if !in_changed_lines(spans, rel, row.line) { continue }
+            }
+            raw_findings.push(row.clone())
+        }
     }
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
@@ -4892,7 +4938,10 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) 
         if !file_might_have_hazard(text, lang) {
             continue
         }
-        analyze_source_file(rel, lang, text, mut findings)
+        let rows = Vec.new<RawFinding>()
+        analyze_source_file(rel, lang, text, mut rows)
+        annotate_pragmas(text, lang, mut rows)
+        for row in rows { findings.push(row.clone()) }
     }
 
     WorkerScanChunk {

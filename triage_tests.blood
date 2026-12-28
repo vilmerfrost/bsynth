@@ -1,0 +1,42 @@
+namespace bsynth
+
+test "zero context ranges ignore deletions and header lookalikes" {
+    let spans = parse_spans("+++ b/a b.py\t\n@@ -1 +2 @@\n+++ b/foo\n@@ -4,2 +5,0 @@\n@@ -7 +8,2 @@\n")
+    assert spans.len() == 2
+    assert in_changed_lines(spans, "a b.py", 2)
+    assert !in_changed_lines(spans, "a b.py", 5)
+    assert in_changed_lines(spans, "a b.py", 9)
+    assert !in_changed_lines(spans, "foo", 9)
+}
+
+test "audited comments require eight characters outside literals" {
+    assert pragma_reason("save() // bsynth-ok: 12345678 ", .Go) == "12345678"
+    assert pragma_reason("save('# bsynth-ok: long enough')", .Python) == ""
+    assert pragma_reason("# bsynth-ok: åååå", .Python) == ""
+    assert pragma_reason("# bsynth-ok", .Python) == ""
+}
+
+test "scan CLI audits all suppressed findings before applying the display cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-audit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src = "def save(state_path, d):\n    state_path.write_text(d) # bsynth-ok: guarded by caller flock\n"
+        src.push("def other(state_path, d):\n    # bsynth-ok: held by parent process\n    state_path.write_text(d)\n")
+        std.sys.write_text(dir.join("state.py")?, src)?
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["scan", "--repo", dir.path(), "--max-findings", "1", "--json"]) == 0u8
+            let report = std.json.decode<ScanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.total_hazards == 0 && report.suppressed_count == 2 && report.suppressed.len() == 2
+            let row = report.suppressed[0]
+            assert row.file == "state.py" && row.line == 2 && row.hazard == "NON_ATOMIC_STATE_WRITE"
+            assert row.severity == "HIGH" && row.reason == "guarded by caller flock"
+        }
+    }
+}
+
+test "pr-check keeps critical and audits noncritical hazards" {
+    provide { std.sys.Host } {
+        let result = torture_12_audited_triage()
+        assert result is .Ok(_)
+    }
+}
