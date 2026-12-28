@@ -12,18 +12,18 @@ Never guess Rust, Zig, or Go syntax.
 Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
 
 ## Blood `0.0.25` Hard Laws
-- Keep new or edited functions `<= 450` lines with minimal `needs` (legacy functions and `src/gen/` exempt; mechanically enforced in `btest`'s torture suite; prevents cold `--release` OOM).
+- Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
 
 ## Dogfood Local `bloodtools` (Already on `PATH`)
-- `bbrain index --db /tmp/bsynth.bbrain.db --repo . --json` then `bbrain query --db /tmp/bsynth.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation
-- `bcomp run --boundary tool-result -- blood test` to compress verbose test/build output before reading it
+- `bbrain index --db /tmp/bsynth.bbrain.db --repo . --json` then `bbrain query --db /tmp/bsynth.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation (`bbrain` expands `~/` via `$HOME` and auto-creates parent dirs)
+- `bcomp run -- blood test` to compress verbose test/build output before reading it (compresses by default even in non-TTY agent shells; `--raw`/`--verbatim` for raw; `--boundary tool-result` still supported)
 - `bsynth scan --repo . --json` to dogfood static + chaos hazard checks on `bsynth` itself before commit
 - `bdiff-live claim-check --files <paths> --repo . --json` when checking parallel worktrees
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bsynth`)
 - Run `./bsynth torture-check --all --json` (`11/11` torture checks) after scanner, chaos-engine, shrinker, SARIF, or MCP edits.
-- Preserve deterministic seed replay (`--seed`), SARIF 2.1.0 schema compliance (`--sarif`), and sub-millisecond MCP `check_file` latency.
+- Preserve deterministic seed replay (`--seed`), SARIF 2.1.0 schema compliance (`--sarif`), sub-millisecond MCP `check_file` latency, `bsynth scan` exiting `1` on any hazard (including `HIGH`), and `BSYNTH_OFF=1` scoping (`pr-check`, `nightwatch`, MCP only; does NOT stop `scan`).
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
