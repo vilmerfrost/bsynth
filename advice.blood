@@ -25,6 +25,30 @@ fn count_skip(mut skips: Vec<SkipReason>, reason: str, rel: str) {
     skips.push(SkipReason { reason: reason.clone(), count: 1, examples: [rel.clone()] })
 }
 
+priv fn unsupported_reason(base: str) -> str {
+    let low = to_ascii_lower(base)
+    for ext in [".md", ".mdx", ".rst", ".txt", ".adoc"] {
+        if low.ends_with(ext) { return "documentation" }
+    }
+    "unsupported file type"
+}
+
+// Merge worker counts without replaying a skip for every file.
+priv fn merge_skips(mut skips: Vec<SkipReason>, incoming: Vec<SkipReason>) {
+    for s in incoming {
+        let found = for i in 0..skips.len() {
+            if skips[i].reason != s.reason { continue }
+            skips[i].count += s.count
+            for path in s.examples {
+                if skips[i].examples.len() == 3 { break }
+                skips[i].examples.push(path.clone())
+            }
+            break true
+        } else { false }
+        if !found { skips.push(s.clone()) }
+    }
+}
+
 /// Why `rel` is not scanned, or nothing when it is. The type comes first: --include-tests cannot
 /// help a Markdown file.
 fn skip_reason_for_path(rel: str, rules: Vec<IgnoreRule>, include_tests: bool) -> Option<str> {
@@ -32,11 +56,7 @@ fn skip_reason_for_path(rel: str, rules: Vec<IgnoreRule>, include_tests: bool) -
     let base = parts[parts.len() - 1].clone()
     if is_secret_file_name(base) { return .Some("secret file") }
     if detect_lang_for_rel(rel, base).is_none() {
-        let low = to_ascii_lower(base)
-        for ext in [".md", ".mdx", ".rst", ".txt", ".adoc"] {
-            if low.ends_with(ext) { return .Some("documentation") }
-        }
-        return .Some("unsupported file type")
+        return .Some(unsupported_reason(base))
     }
     let prefix = ""
     for i in 0..(parts.len() - 1) {
@@ -64,7 +84,7 @@ fn skip_line(total: u64, skips: Vec<SkipReason>, verbose: bool) -> str {
             match s.reason {
                 name if name == SKIP_TESTS => "tests/docs/examples/scripts (add --include-tests)",
                 "in .github, but not a workflow" => ".github non-workflow",
-                "not in the working tree, not text, or over 1.5 MiB" => "missing/binary/oversize",
+                "missing, unreadable, not text, or over 1.5 MiB" => "missing/binary/oversize",
                 "dependency or build directory" => "dependency/build",
                 _ => s.reason.clone(),
             }

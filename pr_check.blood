@@ -157,31 +157,38 @@ priv fn git_current_branch(root: str) -> Option<str> needs { std.sys.Process } {
     if fb.ok && !fbr.is_empty() && fbr != "HEAD" { .Some(fbr) } else { .None }
 }
 
-priv fn git_upstream_ref(root: str, head_ref: str) -> Option<str> needs { std.sys.Process } {
+priv struct BranchSettings {
+    remote: str = "",
+    merge: str = "",
+    hint: str = "",
+}
+
+priv fn branch_settings(root: str, branch: Option<str>) -> BranchSettings needs { std.sys.Process } {
+    let settings = BranchSettings {}
+    let .Some(br) = branch else { return settings }
+    // Match the exact branch in memory so punctuation in its name is never a regex.
+    let cfg = run_git_readonly(root, ["config", "--null", "--get-regexp", "^branch[.].*[.](remote|merge|gh-merge-base)$"])
+    for row in cfg.stdout.split("\0") {
+        let fields = row.split("\n")
+        if fields.len() != 2 { continue }
+        if fields[0] == "branch.${br}.remote" { settings.remote = fields[1].trim() }
+        if fields[0] == "branch.${br}.merge" { settings.merge = fields[1].trim() }
+        if fields[0] == "branch.${br}.gh-merge-base" { settings.hint = fields[1].trim() }
+    }
+    settings
+}
+
+priv fn git_upstream_ref(root: str, head_ref: str, cfg: BranchSettings) -> Option<str> needs { std.sys.Process } {
     let query = if head_ref == "HEAD" { "@{u}" } else { "${head_ref}@{u}" }
     let res = run_git_readonly(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", query])
     let up = res.stdout.trim()
     if res.ok && !up.is_empty() && !up.ends_with("@{u}") {
         return .Some(up)
     }
-    if head_ref == "HEAD" {
-        if git_current_branch(root) is .Some(br) {
-            let rem_res = run_git_readonly(root, ["config", "--get", "branch.${br}.remote"])
-            let mrg_res = run_git_readonly(root, ["config", "--get", "branch.${br}.merge"])
-            let remote = rem_res.stdout.trim()
-            let merge = mrg_res.stdout.trim()
-            if rem_res.ok && mrg_res.ok && !remote.is_empty() && !merge.is_empty() {
-                let short_merge = if merge.starts_with("refs/heads/") {
-                    merge[11..merge.len()].clone()
-                } else {
-                    merge
-                }
-                if remote == "." {
-                    return .Some(short_merge)
-                }
-                return .Some("${remote}/${short_merge}")
-            }
-        }
+    if !cfg.remote.is_empty() && !cfg.merge.is_empty() {
+        let short = if cfg.merge.starts_with("refs/heads/") { cfg.merge[11..cfg.merge.len()].clone() } else { cfg.merge.clone() }
+        if cfg.remote == "." { return .Some(short) }
+        return .Some("${cfg.remote}/$short")
     }
     .None
 }
@@ -192,19 +199,12 @@ priv fn git_origin_head_ref(root: str) -> Option<str> needs { std.sys.Process } 
     if res.ok && !sym.is_empty() && sym != "origin/HEAD" {
         return .Some(sym)
     }
-    let fb = run_git_readonly(root, ["rev-parse", "--abbrev-ref", "origin/HEAD"])
-    let fsym = fb.stdout.trim()
-    if fb.ok && !fsym.is_empty() && fsym != "origin/HEAD" && fsym != "HEAD" {
-        return .Some(fsym)
-    }
     .None
 }
 
 // A branch hint is a branch name, never an arbitrary revision expression or option.
-priv fn pr_base_hint(root: str, branch: str) -> Option<str> needs { std.sys.Process } {
-    let cfg = run_git_readonly(root, ["config", "--get", "branch.${branch}.gh-merge-base"])
-    let name = cfg.stdout.trim()
-    if !cfg.ok || name.is_empty() || name.starts_with("-") || name == "HEAD" ||
+priv fn pr_base_hint(root: str, branch: str, name: str) -> Option<str> needs { std.sys.Process } {
+    if name.is_empty() || name.starts_with("-") || name == "HEAD" ||
         name == branch || name == "origin/$branch" { return .None }
     for candidate in ["origin/$name", name.clone()] {
         let full = if candidate.starts_with("origin/") { "refs/remotes/$candidate" } else { "refs/heads/$candidate" }
@@ -247,9 +247,9 @@ priv fn pr_distances(root: str, refs: Vec<str>, head_oid: str) -> Map<str, u64> 
     counts
 }
 
-priv fn nearer_pr_base(root: str, branch: str, head_oid: str, default_ref: Option<str>) -> str needs { std.sys.Process } {
+priv fn nearer_pr_base(root: str, branch: str, head_oid: str, default_ref: Option<str>, hint_name: str) -> str needs { std.sys.Process } {
     let fallback = default_ref ?? ""
-    if pr_base_hint(root, branch) is .Some(hint) { return hint }
+    if pr_base_hint(root, branch, hint_name) is .Some(hint) { return hint }
     let remote = run_git_readonly(root, ["for-each-ref", "--sort=-committerdate", "--count=30",
         "--format=%(refname) %(objectname)", "refs/remotes/origin/"])
     let local = run_git_readonly(root, ["for-each-ref", "--count=30", "--format=%(refname) %(objectname)",
@@ -309,15 +309,22 @@ pub fn resolve_pr_base_ref(
     head_ref: str,
     include_dirty: bool,
 ) -> str needs { std.sys.Process } {
+    if !requested_base.trim().is_empty() { return requested_base.trim() }
+    choose_pr_base(root, requested_base, head_ref, include_dirty, git_commit_oid(root, head_ref))
+}
+
+priv fn choose_pr_base(root: str, requested_base: str, head_ref: str, include_dirty: bool, head_oid: Option<str>) -> str
+    needs { std.sys.Process }
+{
     let explicit = requested_base.trim()
     if !explicit.is_empty() {
         return explicit
     }
-    let head_oid = git_commit_oid(root, head_ref)
     let cur_branch: Option<str> = if head_ref == "HEAD" { git_current_branch(root) } else { .None }
 
     // 1. Upstream tracking ref when it differs from HEAD (e.g. feature branch tracking `dev` or `origin/dev`).
-    if git_upstream_ref(root, head_ref) is .Some(up) {
+    let settings = branch_settings(root, cur_branch)
+    if git_upstream_ref(root, head_ref, settings) is .Some(up) {
         if git_commit_oid(root, up) is .Some(up_oid) {
             match head_oid {
                 .Some(h_oid) => {
@@ -334,14 +341,17 @@ pub fn resolve_pr_base_ref(
 
     // 2. Repo default branch (`origin/HEAD`), then `origin/main`, `main`, `origin/master`, `master`.
     let candidate: Option<str> = .None
+    let base_oid: Option<str> = .None
     if git_origin_head_ref(root) is .Some(oh) {
-        if git_commit_oid(root, oh).is_some() {
+        base_oid = git_commit_oid(root, oh)
+        if base_oid.is_some() {
             candidate = .Some(oh)
         }
     }
     if candidate.is_none() {
         for ref_name in ["origin/main", "main", "origin/master", "master"] {
-            if git_commit_oid(root, ref_name).is_some() {
+            base_oid = git_commit_oid(root, ref_name)
+            if base_oid.is_some() {
                 candidate = .Some(ref_name.clone())
                 break
             }
@@ -359,7 +369,7 @@ pub fn resolve_pr_base_ref(
             .Some(br) => br == base_cand || br == base_short,
             .None => false,
         }
-        let same_commit = match (head_oid, git_commit_oid(root, base_cand)) {
+        let same_commit = match (head_oid, base_oid) {
             (.Some(h), .Some(b)) => h == b,
             _ => false,
         }
@@ -368,7 +378,7 @@ pub fn resolve_pr_base_ref(
         }
         if !on_base_branch && !same_commit {
             if cur_branch is .Some(br) {
-                if head_oid is .Some(oid) { return nearer_pr_base(root, br, oid, .Some(base_cand.clone())) }
+                if head_oid is .Some(oid) { return nearer_pr_base(root, br, oid, .Some(base_cand.clone()), settings.hint) }
             }
         }
         return base_cand
@@ -376,7 +386,7 @@ pub fn resolve_pr_base_ref(
 
     if head_oid is .Some(oid) {
         if cur_branch is .Some(br) {
-            let nearest = nearer_pr_base(root, br, oid, .None)
+            let nearest = nearer_pr_base(root, br, oid, .None, settings.hint)
             if !nearest.is_empty() { return nearest }
         }
         return "HEAD"
@@ -512,6 +522,16 @@ priv fn zero_class_counts() -> Vec<HazardClassCount> {
     ]
 }
 
+priv fn committed_source(root: str, oid: str, rel: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git", args: ["show", "--no-textconv", "$oid:$rel"], cwd: root.clone(),
+        stdout: .Capture, stderr: .Capture, timeout_ns: 15000000000u64,
+    }
+    let result = std.sys.run_bytes(cmd, MAX_SCAN_FILE_BYTES) ?? { return .None }
+    if result.status != (std.sys.Exit.Code { code: 0 }) || result.truncated || has_nul_in_prefix(result.stdout) { return .None }
+    (try result.stdout.to_str()).ok()
+}
+
 /// Strictly read-only PR chaos guard: scans ONLY files added/modified between `<base>...<head>`
 /// (plus dirty files when `include_dirty` is true) and optionally attaches shrunk 2-4 step proofs.
 /// Honors `BSYNTH_OFF=1` with an instant zero-I/O no-op bypass.
@@ -552,16 +572,19 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     }
 
     let (root, prefix) = repo_top_and_prefix(std.sys.Fs.resolve(cfg.repo_path)?)?
-    let resolved_base = resolve_pr_base_ref(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty)
+    let .Some(oid) = git_commit_oid(root, cfg.head_ref) else {
+        fail std.sys.IoError { path: cfg.head_ref.clone(), kind: .Other { code: 1i32 } }
+    }
+    let resolved_base = choose_pr_base(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty, .Some(oid.clone()))
     let changed = Vec.new<str>()
-    for file in collect_pr_changed_files(root, resolved_base, cfg.head_ref, cfg.include_dirty)? {
+    for file in collect_pr_changed_files(root, resolved_base, oid, cfg.include_dirty)? {
         if file.starts_with(prefix) { changed.push(file.clone()) }
     }
     let scope_cfg = PrCheckConfig {
         changed_lines_only: cfg.changed_lines_only,
         repo_path: cfg.repo_path.clone(),
         base_ref: resolved_base.clone(),
-        head_ref: cfg.head_ref.clone(),
+        head_ref: oid.clone(),
         include_dirty: cfg.include_dirty,
         prove: cfg.prove,
         max_findings: cfg.max_findings,
@@ -571,17 +594,18 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     let scope: Option<Vec<ChangedSpan>> = if cfg.changed_lines_only {
         .Some(pr_line_spans(root, scope_cfg)?)
     } else { .None }
-    let scan_rep = scan_scoped_files(
-        ScanConfig {
-            repo_path: root,
-            prove: cfg.prove,
-            max_findings: cfg.max_findings,
-            include_tests: cfg.include_tests,
-        },
-        changed,
-        scope,
-        true,
-    )?
+    let scan_cfg = ScanConfig {
+        repo_path: root.clone(),
+        prove: cfg.prove,
+        max_findings: cfg.max_findings,
+        include_tests: cfg.include_tests,
+    }
+    let scan_rep = if cfg.include_dirty {
+        scan_scoped_files(scan_cfg, changed, scope, load_gitignore(root), |rel| read_bounded_source(std.path.join(root, rel)))
+    } else {
+        let rules = parse_ignore_rules(committed_source(root, oid, ".gitignore") ?? "")
+        scan_scoped_files(scan_cfg, changed, scope, rules, |rel| committed_source(root, oid, rel))
+    }
 
     let failing = match cfg.fail_on {
         .Critical => scan_rep.critical_hazards,
@@ -641,8 +665,16 @@ priv fn pr_check_pretty_json(compact: str) -> str {
     }
 }
 
+priv fn pr_json_payload(r: PrCheckReport) -> str {
+    if !r.prove { return std.json.encode(r) }
+    let report = r.clone()
+    let seen = Set.new<str>()
+    share_traces(mut report.findings, mut seen)
+    std.json.encode(report)
+}
+
 pub fn format_pr_check_json(r: PrCheckReport) -> str {
-    pr_check_pretty_json(std.json.encode(r))
+    pr_check_pretty_json(pr_json_payload(r))
 }
 
 pub fn format_pr_check_text(r: PrCheckReport) -> str {

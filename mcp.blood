@@ -63,9 +63,9 @@ priv fn mcp_initialize_result() -> str {
 
 priv fn mcp_tools_list_result() -> str {
     let out = "{\"tools\":["
-    out.push("{\"name\":\"bsynth_check_file\",\"description\":\"Check a single edited source file (.py/.ts/.tsx/.js/.jsx/.vue/.bicep/.github/workflows/*.yml/.go/.rs/.blood) for crash, race, TOCTOU, SQLite, workflow, Vue/web stale-async, and Bicep state hazards in <10 ms with optional shrunk chaos counterexample proofs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the edited source file\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic CrashFs/DetClock proofs (default false)\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"}},\"required\":[\"path\"]}},")
-    out.push("{\"name\":\"bsynth_pr_check\",\"description\":\"Read-only diff-scoped PR chaos guard scanning only files added or modified between base and head refs (plus optional dirty files). JSON includes the resolved base and skipped_reasons with counts and up to three complete sample paths per reason.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to the git repository\"},\"base\":{\"type\":\"string\",\"description\":\"Explicit base overrides a different upstream, gh-merge-base, a closer origin or integration branch, then origin/HEAD, main or master\"},\"head\":{\"type\":\"string\",\"description\":\"Head git ref (default HEAD)\"},\"include_dirty\":{\"type\":\"boolean\",\"description\":\"Also scan uncommitted/untracked working-tree files (default false)\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic chaos proofs (default true)\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"},\"fail_on\":{\"type\":\"string\",\"enum\":[\"critical\",\"high\",\"medium\",\"low\",\"none\"],\"description\":\"Lowest severity that sets should_fail (default high)\"},\"include_tests\":{\"type\":\"boolean\",\"description\":\"Include test files (default false)\"}},\"required\":[\"repo\"]}},")
-    out.push("{\"name\":\"bsynth_scan\",\"description\":\"Read-only parallel repository hazard scanner across 10 crash/concurrency/SQLite/workflow/Vue/stale-async/Bicep hazard classes with optional shrunk chaos proofs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to the repository directory\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic chaos proofs (default false)\"},\"include_tests\":{\"type\":\"boolean\",\"description\":\"Include test files (default false)\"}},\"required\":[\"repo\"]}},")
+    out.push("{\"name\":\"bsynth_check_file\",\"description\":\"Scan one edited file (path) or return ordered reports for paths, including .mjs/.cjs/.mts/.cts. Honors bsynth-ok. Sends one proof trace per hazard class.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the edited source file\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic CrashFs/DetClock proofs (default false)\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Edited files in request order. Empty array returns no reports.\"}},\"oneOf\":[{\"required\":[\"path\"]},{\"required\":[\"paths\"]}]}},")
+    out.push("{\"name\":\"bsynth_pr_check\",\"description\":\"Scan changed files, including uncommitted edits by default. Returns the resolved base, skipped_reasons and one trace per hazard class.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to the git repository\"},\"base\":{\"type\":\"string\",\"description\":\"Explicit base overrides a different upstream, gh-merge-base, a closer origin or integration branch, then origin/HEAD, main or master\"},\"head\":{\"type\":\"string\",\"description\":\"Head git ref (default HEAD)\"},\"include_dirty\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Use working files and include untracked files. Set false to read committed head blobs.\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic chaos proofs (default true)\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"},\"fail_on\":{\"type\":\"string\",\"enum\":[\"critical\",\"high\",\"medium\",\"low\",\"none\"],\"description\":\"Lowest severity that sets should_fail (default high)\"},\"include_tests\":{\"type\":\"boolean\",\"description\":\"Include test files (default false)\"},\"changed_lines_only\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Report only added or replaced lines.\"}},\"required\":[\"repo\"]}},")
+    out.push("{\"name\":\"bsynth_scan\",\"description\":\"Scan a repository and report skipped_reasons with counts and example paths. Proofs share one trace per hazard class.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to the repository directory\"},\"max_findings\":{\"type\":\"integer\",\"description\":\"Maximum findings returned (default 50)\"},\"prove\":{\"type\":\"boolean\",\"description\":\"Attach shrunk 2-4 step deterministic chaos proofs (default false)\"},\"include_tests\":{\"type\":\"boolean\",\"description\":\"Include test files (default false)\"}},\"required\":[\"repo\"]}},")
     out.push("{\"name\":\"bsynth_replay\",\"description\":\"Deterministically replay a seed on a built-in bsynth chaos model and return the exact shrunk minimal counterexample trace.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\",\"description\":\"Built-in model name (e.g. lock-lease-buggy, lane-handoff-buggy, queue-worker-buggy, toctou-race-buggy, sqlite-wal-buggy)\"},\"seed\":{\"type\":\"string\",\"description\":\"Deterministic hex or decimal seed (e.g. 0x51a7000000000001)\"},\"max_steps\":{\"type\":\"integer\",\"description\":\"Maximum schedule steps (default 40)\"}},\"required\":[\"model\",\"seed\"]}}")
     out.push("]}")
     out
@@ -192,26 +192,49 @@ priv fn mcp_call_tool(tool_name: str, args_opt: Option<std.json.Cursor>) -> Resu
     }
 
     if tool_name == "bsynth_check_file" {
+        let prove = mcp_opt_bool_field(args_opt, "prove") ?? false
+        let max_findings = mcp_opt_u64_field(args_opt, "max_findings") ?? 50u64
+        if args_opt is .Some(args) {
+            if (args.opt_field("paths") ?? .None) is .Some(batch) {
+                if mcp_opt_str_field(args_opt, "path").is_some() || mcp_opt_str_field(args_opt, "file").is_some() {
+                    return .Ok((true, "{\"error\":\"use path or paths, not both\"}"))
+                }
+                let paths: Vec<str> = batch.decode<Vec<str>>() ?? {
+                    return .Ok((true, "{\"error\":\"paths must be an array of strings\"}"))
+                }
+                let reports = Vec.new<ScanReport>()
+                let seen = Set.new<str>()
+                for path in paths {
+                    if mcp_validate_existing_file(path) is .Some(msg) {
+                        return .Ok((true, "{\"error\":${std.json.encode(msg)}}"))
+                    }
+                    let report = scan_single_file(path, prove, max_findings) ?? {
+                        return .Ok((true, "{\"error\":${std.json.encode("scan failed: $path")}}"))
+                    }
+                    if prove { share_traces(mut report.findings, mut seen) }
+                    reports.push(report)
+                }
+                return .Ok((false, "{\"reports\":${std.json.encode(reports)}}"))
+            }
+        }
         let path_opt: Option<str> = match mcp_opt_str_field(args_opt, "path") {
             .Some(p) => .Some(p),
             .None => mcp_opt_str_field(args_opt, "file"),
         }
         let .Some(path) = path_opt else {
-            return .Ok((true, "{\"error\":\"bsynth_check_file requires string argument 'path'\"}"))
+            return .Ok((true, "{\"error\":\"bsynth_check_file requires 'path' or 'paths'\"}"))
         }
         if mcp_validate_existing_file(path) is .Some(err_msg) {
             let em = std.json.encode(err_msg)
             return .Ok((true, "{\"error\":${em}}"))
         }
-        let prove = mcp_opt_bool_field(args_opt, "prove") ?? false
-        let max_findings = mcp_opt_u64_field(args_opt, "max_findings") ?? 50u64
         let rep_res: Result<ScanReport, str> = try {
             .Ok(scan_single_file(path, prove, max_findings)?)
         } catch {
             std.sys.IoError { path: ep, kind } => .Err("scan failed (${kind.message()}): ${ep}"),
         }
         return match rep_res {
-            .Ok(rep) => .Ok((false, std.json.encode(rep))),
+            .Ok(rep) => .Ok((false, scan_json_payload(rep))),
             .Err(msg) => {
                 let em = std.json.encode(msg)
                 .Ok((true, "{\"error\":${em}}"))
@@ -229,7 +252,8 @@ priv fn mcp_call_tool(tool_name: str, args_opt: Option<std.json.Cursor>) -> Resu
         }
         let base_ref = mcp_opt_str_field(args_opt, "base") ?? ""
         let head_ref = mcp_opt_str_field(args_opt, "head") ?? "HEAD"
-        let include_dirty = mcp_opt_bool_field(args_opt, "include_dirty") ?? false
+        let include_dirty = mcp_opt_bool_field(args_opt, "include_dirty") ?? true
+        let changed_lines_only = mcp_opt_bool_field(args_opt, "changed_lines_only") ?? false
         let prove = mcp_opt_bool_field(args_opt, "prove") ?? true
         let max_findings = mcp_opt_u64_field(args_opt, "max_findings") ?? 50u64
         let include_tests = mcp_opt_bool_field(args_opt, "include_tests") ?? false
@@ -244,6 +268,7 @@ priv fn mcp_call_tool(tool_name: str, args_opt: Option<std.json.Cursor>) -> Resu
                 base_ref,
                 head_ref,
                 include_dirty,
+                changed_lines_only,
                 prove,
                 max_findings,
                 fail_on,
@@ -253,7 +278,7 @@ priv fn mcp_call_tool(tool_name: str, args_opt: Option<std.json.Cursor>) -> Resu
             std.sys.IoError { path: ep, kind } => .Err("pr-check failed (${kind.message()}): ${ep}"),
         }
         return match rep_res {
-            .Ok(rep) => .Ok((false, std.json.encode(rep))),
+            .Ok(rep) => .Ok((false, pr_json_payload(rep))),
             .Err(msg) => {
                 let em = std.json.encode(msg)
                 .Ok((true, "{\"error\":${em}}"))
@@ -283,7 +308,7 @@ priv fn mcp_call_tool(tool_name: str, args_opt: Option<std.json.Cursor>) -> Resu
             std.sys.IoError { path: ep, kind } => .Err("scan failed (${kind.message()}): ${ep}"),
         }
         return match rep_res {
-            .Ok(rep) => .Ok((false, std.json.encode(rep))),
+            .Ok(rep) => .Ok((false, scan_json_payload(rep))),
             .Err(msg) => {
                 let em = std.json.encode(msg)
                 .Ok((true, "{\"error\":${em}}"))

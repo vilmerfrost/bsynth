@@ -1,0 +1,228 @@
+namespace bsynth
+
+priv fn source_tool(name: str, args: str) -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let (bad, body) = mcp_call_tool(name, .Some(std.json.Cursor.new(args)))?
+    if bad { return .Err(body) }
+    .Ok(body)
+}
+
+priv fn source_lexing_cases() -> Result<(), str> {
+    let py = "def refresh(clock, blocks, state_path):\n    # \"\"\" ignored\n    if blocks.startswith('\"\"\"'):\n        if clock.now() - state_path.stat().st_mtime > 3:\n            state_path.unlink()\n    state_path.write_text(data)\n"
+    let rows = Vec.new<RawFinding>()
+    analyze_source_file("state.py", .Python, py, mut rows)
+    if rows.len() != 1 || rows[0].kind != .NonAtomicStateWrite || rows[0].line != 6 {
+        return .Err("clock/blocks or literal triple quotes changed the write finding")
+    }
+    let post = "QUERY = \"\"\"\nselect 'it' # '''\n\"\"\"\ndef save_state(state_path):\n    os.fsync(fd)\n    os.replace(tmp_path, state_path)\ndef allowed(state_path):\n    state_path.write_text(data)  # bsynth-ok: protected by caller\n"
+    let (ok, why) = verify_hardened_file_contract(post, "state.py", "save_state", .NonAtomicStateWrite)
+    if !ok { return .Err(why) }
+    let critical = "def steal(lock_path):\n    if time.time() - lock_path.stat().st_mtime > 30:\n        lock_path.unlink()  # bsynth-ok: cannot suppress this\n"
+    let (accepted, _) = verify_hardened_file_contract("${post}${critical}", "state.py", "save_state", .NonAtomicStateWrite)
+    if accepted { return .Err("nightwatch suppressed a CRITICAL finding") }
+    for lang in [SourceLang.JsTs, SourceLang.Vue, SourceLang.Go] {
+        if strip_line_comment("fetch(`https://host/path`) // comment", lang) != "fetch(`https://host/path`) " {
+            return .Err("backtick URL parsed as a comment")
+        }
+    }
+    let web = "function Profile({id}) {\n  useEffect(() => {\n    fetch(`https://example.org/items`).then(r => r.json()).then(setItems)\n  }, [id])\n}\n"
+    rows.clear()
+    analyze_source_file("view.jsx", .JsTs, web, mut rows)
+    if rows.is_empty() || rows[0].kind != .StaleAsyncResponse { return .Err("URL hid async race") }
+    let rust = "fn update(state_path: &'static str) {\n    guard.lock_exclusive();\n    let data = fs::read(state_path);\n    fs::write(state_path, data);\n}\n"
+    let blocks = extract_fn_blocks(rust, .Rust)
+    if blocks.len() != 1 || blocks[0].lines.len() != 5 { return .Err("lifetime cut function short") }
+    for ext in ["mjs", "cjs", "mts", "cts"] {
+        if detect_lang("state.$ext") != .Some(SourceLang.JsTs) { return .Err("missed $ext") }
+    }
+    let node = "function saveState() {\n  const fd = fs.openSync(statePath, 'w')\n  writeFileSync(fd, data)\n  fs.fsyncSync(fd)\n}\n"
+    rows.clear()
+    analyze_source_file("state.cjs", .JsTs, node, mut rows)
+    if !rows.is_empty() { return .Err("flushed descriptor flagged") }
+    analyze_source_file("state.cjs", .JsTs, node.replace("fsyncSync(fd)", "fsyncSync(other)"), mut rows)
+    if rows.is_empty() { return .Err("unrelated flush hid write") }
+    rows.clear()
+    analyze_source_file("state.mts", .JsTs, "async function saveState() {\n  await writeFile(tmp, data)\n  await rename(tmp, statePath)\n}\n", mut rows)
+    if rows.len() != 1 || rows[0].kind != .RenameWithoutFsync { return .Err("bare rename missed") }
+    .Ok(())
+}
+
+fn torture_17_scan_sources() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-sources-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let _ = source_lexing_cases()?
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        if (tt_git(repo, ["config", "--local", "--get", "core.excludesfile"])?).trim() != "/dev/null" {
+            return .Err("fixture inherits global ignore rules")
+        }
+        let path = dir.join("state.mjs")?
+        let clean = "export const state = 0\n"
+        std.sys.write_text(path, clean)?
+        let _ = tt_commit_all(repo, "clean")?
+        let _ = tt_git(repo, ["checkout", "-qb", "topic.with-dot"])?
+        let hazard = "import { writeFile } from 'node:fs/promises'\nasync function saveState() {\n  await writeFile(statePath, data)\n  await writeFile(statePath, data)\n}\n"
+        std.sys.write_text(path, hazard)?
+        let _ = tt_commit_all(repo, "hazards")?
+        let cfg = PrCheckConfig { repo_path: repo.clone(), base_ref: "main", head_ref: "topic.with-dot",
+            changed_lines_only: true, include_dirty: false, prove: true, max_findings: 0,
+            fail_on: .High, include_tests: false }
+        let file = scan_repo(ScanConfig { repo_path: path.clone(), prove: true, include_tests: false, max_findings: 0 })?
+        if file.high_hazards != 2 || file.files_scanned != 1 { return .Err("single file scan missed Node writes") }
+        let j_path = std.json.encode(path)
+        let j_repo = std.json.encode(repo)
+        let single = source_tool("bsynth_check_file", "{\"path\":$j_path,\"prove\":true}")?
+        if single.split("\"trace\":").len() != 2 || single.split("\"replay_command\":").len() != 3 {
+            return .Err("single-file proof trace or replay count")
+        }
+        let _ = tt_git(repo, ["config", "branch.topic.with-dot.gh-merge-base", "main"])?
+        let settings = branch_settings(repo, .Some("topic.with-dot"))
+        if settings.hint != "main" { return .Err("branch settings lost literal dotted name") }
+        std.sys.write_text(path, clean)?
+        if run_pr_check(cfg)?.high_hazards != 2 { return .Err("dirty edit hid committed hazards") }
+        std.sys.write_text(path, hazard)?
+        let _ = tt_git(repo, ["checkout", "-q", "main"])?
+        let other = run_pr_check(cfg)?
+        if other.high_hazards != 2 { return .Err("head ref scanned the checkout") }
+        cfg.include_dirty = true
+        if run_pr_check(cfg)?.total_hazards != 0 { return .Err("dirty scan did not read checkout") }
+        if format_pr_check_json(other).split("\"trace\"").len() != 2 { return .Err("duplicate PR proof") }
+        std.sys.write_text(path, hazard)?
+        let dirty = source_tool("bsynth_pr_check", "{\"repo\":$j_repo,\"changed_lines_only\":true}")?
+        let committed = source_tool("bsynth_pr_check", "{\"repo\":$j_repo,\"include_dirty\":false}")?
+        if !dirty.contains("\"total_hazards\":2") || !dirty.contains("\"changed_lines_only\":true")
+            || !committed.contains("\"total_hazards\":0") { return .Err("MCP dirty default or override") }
+        let _ = tt_commit_all(repo, "existing hazards")?
+        std.sys.write_text(path, "${hazard}export const edited = 1\n")?
+        let scoped = source_tool("bsynth_pr_check", "{\"repo\":$j_repo,\"base\":\"HEAD\",\"changed_lines_only\":true}")?
+        if !scoped.contains("\"total_hazards\":0") || !scoped.contains("\"files_scanned\":1") {
+            return .Err("unchanged hazards leaked into MCP line selection")
+        }
+        let second = dir.join("other.cts")?
+        std.sys.write_text(second, hazard.replace("writeFile(statePath, data)", "writeFile(statePath, data) // bsynth-ok: serialized by caller"))?
+        let batch = source_tool("bsynth_check_file", "{\"paths\":[$j_path,${std.json.encode(second)}],\"prove\":true}")?
+        if !batch.contains("\"suppressed_count\":2") || !batch.contains("\"reports\":[") { return .Err("MCP batch missed exceptions") }
+        std.sys.write_text(dir.join("notes.md")?, "notes")?
+        let all = scan_repo(ScanConfig { repo_path: repo.clone(), prove: true, include_tests: false, max_findings: 0 })?
+        let skipped = 0u64
+        for reason in all.skipped_reasons { skipped += reason.count }
+        if skipped != all.files_skipped || skipped < 2 || format_scan_json(all).split("\"trace\"").len() != 2 {
+            return .Err("skip totals or shared scan proofs")
+        }
+        let selected = scan_selected_files(ScanConfig { repo_path: repo.clone(), prove: false,
+            include_tests: true, max_findings: 0 }, ["other.cts"])?
+        if selected.total_hazards != 0 || selected.suppressed_count != 2 { return .Err("nightwatch selected-file audit") }
+        .Ok("Head and working files, scanner syntax, nightwatch, MCP scope, skips and shared proofs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+test "raw markers preserve writes renames and check-then-act in every language" {
+    assert is_direct_write_line("open(state, 'w')", .Python)
+    assert is_direct_write_line("json.dump(data, f)", .Python)
+    assert is_direct_write_line("fs.writeFile(statePath, data)", .JsTs)
+    assert is_direct_write_line("await writeFile(statePath, data)", .Vue)
+    assert is_direct_write_line("std.sys.OpenHow.Truncate", .Blood)
+    assert is_direct_write_line("ioutil.WriteFile(statePath, data, mode)", .Go)
+    assert is_direct_write_line("tokio::fs::write(state, data)", .Rust)
+    assert !is_direct_write_line("log('writeFile(statePath, data)')", .JsTs)
+    assert !is_direct_write_line("adapter.writeFile(statePath, data)", .JsTs)
+    assert !is_direct_write_line("rewriteFile(statePath, data)", .JsTs)
+    assert is_file_rename_line("tmp.replace(state)", .Python)
+    assert is_file_rename_line("await rename(tmp, state)", .JsTs)
+    assert is_file_rename_line("fs.renameSync(tmp, state)", .Vue)
+    assert is_file_rename_line("std.sys.Fs.rename(tmp, state)", .Blood)
+    assert is_file_rename_line("os.Rename(tmp, state)", .Go)
+    assert is_file_rename_line("fs::rename(tmp, state)", .Rust)
+    assert !is_file_rename_line("adapter.rename(tmp, state)", .JsTs)
+    assert extract_toctou_check("if os.path.lexists(state):", .Python, 1, 0).is_some()
+    assert extract_toctou_check("if os.path.isfile(state):", .Python, 1, 0).is_some()
+    assert extract_toctou_check("if (fs.existsSync(state))", .JsTs, 1, 0).is_some()
+    assert extract_toctou_check("if std.sys.Fs.exists(state)", .Blood, 1, 0).is_some()
+    assert extract_toctou_check("if _, err := os.Stat(state)", .Go, 1, 0).is_some()
+    assert extract_toctou_check("if state.is_file()", .Rust, 1, 0).is_some()
+}
+
+test "descriptor flushes apply to preceding writes on the same open handle only" {
+    let source = "async function saveState() {\n  const fd = await open(statePath, 'w')\n  await writeFile(fd, data)\n  await writeFile(fd, data)\n  await fd.sync()\n  await writeFile(fd, data)\n  await writeFile(statePath, data)\n}\n"
+    let rows = Vec.new<RawFinding>()
+    analyze_source_file("state.mjs", .JsTs, source, mut rows)
+    assert rows.len() == 2 && rows[0].line == 6 && rows[1].line == 7
+    rows.clear()
+    analyze_source_file("state.mjs", .JsTs, source.replace("await fd.sync()", "fd = different\n  await fd.sync()"), mut rows)
+    assert rows.len() == 4
+}
+
+test "source literal controls and real locks" {
+    let triple = 0u8
+    let _ = python_code_line("if line.startswith(\"'''\"): # '''", mut triple)
+    assert triple == 0
+    let _ = python_code_line("sql = '''", mut triple)
+    assert triple == 39
+    assert python_code_line("# \"\"\" state_path.write_text(data)", mut triple).is_empty()
+    assert python_code_line("''' ; save()", mut triple).contains("save()")
+    assert triple == 0
+    assert mask_rust_lifetimes("fn run<'a>(s: &'a str) { let c = 'a'; }") == "fn run< a>(s: & a str) { let c = 'a'; }"
+    assert !is_lease_context("clock blocks", "refresh")
+    assert is_lease_context("clock blocks lock_path", "refresh")
+    assert is_lease_context("lockfile", "refresh")
+    let rows = Vec.new<RawFinding>()
+    let rust = "fn update(state_path: &'static str) {\n    guard.lock_exclusive();\n    let data = fs::read(state_path);\n    fs::write(state_path, data);\n}\n"
+    analyze_source_file("state.rs", .Rust, rust, mut rows)
+    for row in rows { assert row.kind != .UnlockedRmw }
+    rows.clear()
+    analyze_source_file("state.rs", .Rust, rust.replace("guard.lock_exclusive();", ""), mut rows)
+    let rmw = for row in rows { if row.kind == .UnlockedRmw { break true } } else { false }
+    assert rmw
+}
+
+test "MCP batch validates inputs and shares proof traces across files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-batch-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("state.mts")?
+        std.sys.write_text(path, "await writeFile(statePath, data)\n")?
+        let file = std.json.encode(path)
+        let tool = "bsynth_check_file"
+        assert source_tool(tool, "{\"paths\":[]}") is .Ok("{\"reports\":[]}")
+        assert source_tool(tool, "{\"paths\":[false]}") is .Err(_)
+        assert source_tool(tool, "{\"path\":$file,\"paths\":[]}") is .Err(_)
+        let .Ok(reply) = source_tool(tool, "{\"paths\":[$file,$file],\"prove\":true}") else { assert false; return }
+        assert reply.split("\"trace\":").len() == 2
+        assert reply.split("\"replay_command\":").len() == 3
+        let reports = std.json.Cursor.new(reply).field("reports")?.decode<Vec<ScanReport>>()?
+        assert reports.len() == 2
+        assert reports[0].files_scanned == 1 && reports[1].total_hazards == 1
+    }
+}
+
+test "scan accounts for failed directory reads and parallel skip samples" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-skips-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let files = Vec.new<str>()
+        let reasons = Vec.new<SkipReason>()
+        collect_repo_files(dir.join("missing")?, "missing", [], false, 1, mut files, mut reasons)
+        assert reasons.len() == 1 && reasons[0].reason == "unreadable directory"
+        for i in 0..68 {
+            std.sys.write_text(dir.join("file$i.js")?, "bad\0bytes")?
+        }
+        let report = scan_repo(ScanConfig { repo_path: dir.path(), prove: false, max_findings: 0, include_tests: false })?
+        assert report.files_skipped == 68
+        assert report.skipped_reasons.len() == 1
+        assert report.skipped_reasons[0].count == 68 && report.skipped_reasons[0].examples.len() == 3
+    }
+}
+
+test "torture_17_scan_sources_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = torture_17_scan_sources()
+        if result is .Err(why) { dbg(why.clone()) }
+        assert result is .Ok(_)
+    }
+}

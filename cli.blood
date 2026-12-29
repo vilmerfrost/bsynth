@@ -3,13 +3,13 @@ namespace bsynth
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BSYNTH_VERSION: str = "1.5.2"
+pub const BSYNTH_VERSION: str = "1.5.3"
 
 const COMMANDS: str = "scan pr-check hunt replay brief target nightwatch mcp models torture-check"
 
 const REPO_LINE: str = "--repo, -r DIR | repository or plain directory to check (default: current directory)"
 const FINDING_LINES: str = """
---prove | add the shortest failing timeline to each finding
+--prove | add a replay command per finding and one JSON trace per hazard class
 --max-findings N | most findings to print, 0 for all (default 50; the totals always count all)
 --include-tests | also check tests, docs, examples and scripts
 --json | JSON report
@@ -23,15 +23,15 @@ const RUN_LINES: str = """
 fn flag_table(sub: str) -> str {
     match sub {
         "scan" => """
-$REPO_LINE
+--repo, -r DIR | directory or single source file to check (default: current directory)
 ${FINDING_LINES.trim()}
 """
         "pr-check" => """
 --repo, -r DIR | Git repository, or a directory in it to check only that part (default: current directory)
 --base REF | override auto-detection (different upstream, gh-merge-base, closer origin or integration branch, then origin/HEAD, main or master)
 --verbose | show all saved skipped-file samples in text (default: counts and up to two short paths per reason)
---head REF | branch or commit to check (default HEAD)
---include-dirty | also check uncommitted and untracked files
+--head REF | read committed files from this branch or commit (default HEAD)
+--include-dirty | read the working tree instead, including uncommitted and untracked files
 --changed-lines-only | only findings on added or changed lines, not in the whole changed file
 --fail-on LEVEL | critical|high|medium|low|none: lowest severity that exits 1 (default high)
 ${FINDING_LINES.trim()}
@@ -90,7 +90,7 @@ $REPO_LINE
 /// (use instead of, example)
 fn command_intro(sub: str) -> (str, str) {
     match sub {
-        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Prints file, line, reason and a one-line fix. Changes nothing.", "bsynth scan --repo ."),
+        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Prints file, line, reason and a one-line fix. Reports skipped paths by reason. Changes nothing.", "bsynth scan --repo ."),
         "pr-check" => ("Use this instead of `scan` before a commit or merge: it checks only the files that changed. Changes nothing.", "bsynth pr-check --base main --include-dirty"),
         "hunt" => ("Use this instead of running a flaky concurrency test in a loop. Tries thousands of timelines on a built-in model.", "bsynth hunt --model lock-lease-buggy --runs 1000"),
         "replay" => ("Runs one failing seed again, step by step, always with the same result.", "bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
@@ -126,7 +126,7 @@ bsynth — use this instead of reading code for lock, crash and race bugs by eye
 
   bsynth pr-check --include-dirty        only the files you changed, before a commit
   bsynth scan --repo .                   the whole repository
-  bsynth scan --repo . --prove           the same, with the shortest failing timeline per finding
+  bsynth scan --repo . --prove           the same, with the shortest failing timeline per hazard class
 
 Commands (`bsynth COMMAND --help` lists flags, an example and exit codes):
   scan           find hazards in Python, TypeScript, JavaScript, Vue, Go, Rust, Blood, Bicep and GitHub workflows

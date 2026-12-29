@@ -1,8 +1,18 @@
 # bsynth Status
 
-- **Version:** `1.5.2`
+- **Version:** `1.5.3`
 - **Toolchain:** Blood `0.0.26`
-- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. Suite 14 checks skip reasons, severities, one-line fixes and named errors. Suite 15 covers stale async responses and base selection. Suite 16 checks a feature without an upstream, 20 unrelated commits, an explicit `--base` and compact versus `--verbose` skip samples. The torture gate is `16/16`.
+- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. Suite 14 checks skip reasons, severities, one-line fixes and named errors. Suite 15 covers stale async responses and base selection. Suite 16 checks a feature without an upstream, 20 unrelated commits, an explicit `--base` and compact versus `--verbose` skip samples. Suite 17 covers file and ref selection, scanner syntax, MCP batches, skip accounting and proof traces. The torture gate is `17/17`.
+
+### 1.5.3
+
+`scan --repo PATH` accepts a file or directory. Each pruned directory counts once. JSON groups skipped paths by reason in `skipped_reasons`. The scanner handles Node module extensions (`.mjs`, `.cjs`, `.mts`, `.cts`), bare `writeFile` and `rename`, and recognizes a flush on the same open descriptor.
+
+CLI `pr-check` reads blobs and ignore rules at the resolved head commit. Use `--include-dirty` for working files. MCP `bsynth_pr_check` defaults to `include_dirty: true` and `changed_lines_only: false`. Set `include_dirty: false` to check a committed ref.
+
+MCP `bsynth_check_file` takes `path` for one report or `paths` for an ordered `reports` array. The findings limit applies per file. An empty array returns no reports. JSON and MCP include `proof.trace` on the first finding of each class and keep `proof.replay_command` on every proven finding. Nightwatch and MCP apply the same audited exceptions as the CLI.
+
+Branch selection reuses branch settings and resolved commits. Raw marker checks skip string stripping on unrelated lines. Python triple quotes, template URLs and Rust lifetimes preserve code boundaries. Clock and block names alone no longer imply a lock. Git fixtures ignore global exclude lists.
 
 ## Milestones
 
