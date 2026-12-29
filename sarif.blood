@@ -20,6 +20,7 @@ priv fn sarif_level_for_severity(sev: str) -> str {
     if sev == "CRITICAL" {
         return "error"
     }
+    if sev == "LOW" { return "note" }
     "warning"
 }
 
@@ -29,6 +30,7 @@ priv fn sarif_push_json_str(mut out: std.bytes.Bytes, s: str) {
 
 priv fn build_sarif_result_message(f: ScanFinding) -> str {
     let msg = "${f.detail} (function `${f.function}`)"
+    if !f.suggested_fix.is_empty() { msg.push("\n\nSuggested fix: ${f.suggested_fix}") }
     let proof_opt: Option<HazardProof> = match f.proof {
         .Some(p) => .Some(p.clone()),
         .None => {

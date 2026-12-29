@@ -1,7 +1,7 @@
 namespace bsynth
 
 // Monster Adversarial Torture Suite (`bsynth torture-check --all [--json]`)
-// 11 end-to-end adversarial suites hammering every subsystem of bsynth inside disposable TempDirs.
+// 14 end-to-end adversarial suites hammering every subsystem of bsynth inside disposable TempDirs.
 
 @derive(std.Json, Eq)
 pub struct TortureSuiteResult {
@@ -1207,6 +1207,10 @@ priv fn torture_9_parallel_scanner_determinism() -> Result<str, str>
             lines_scanned: rep.lines_scanned,
             elapsed_ms: 0.0,
             total_hazards: rep.total_hazards,
+            critical_hazards: rep.critical_hazards,
+            high_hazards: rep.high_hazards,
+            medium_hazards: rep.medium_hazards,
+            low_hazards: rep.low_hazards,
             shown_findings: rep.shown_findings,
             counts_by_class: rep.counts_by_class,
             findings: rep.findings,
@@ -1619,7 +1623,7 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let total_timer = std.time.Timer.start()
-    let suites = Vec.with_capacity<TortureSuiteResult>(13u64)
+    let suites = Vec.with_capacity<TortureSuiteResult>(14u64)
     let runs_fixed = if cfg.fixed_chaos_runs == 0u64 { 100000u64 } else { cfg.fixed_chaos_runs }
 
     if tt_should_run(cfg.only, "torture_1_chaos_determinism_100x") {
@@ -1687,6 +1691,11 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let t = std.time.Timer.start()
         let r = torture_13_subdir_and_second_write()
         tt_record(mut suites, 13u64, "torture_13_subdir_and_second_write", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_14_answers_agents_can_act_on") {
+        let t = std.time.Timer.start()
+        let r = torture_14_answers_agents_can_act_on()
+        tt_record(mut suites, 14u64, "torture_14_answers_agents_can_act_on", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
 
     let passed: u64 = 0u64

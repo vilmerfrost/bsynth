@@ -5,6 +5,8 @@ namespace bsynth
 pub enum FailOnPolicy {
     Critical,
     High,
+    Medium,
+    Low,
     None,
 }
 
@@ -12,6 +14,8 @@ pub fn FailOnPolicy.parse(raw: str) -> Option<FailOnPolicy> {
     let s = raw.trim()
     if s == "critical" || s == "CRITICAL" { return .Some(.Critical) }
     if s == "high" || s == "HIGH" { return .Some(.High) }
+    if s == "medium" || s == "MEDIUM" { return .Some(.Medium) }
+    if s == "low" || s == "LOW" { return .Some(.Low) }
     if s == "none" || s == "NONE" { return .Some(.None) }
     .None
 }
@@ -20,6 +24,8 @@ pub fn FailOnPolicy.label(p: FailOnPolicy) -> str {
     match p {
         .Critical => "critical",
         .High => "high",
+        .Medium => "medium",
+        .Low => "low",
         .None => "none",
     }
 }
@@ -58,9 +64,13 @@ pub struct PrCheckReport {
     pub total_hazards: u64,
     pub critical_hazards: u64,
     pub high_hazards: u64,
+    pub medium_hazards: u64 = 0,
+    pub low_hazards: u64 = 0,
     pub shown_findings: u64,
     pub should_fail: bool,
     pub changed_files: Vec<str>,
+    /// Why `files_skipped` of the changed files were not scanned.
+    pub skipped_reasons: Vec<SkipReason> = [],
     pub counts_by_class: Vec<HazardClassCount>,
     pub findings: Vec<ScanFinding>,
 }
@@ -314,21 +324,14 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         true,
     )?
 
-    let critical_hazards: u64 = 0u64
-    let high_hazards: u64 = 0u64
-    for c in scan_rep.counts_by_class {
-        if c.hazard == HazardKind.LeaseWithoutFencing.code() {
-            critical_hazards = critical_hazards + c.count
-        } else {
-            high_hazards = high_hazards + c.count
-        }
+    let failing = match cfg.fail_on {
+        .Critical => scan_rep.critical_hazards,
+        .High => scan_rep.critical_hazards + scan_rep.high_hazards,
+        .Medium => scan_rep.total_hazards - scan_rep.low_hazards,
+        .Low => scan_rep.total_hazards,
+        .None => 0,
     }
-
-    let should_fail = match cfg.fail_on {
-        .Critical => critical_hazards > 0u64,
-        .High => (critical_hazards + high_hazards) > 0u64,
-        .None => false,
-    }
+    let should_fail = failing > 0
     let status = if should_fail {
         "FAIL"
     } else if scan_rep.total_hazards > 0u64 {
@@ -357,11 +360,14 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         lines_scanned: scan_rep.lines_scanned,
         elapsed_ms,
         total_hazards: scan_rep.total_hazards,
-        critical_hazards,
-        high_hazards,
+        critical_hazards: scan_rep.critical_hazards,
+        high_hazards: scan_rep.high_hazards,
+        medium_hazards: scan_rep.medium_hazards,
+        low_hazards: scan_rep.low_hazards,
         shown_findings: scan_rep.shown_findings,
         should_fail,
         changed_files: changed,
+        skipped_reasons: scan_rep.skipped_reasons,
         counts_by_class: scan_rep.counts_by_class,
         findings: scan_rep.findings,
     }
@@ -387,29 +393,31 @@ pub fn format_pr_check_text(r: PrCheckReport) -> str {
     let elapsed_frac = ((r.elapsed_ms - elapsed_int.to_f64()) * 100.0).to_u64()
     let frac_s = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
 
-    let out = "bsynth pr-check | repo=${r.repo} | diff=${r.base_ref}...${r.head_ref} | changed=${r.changed_files_total} | scanned=${r.files_scanned} | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
-    out.push("hazards         | total=${r.total_hazards} (critical=${r.critical_hazards}, high=${r.high_hazards}, fail_on=${r.fail_on})\n")
+    let dirty = if r.include_dirty { " (+dirty)" } else { "" }
+    let out = "bsynth pr-check | repo=${r.repo} | diff=${r.base_ref}...${r.head_ref}$dirty | changed=${r.changed_files_total} | scanned=${r.files_scanned} | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
+    if r.files_skipped > 0 {
+        out.push("skipped         | ${r.files_skipped}: ${format_skips(r.skipped_reasons)}\n")
+    }
+    out.push("hazards         | total=${r.total_hazards} (critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}, fail_on=${r.fail_on})\n")
     out.push("result          | ${r.status}\n")
 
     if r.findings.is_empty() {
         return out
     }
     out.push("\n")
-    let idx: u64 = 0u64
-    for f in r.findings {
-        idx = idx + 1u64
-        out.push("${idx}. [${f.severity}] ${f.hazard} at ${f.file}:${f.line} (fn `${f.function}`)\n")
-        out.push("   code   : ${f.snippet}\n")
-        out.push("   reason : ${f.detail}\n")
-        if f.proof is .Some(p) {
-            out.push("   proof  : ${p.model} -> ${p.invariant} (${p.original_steps} -> ${p.shrunk_steps} steps, seed=${p.seed})\n")
-            for st in p.trace {
-                out.push("            ${st.step}. [t=${st.clock_ms}ms] ${st.op}  // ${st.note}\n")
-            }
-            out.push("   replay : ${p.replay_command}\n")
-            out.push("   fix    : [${p.recommended_worker}] ${p.fix_recommendation}\n")
-        }
-        out.push("\n")
-    }
+    push_findings_text(mut out, r.findings)
     out
+}
+
+/// Why `pr-check` cannot compare `base` with `head`, in words that name the wrong value.
+fn pr_check_problem(repo: str, base_ref: str, head_ref: str) -> str needs { std.sys.Process } {
+    if !run_git_readonly(repo, ["rev-parse", "--git-dir"]).ok {
+        return "$repo is not in a Git repository. Use `bsynth scan --repo $repo` to check a plain directory."
+    }
+    for (flag, name) in [("--base", base_ref.clone()), ("--head", head_ref.clone())] {
+        if !run_git_readonly(repo, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$name^{commit}"]).ok {
+            return "$flag '$name' is not a commit or branch in $repo. `git -C $repo branch -a` lists the branches."
+        }
+    }
+    "git could not compare $base_ref with $head_ref in $repo"
 }

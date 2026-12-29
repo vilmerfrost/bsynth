@@ -1,13 +1,10 @@
 namespace bsynth
 
 pub fn version() -> str {
-    "0.1.0"
+    BSYNTH_VERSION.clone()
 }
 
-priv fn usage_text() -> str {
-    let v = version()
-    "bsynth ${v} — Blood deterministic chaos prover & minimal race-reproducer synthesizer\n\nUsage:\n  bsynth hunt       --model NAME [--runs N] [--max-steps K] [--seed S] [--fail-fast] [--json]\n  bsynth replay     --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth brief      --model NAME --seed HEX [--max-steps K] [--json]\n  bsynth target     (--script PATH | --demo NAME) --ops \"...\" [--invariants \"...\"] [--runs N] [--max-steps K] [--seed S] [--workers W] [--fail-fast] [--replay | --brief] [--no-shim] [--json]\n  bsynth scan       --repo PATH [--prove] [--max-findings N] [--include-tests] [--json | --sarif]\n  bsynth pr-check   --repo PATH [--base REF] [--head REF] [--include-dirty] [--changed-lines-only] [--prove] [--max-findings N] [--fail-on critical|high|none] [--include-tests] [--json | --sarif]\n  bsynth nightwatch --repo PATH [--file RELPATH] [--model-cmd CMD] [--max-fixes N] [--chaos-runs N] [--gate-cmd CMD] [--dry-run] [--out-dir PATH] [--timeout-ms N] [--json]\n  bsynth mcp\n  bsynth torture-check --all [--only NAME] [--json]\n  bsynth models     [--json]\n  bsynth --version | --help\n"
-}
+priv const DEFAULT_SEED: u64 = 0x51a7000000000001
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
     try {
@@ -21,6 +18,19 @@ priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+/// Prints the report. The exit code is 1 when it shows a problem.
+priv fn finish(text: str, problem: bool) -> u8 needs { std.sys.Stdio } {
+    let io_rc = write_line(text)
+    if io_rc != 0 { return io_rc }
+    if problem { 1u8 } else { 0u8 }
+}
+
+/// A wrong call: says what is wrong and exits 2.
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+    2u8
+}
+
 priv fn parse_u64_flag(val: str) -> Option<u64> {
     try {
         .Some(std.num.parse_u64(val)?)
@@ -29,906 +39,169 @@ priv fn parse_u64_flag(val: str) -> Option<u64> {
     }
 }
 
-priv fn cmd_hunt(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
-    let model_opt: Option<ModelId> = .None
-    let runs: u64 = 10000u64
-    let max_steps: u64 = 40u64
-    let base_seed: u64 = 0x51a7000000000001u64
-    let fail_fast = false
-    let as_json = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--model" || a == "-m" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --model requires a value")
-                return 2u8
-            }
-            let .Some(m) = ModelId.parse(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: unknown model '${args[i + 1u64]}' (run `bsynth models`)")
-                return 2u8
-            }
-            model_opt = .Some(m)
-            i = i + 2u64
-        } else if a == "--runs" || a == "-n" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --runs requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --runs '${args[i + 1u64]}'")
-                return 2u8
-            }
-            runs = v
-            i = i + 2u64
-        } else if a == "--max-steps" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --max-steps requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
-                return 2u8
-            }
-            max_steps = v
-            i = i + 2u64
-        } else if a == "--seed" || a == "-s" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --seed requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_seed(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
-                return 2u8
-            }
-            base_seed = v
-            i = i + 2u64
-        } else if a == "--fail-fast" {
-            fail_fast = true
-            i = i + 1u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth hunt`")
-            return 2u8
-        }
+/// Models run on a model name; `replay` and `brief` also need the seed.
+priv fn model_problem(args: Args) -> Option<str> {
+    if !has_flag(args, "--model") { return .Some("${args.sub} needs --model MODEL. Run `bsynth models` for the list.") }
+    if args.sub != "hunt" && !has_flag(args, "--seed") { return .Some("${args.sub} needs --seed SEED, printed by `bsynth hunt`.") }
+    if flag_number(args, "--runs", 1) == 0 || flag_number(args, "--max-steps", 1) == 0 {
+        return .Some("${args.sub}: --runs and --max-steps must be 1 or more")
     }
-
-    let .Some(model) = model_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth hunt` requires --model NAME (run `bsynth models`)")
-        return 2u8
-    }
-    if runs == 0u64 || max_steps == 0u64 {
-        std.sys.Stdio.eprintln("error: --runs and --max-steps must be > 0")
-        return 2u8
-    }
-
-    let report = hunt(HuntConfig {
-        model,
-        runs,
-        max_steps,
-        base_seed,
-        fail_fast,
-    })
-    let out = if as_json {
-        format_hunt_json(report)
-    } else {
-        format_hunt_text(report)
-    }
-    let io_rc = write_line(out)
-    if io_rc != 0u8 {
-        return io_rc
-    }
-    if report.violations_found > 0u64 {
-        1u8
-    } else {
-        0u8
-    }
+    .None
 }
 
-priv fn cmd_replay(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let model_opt: Option<ModelId> = .None
-    let seed_opt: Option<u64> = .None
-    let max_steps: u64 = 40u64
-    let as_json = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--model" || a == "-m" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --model requires a value")
-                return 2u8
-            }
-            let .Some(m) = ModelId.parse(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: unknown model '${args[i + 1u64]}'")
-                return 2u8
-            }
-            model_opt = .Some(m)
-            i = i + 2u64
-        } else if a == "--seed" || a == "-s" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --seed requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_seed(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
-                return 2u8
-            }
-            seed_opt = .Some(v)
-            i = i + 2u64
-        } else if a == "--max-steps" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --max-steps requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
-                return 2u8
-            }
-            max_steps = v
-            i = i + 2u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth replay`")
-            return 2u8
-        }
+priv fn cmd_model(args: Args) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    if model_problem(args) is .Some(why) { return refuse(why) }
+    let .Some(model) = ModelId.parse(flag_value(args, "--model", "").lower()) else { return refuse("unknown model") }
+    let seed = flag_seed(args, DEFAULT_SEED)
+    let max_steps = flag_number(args, "--max-steps", 40)
+    let as_json = has_flag(args, "--json")
+    if args.sub == "hunt" {
+        let report = hunt(HuntConfig {
+            model,
+            runs: flag_number(args, "--runs", 10000),
+            max_steps,
+            base_seed: seed,
+            fail_fast: has_flag(args, "--fail-fast"),
+        })
+        return finish(if as_json { format_hunt_json(report) } else { format_hunt_text(report) }, report.violations_found > 0)
     }
-
-    let .Some(model) = model_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth replay` requires --model NAME")
-        return 2u8
+    if args.sub == "replay" {
+        let rep = replay(model, seed, max_steps)
+        return finish(if as_json { format_replay_json(rep) } else { format_replay_text(rep) }, !rep.reproduced)
     }
-    let .Some(seed) = seed_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth replay` requires --seed HEX")
-        return 2u8
-    }
-
-    let rep = replay(model, seed, max_steps)
-    let out = if as_json {
-        format_replay_json(rep)
-    } else {
-        format_replay_text(rep)
-    }
-    let io_rc = write_line(out)
-    if io_rc != 0u8 {
-        return io_rc
-    }
-    if rep.reproduced { 0u8 } else { 1u8 }
-}
-
-priv fn cmd_brief(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let model_opt: Option<ModelId> = .None
-    let seed_opt: Option<u64> = .None
-    let max_steps: u64 = 40u64
-    let as_json = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--model" || a == "-m" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --model requires a value")
-                return 2u8
-            }
-            let .Some(m) = ModelId.parse(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: unknown model '${args[i + 1u64]}'")
-                return 2u8
-            }
-            model_opt = .Some(m)
-            i = i + 2u64
-        } else if a == "--seed" || a == "-s" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --seed requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_seed(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
-                return 2u8
-            }
-            seed_opt = .Some(v)
-            i = i + 2u64
-        } else if a == "--max-steps" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --max-steps requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
-                return 2u8
-            }
-            max_steps = v
-            i = i + 2u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth brief`")
-            return 2u8
-        }
-    }
-
-    let .Some(model) = model_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth brief` requires --model NAME")
-        return 2u8
-    }
-    let .Some(seed) = seed_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth brief` requires --seed HEX")
-        return 2u8
-    }
-
     let .Some(brief) = build_brief(model, seed, max_steps) else {
         std.sys.Stdio.eprintln("error: seed ${hex_u64(seed)} produced no violation on model '${model.name()}'")
         return 1u8
     }
-    let out = if as_json {
-        format_brief_json(brief)
-    } else {
-        format_brief_markdown(brief)
-    }
-    write_line(out)
+    write_line(if as_json { format_brief_json(brief) } else { format_brief_markdown(brief) })
 }
 
-priv fn cmd_target(args: Vec<str>) -> u8
+priv fn cmd_target(args: Args) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
-    let script_opt: Option<str> = .None
-    let demo_opt: Option<TargetDemo> = .None
-    let ops_raw: Option<str> = .None
-    let invs_raw = ""
-    let runs: u64 = 25u64
-    let max_steps: u64 = 14u64
-    let base_seed: u64 = 0x51a7000000000001u64
-    let workers: u8 = 2u8
-    let timeout_ms: u64 = 5000u64
-    let fail_fast = false
-    let replay_mode = false
-    let brief_mode = false
-    let use_shim = true
-    let as_json = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--script" || a == "--cmd" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: ${a} requires a path")
-                return 2u8
-            }
-            script_opt = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--demo" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --demo requires a name (py-lock-buggy | py-lock-fixed)")
-                return 2u8
-            }
-            let .Some(d) = TargetDemo.parse(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: unknown demo '${args[i + 1u64]}' (expected py-lock-buggy or py-lock-fixed)")
-                return 2u8
-            }
-            demo_opt = .Some(d)
-            i = i + 2u64
-        } else if a == "--ops" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --ops requires a value")
-                return 2u8
-            }
-            ops_raw = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--invariants" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --invariants requires a value")
-                return 2u8
-            }
-            invs_raw = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--runs" || a == "-n" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --runs requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --runs '${args[i + 1u64]}'")
-                return 2u8
-            }
-            runs = v
-            i = i + 2u64
-        } else if a == "--max-steps" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --max-steps requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --max-steps '${args[i + 1u64]}'")
-                return 2u8
-            }
-            max_steps = v
-            i = i + 2u64
-        } else if a == "--seed" || a == "-s" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --seed requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_seed(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --seed '${args[i + 1u64]}'")
-                return 2u8
-            }
-            base_seed = v
-            i = i + 2u64
-        } else if a == "--workers" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --workers requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --workers '${args[i + 1u64]}'")
-                return 2u8
-            }
-            if v == 0u64 || v > 16u64 {
-                std.sys.Stdio.eprintln("error: --workers must be between 1 and 16")
-                return 2u8
-            }
-            workers = v.to_u8()
-            i = i + 2u64
-        } else if a == "--timeout-ms" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --timeout-ms requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --timeout-ms '${args[i + 1u64]}'")
-                return 2u8
-            }
-            timeout_ms = v
-            i = i + 2u64
-        } else if a == "--fail-fast" {
-            fail_fast = true
-            i = i + 1u64
-        } else if a == "--replay" {
-            replay_mode = true
-            i = i + 1u64
-        } else if a == "--brief" {
-            brief_mode = true
-            i = i + 1u64
-        } else if a == "--no-shim" {
-            use_shim = false
-            i = i + 1u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth target`")
-            return 2u8
-        }
-    }
-
-    if script_opt.is_some() && demo_opt.is_some() {
-        std.sys.Stdio.eprintln("error: pass either --script PATH or --demo NAME, not both")
-        return 2u8
-    }
-    if script_opt.is_none() && demo_opt.is_none() {
-        std.sys.Stdio.eprintln("error: `bsynth target` requires --script PATH or --demo NAME")
-        return 2u8
-    }
-    if replay_mode && brief_mode {
-        std.sys.Stdio.eprintln("error: pass either --replay or --brief, not both")
-        return 2u8
-    }
-
-    let script_path = match script_opt {
-        .Some(p) => {
-            let ok = try {
-                std.sys.Fs.exists(p)?
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !ok {
-                std.sys.Stdio.eprintln("error: target script '${p}' does not exist")
-                return 2u8
-            }
-            p
-        },
-        .None => "",
-    }
-
-    let ops = match ops_raw {
-        .Some(raw) => parse_target_ops(raw),
-        .None => {
-            if demo_opt.is_some() {
-                parse_target_ops("acquire,write,renew,release")
-            } else {
-                Vec.new<str>()
-            }
-        },
-    }
-    if ops.is_empty() {
-        std.sys.Stdio.eprintln("error: `bsynth target` requires non-empty --ops \"op1,op2,...\"")
-        return 2u8
-    }
-
+    let script_path = flag_value(args, "--script", "")
+    let demo_name = flag_value(args, "--demo", "")
+    if script_path.is_empty() == demo_name.is_empty() { return refuse("target needs --script FILE or --demo NAME, not both") }
+    let demo = TargetDemo.parse(demo_name)
+    if !demo_name.is_empty() && demo.is_none() { return refuse("target: unknown demo '$demo_name'. Use py-lock-buggy or py-lock-fixed.") }
+    if has_flag(args, "--replay") && has_flag(args, "--brief") { return refuse("target: use --replay or --brief, not both") }
+    if !script_path.is_empty() && !(std.sys.Fs.exists(script_path) ?? false) { return refuse("target: --script path not found: $script_path") }
+    let ops = parse_target_ops(flag_value(args, "--ops", if demo.is_some() { "acquire,write,renew,release" } else { "" }))
+    if ops.is_empty() { return refuse("target needs --ops LIST, for example --ops acquire,write,release") }
+    let invs_raw = flag_value(args, "--invariants", "")
     let .Some(invariants) = parse_target_invariants(invs_raw) else {
-        std.sys.Stdio.eprintln("error: invalid --invariants '${invs_raw}' (valid: no_corrupt_json, single_owner, no_lost_records, clean_exit_or_expected_refusal)")
-        return 2u8
+        return refuse("target: unknown name in --invariants '$invs_raw'. Use no_corrupt_json, single_owner, no_lost_records or clean_exit_or_expected_refusal.")
     }
-    if runs == 0u64 || max_steps == 0u64 {
-        std.sys.Stdio.eprintln("error: --runs and --max-steps must be > 0")
-        return 2u8
-    }
+    let runs = flag_number(args, "--runs", 25)
+    let max_steps = flag_number(args, "--max-steps", 14)
+    if runs == 0 || max_steps == 0 { return refuse("target: --runs and --max-steps must be 1 or more") }
+    let workers = flag_number(args, "--workers", 2)
+    if workers == 0 || workers > 16 { return refuse("target: --workers must be 1 to 16") }
 
+    let seed = flag_seed(args, DEFAULT_SEED)
+    let as_json = has_flag(args, "--json")
     let cfg = TargetConfig {
         script_path,
-        demo: demo_opt,
+        demo,
         ops,
         invariants,
         runs,
         max_steps,
-        base_seed,
-        workers,
-        fail_fast,
-        use_python_shim: use_shim,
-        timeout_ms,
+        base_seed: seed,
+        workers: workers.to_u8(),
+        fail_fast: has_flag(args, "--fail-fast"),
+        use_python_shim: !has_flag(args, "--no-shim"),
+        timeout_ms: flag_number(args, "--timeout-ms", 5000),
     }
-
-    if brief_mode {
-        let brief_res = try {
-            build_target_brief(cfg, base_seed)?
-        } catch {
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("error: target brief I/O failure (${kind.message()}): ${path}")
+    try {
+        if has_flag(args, "--brief") {
+            let .Some(brief) = build_target_brief(cfg, seed)? else {
+                std.sys.Stdio.eprintln("error: seed ${hex_u64(seed)} produced no violation on target")
                 return 1u8
-            },
+            }
+            return write_line(if as_json { format_target_brief_json(brief) } else { format_target_brief_markdown(brief) })
         }
-        let .Some(brief) = brief_res else {
-            std.sys.Stdio.eprintln("error: seed ${hex_u64(base_seed)} produced no violation on target")
-            return 1u8
+        if has_flag(args, "--replay") {
+            let rep = replay_target(cfg, seed)?
+            return finish(if as_json { format_target_replay_json(rep) } else { format_target_replay_text(rep) }, !rep.reproduced)
         }
-        let out = if as_json {
-            format_target_brief_json(brief)
-        } else {
-            format_target_brief_markdown(brief)
-        }
-        return write_line(out)
-    }
-
-    if replay_mode {
-        let rep = try {
-            replay_target(cfg, base_seed)?
-        } catch {
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("error: target replay I/O failure (${kind.message()}): ${path}")
-                return 1u8
-            },
-        }
-        let out = if as_json {
-            format_target_replay_json(rep)
-        } else {
-            format_target_replay_text(rep)
-        }
-        let io_rc = write_line(out)
-        if io_rc != 0u8 {
-            return io_rc
-        }
-        return if rep.reproduced { 0u8 } else { 1u8 }
-    }
-
-    let report = try {
-        hunt_target(cfg)?
+        let report = hunt_target(cfg)?
+        finish(if as_json { format_target_hunt_json(report) } else { format_target_hunt_text(report) }, report.violations_found > 0)
     } catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("error: target hunt I/O failure (${kind.message()}): ${path}")
-            return 1u8
-        },
-    }
-    let out = if as_json {
-        format_target_hunt_json(report)
-    } else {
-        format_target_hunt_text(report)
-    }
-    let io_rc = write_line(out)
-    if io_rc != 0u8 {
-        return io_rc
-    }
-    if report.violations_found > 0u64 {
-        1u8
-    } else {
-        0u8
+        std.sys.IoError { path, kind } => refuse("target: cannot run (${kind.message()}): $path"),
     }
 }
 
-priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let repo_opt: Option<str> = .None
-    let prove = false
-    let max_findings: u64 = 50u64
-    let include_tests = false
-    let as_json = false
-    let as_sarif = false
+/// The repository to check, or why it cannot be checked.
+priv fn repo_problem(args: Args, repo: str) -> Option<str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(repo) ?? false { return .None }
+    .Some("${args.sub}: --repo path not found: $repo")
+}
 
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--repo" || a == "-r" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: ${a} requires a directory path")
-                return 2u8
-            }
-            repo_opt = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--max-findings" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --max-findings requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --max-findings '${args[i + 1u64]}'")
-                return 2u8
-            }
-            max_findings = v
-            i = i + 2u64
-        } else if a == "--prove" {
-            prove = true
-            i = i + 1u64
-        } else if a == "--include-tests" {
-            include_tests = true
-            i = i + 1u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else if a == "--sarif" {
-            as_sarif = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth scan`")
-            return 2u8
-        }
-    }
-
-    if as_json && as_sarif {
-        std.sys.Stdio.eprintln("error: pass either --json or --sarif, not both")
-        return 2u8
-    }
-
-    let .Some(repo_path) = repo_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth scan` requires --repo PATH")
-        return 2u8
-    }
-
-    let exists = try {
-        std.sys.Fs.exists(repo_path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !exists {
-        std.sys.Stdio.eprintln("error: repo path '${repo_path}' does not exist")
-        return 2u8
-    }
-
+priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let as_sarif = has_flag(args, "--sarif")
+    let as_json = has_flag(args, "--json")
+    if as_json && as_sarif { return refuse("scan: use --json or --sarif, not both") }
+    let repo_path = flag_value(args, "--repo", ".")
+    if repo_problem(args, repo_path) is .Some(why) { return refuse(why) }
     let report = try {
         scan_repo(ScanConfig {
             repo_path,
-            prove: prove || as_sarif,
-            max_findings,
-            include_tests,
+            prove: has_flag(args, "--prove") || as_sarif,
+            max_findings: flag_number(args, "--max-findings", 50),
+            include_tests: has_flag(args, "--include-tests"),
         })?
     } catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("error: scan I/O failure (${kind.message()}): ${path}")
-            return 1u8
-        },
+        std.sys.IoError { path, kind } => { return refuse("scan: cannot read (${kind.message()}): $path") },
     }
-
-    let out = if as_sarif {
-        format_scan_sarif(report)
-    } else if as_json {
-        format_scan_json(report)
-    } else {
-        format_scan_text(report)
-    }
-    let io_rc = write_line(out)
-    if io_rc != 0u8 {
-        return io_rc
-    }
-    if report.total_hazards > 0u64 {
-        1u8
-    } else {
-        0u8
-    }
+    let out = if as_sarif { format_scan_sarif(report) } else if as_json { format_scan_json(report) } else { format_scan_text(report) }
+    finish(out, report.total_hazards > 0)
 }
 
-priv fn cmd_pr_check(args: Vec<str>) -> u8
+priv fn cmd_pr_check(args: Args) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
-    let repo_opt: Option<str> = .None
-    let base_ref = "main"
-    let head_ref = "HEAD"
-    let include_dirty = false
-    let changed_lines_only = false
-    let prove = false
-    let max_findings: u64 = 50u64
-    let fail_on = FailOnPolicy.High
-    let include_tests = false
-    let as_json = false
-    let as_sarif = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--repo" || a == "-r" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: ${a} requires a directory path")
-                return 2u8
-            }
-            repo_opt = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--base" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --base requires a git ref")
-                return 2u8
-            }
-            base_ref = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--head" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --head requires a git ref")
-                return 2u8
-            }
-            head_ref = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--max-findings" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --max-findings requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --max-findings '${args[i + 1u64]}'")
-                return 2u8
-            }
-            max_findings = v
-            i = i + 2u64
-        } else if a == "--fail-on" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --fail-on requires critical|high|none")
-                return 2u8
-            }
-            let .Some(p) = FailOnPolicy.parse(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --fail-on '${args[i + 1u64]}' (expected critical, high, or none)")
-                return 2u8
-            }
-            fail_on = p
-            i = i + 2u64
-        } else if a == "--changed-lines-only" {
-            changed_lines_only = true
-            i = i + 1u64
-        } else if a == "--include-dirty" {
-            include_dirty = true
-            i = i + 1u64
-        } else if a == "--prove" {
-            prove = true
-            i = i + 1u64
-        } else if a == "--include-tests" {
-            include_tests = true
-            i = i + 1u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else if a == "--sarif" {
-            as_sarif = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth pr-check`")
-            return 2u8
-        }
-    }
-
-    if as_json && as_sarif {
-        std.sys.Stdio.eprintln("error: pass either --json or --sarif, not both")
-        return 2u8
-    }
-
-    // Honor BSYNTH_OFF=1 as an instant zero-I/O exit 0 no-op.
-    if is_bsynth_off() {
-        let rep = try {
-            run_pr_check(PrCheckConfig {
-                repo_path: repo_opt ?? ".",
-                base_ref,
-                head_ref,
-                include_dirty,
-                changed_lines_only,
-                prove: prove || as_sarif,
-                max_findings,
-                fail_on,
-                include_tests,
-            })?
-        } catch {
-            std.sys.IoError { .. } => {
-                return 0u8
-            },
-        }
-        let out = if as_sarif {
-            format_pr_check_sarif(rep)
-        } else if as_json {
-            format_pr_check_json(rep)
-        } else {
-            format_pr_check_text(rep)
-        }
-        return write_line(out)
-    }
-
-    let .Some(repo_path) = repo_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth pr-check` requires --repo PATH")
-        return 2u8
-    }
-
-    let exists = try {
-        std.sys.Fs.exists(repo_path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !exists {
-        std.sys.Stdio.eprintln("error: repo path '${repo_path}' does not exist")
-        return 2u8
-    }
-
+    let as_sarif = has_flag(args, "--sarif")
+    let as_json = has_flag(args, "--json")
+    if as_json && as_sarif { return refuse("pr-check: use --json or --sarif, not both") }
+    let repo_path = flag_value(args, "--repo", ".")
+    let base_ref = flag_value(args, "--base", "main")
+    let head_ref = flag_value(args, "--head", "HEAD")
+    // BSYNTH_OFF=1 answers without touching the disk, so it comes before the path check.
+    if !is_bsynth_off() && repo_problem(args, repo_path) is .Some(why) { return refuse(why) }
     let report = try {
         run_pr_check(PrCheckConfig {
-            repo_path,
-            base_ref,
-            head_ref,
-            include_dirty,
-            changed_lines_only,
-            prove: prove || as_sarif,
-            max_findings,
-            fail_on,
-            include_tests,
+            repo_path: repo_path.clone(),
+            base_ref: base_ref.clone(),
+            head_ref: head_ref.clone(),
+            include_dirty: has_flag(args, "--include-dirty"),
+            changed_lines_only: has_flag(args, "--changed-lines-only"),
+            prove: has_flag(args, "--prove") || as_sarif,
+            max_findings: flag_number(args, "--max-findings", 50),
+            fail_on: FailOnPolicy.parse(flag_value(args, "--fail-on", "high").lower()) ?? .High,
+            include_tests: has_flag(args, "--include-tests"),
         })?
     } catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("error: pr-check failure (${kind.message()}): ${path}")
-            return 1u8
-        },
+        std.sys.IoError { .. } => { return refuse("pr-check: ${pr_check_problem(repo_path, base_ref, head_ref)}") },
     }
-
-    let out = if as_sarif {
-        format_pr_check_sarif(report)
-    } else if as_json {
-        format_pr_check_json(report)
-    } else {
-        format_pr_check_text(report)
-    }
-    let io_rc = write_line(out)
-    if io_rc != 0u8 {
-        return io_rc
-    }
-    if report.should_fail {
-        1u8
-    } else {
-        0u8
-    }
+    let out = if as_sarif { format_pr_check_sarif(report) } else if as_json { format_pr_check_json(report) } else { format_pr_check_text(report) }
+    finish(out, report.should_fail)
 }
 
-priv fn cmd_nightwatch(args: Vec<str>) -> u8
+priv fn cmd_nightwatch(args: Args) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
-    let repo_opt: Option<str> = .None
-    let target_file = ""
-    let model_cmd = ""
-    let max_fixes: u64 = 1u64
-    let chaos_runs: u64 = 50000u64
-    let gate_cmd = ""
-    let dry_run = false
-    let out_dir = ""
-    let timeout_ms: u64 = 120000u64
-    let as_json = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--repo" || a == "-r" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: ${a} requires a directory path")
-                return 2u8
-            }
-            repo_opt = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--file" || a == "--target-file" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: ${a} requires a repo-relative file path")
-                return 2u8
-            }
-            target_file = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--model-cmd" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --model-cmd requires a command string")
-                return 2u8
-            }
-            model_cmd = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--max-fixes" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --max-fixes requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --max-fixes '${args[i + 1u64]}'")
-                return 2u8
-            }
-            max_fixes = v
-            i = i + 2u64
-        } else if a == "--chaos-runs" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --chaos-runs requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --chaos-runs '${args[i + 1u64]}'")
-                return 2u8
-            }
-            chaos_runs = v
-            i = i + 2u64
-        } else if a == "--gate-cmd" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --gate-cmd requires a command string")
-                return 2u8
-            }
-            gate_cmd = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--out-dir" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --out-dir requires a directory path")
-                return 2u8
-            }
-            out_dir = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--timeout-ms" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --timeout-ms requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --timeout-ms '${args[i + 1u64]}'")
-                return 2u8
-            }
-            timeout_ms = v
-            i = i + 2u64
-        } else if a == "--dry-run" {
-            dry_run = true
-            i = i + 1u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth nightwatch`")
-            return 2u8
-        }
+    let repo_path = flag_value(args, "--repo", ".")
+    let model_cmd = flag_value(args, "--model-cmd", "")
+    let target_file = flag_value(args, "--file", "")
+    let max_fixes = flag_number(args, "--max-fixes", 1)
+    let chaos_runs = flag_number(args, "--chaos-runs", 50000)
+    if !has_flag(args, "--dry-run") && model_cmd.is_empty() { return refuse("nightwatch needs --model-cmd TEXT, or --dry-run to only write the briefs") }
+    if max_fixes == 0 || chaos_runs == 0 { return refuse("nightwatch: --max-fixes and --chaos-runs must be 1 or more") }
+    if repo_problem(args, repo_path) is .Some(why) { return refuse(why) }
+    if !target_file.is_empty() && !(std.sys.Fs.exists(std.path.join(repo_path, target_file)) ?? false) {
+        return refuse("nightwatch: --file path not found in $repo_path: $target_file")
     }
-
-    let .Some(repo_path) = repo_opt else {
-        std.sys.Stdio.eprintln("error: `bsynth nightwatch` requires --repo PATH")
-        return 2u8
-    }
-    if !dry_run && model_cmd.trim().is_empty() {
-        std.sys.Stdio.eprintln("error: `bsynth nightwatch` requires --model-cmd CMD (or pass --dry-run)")
-        return 2u8
-    }
-    if max_fixes == 0u64 || chaos_runs == 0u64 {
-        std.sys.Stdio.eprintln("error: --max-fixes and --chaos-runs must be > 0")
-        return 2u8
-    }
-
-    let exists = try {
-        std.sys.Fs.exists(repo_path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !exists {
-        std.sys.Stdio.eprintln("error: repo path '${repo_path}' does not exist")
-        return 2u8
-    }
-
     let report = try {
         run_nightwatch(NightwatchConfig {
             repo_path,
@@ -936,149 +209,51 @@ priv fn cmd_nightwatch(args: Vec<str>) -> u8
             model_cmd,
             max_fixes,
             chaos_runs,
-            gate_cmd,
-            dry_run,
-            out_dir,
-            timeout_ms,
+            gate_cmd: flag_value(args, "--gate-cmd", ""),
+            dry_run: has_flag(args, "--dry-run"),
+            out_dir: flag_value(args, "--out-dir", ""),
+            timeout_ms: flag_number(args, "--timeout-ms", 120000),
         })?
     } catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("error: nightwatch failure (${kind.message()}): ${path}")
-            return 1u8
-        },
+        std.sys.IoError { path, kind } => { return refuse("nightwatch: cannot run (${kind.message()}): $path") },
     }
-
-    let out = if as_json {
-        format_nightwatch_json(report)
-    } else {
-        format_nightwatch_text(report)
-    }
-    let io_rc = write_line(out)
-    if io_rc != 0u8 {
-        return io_rc
-    }
-    if report.status == "REJECTED_FAKE_FIX" || report.status == "PARTIAL_VERIFIED" {
-        1u8
-    } else {
-        0u8
-    }
+    let out = if has_flag(args, "--json") { format_nightwatch_json(report) } else { format_nightwatch_text(report) }
+    finish(out, report.status == "REJECTED_FAKE_FIX" || report.status == "PARTIAL_VERIFIED")
 }
 
-priv fn cmd_torture_check(args: Vec<str>) -> u8
+priv fn cmd_torture_check(args: Args) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
-    let only = "all"
-    let fixed_runs: u64 = 100000u64
-    let as_json = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--all" {
-            only = "all"
-            i = i + 1u64
-        } else if a == "--only" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --only requires a suite name")
-                return 2u8
-            }
-            only = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--fixed-runs" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --fixed-runs requires a value")
-                return 2u8
-            }
-            let .Some(v) = parse_u64_flag(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("error: invalid --fixed-runs '${args[i + 1u64]}'")
-                return 2u8
-            }
-            fixed_runs = v
-            i = i + 2u64
-        } else if a == "--json" {
-            as_json = true
-            i = i + 1u64
-        } else {
-            std.sys.Stdio.eprintln("error: unknown flag '${a}' for `bsynth torture-check`")
-            return 2u8
-        }
-    }
-
+    let only = flag_value(args, "--only", "all")
     let report = run_torture_suite(TortureConfig {
-        only,
-        fixed_chaos_runs: fixed_runs,
+        only: only.clone(),
+        fixed_chaos_runs: flag_number(args, "--fixed-runs", 100000),
     })
-    let out = if as_json {
-        format_torture_json(report)
-    } else {
-        format_torture_text(report)
-    }
-    let io_rc = write_line(out)
-    if io_rc != 0u8 {
-        return io_rc
-    }
-    if report.status == "PASS" {
-        0u8
-    } else {
-        1u8
-    }
+    if report.total == 0 { return refuse("torture-check: no check has '$only' in its name. `bsynth torture-check --all` prints the names.") }
+    finish(if has_flag(args, "--json") { format_torture_json(report) } else { format_torture_text(report) }, report.status != "PASS")
 }
 
 pub fn run_cli(args: Vec<str>) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
-    if args.is_empty() {
-        return write_line(usage_text())
-    }
-    let sub = args[0]
-    if sub == "--help" || sub == "-h" || sub == "help" {
-        return write_line(usage_text())
-    }
-    if sub == "--version" || sub == "-V" || sub == "version" {
+    if cli_help(args) is .Some(text) { return write_line(text) }
+    if args[0] == "--version" || args[0] == "-V" || args[0] == "version" {
         return write_line("bsynth ${version()}")
     }
-    if sub == "models" {
-        let as_json = args.len() > 1u64 && args[1] == "--json"
-        let out = if as_json { format_models_json() } else { format_models_text() }
-        return write_line(out)
+    let parsed = match parse_args(args) {
+        .Ok(a) => a,
+        .Err(why) => { return refuse(why) }
     }
-    if sub == "hunt" {
-        return cmd_hunt(args)
+    match parsed.sub {
+        "models" => write_line(if has_flag(parsed, "--json") { format_models_json() } else { format_models_text() }),
+        "hunt" | "replay" | "brief" => cmd_model(parsed),
+        "target" => cmd_target(parsed),
+        "scan" => cmd_scan(parsed),
+        "pr-check" => cmd_pr_check(parsed),
+        "nightwatch" => cmd_nightwatch(parsed),
+        "mcp" => run_mcp_server(),
+        _ => cmd_torture_check(parsed),
     }
-    if sub == "replay" {
-        return cmd_replay(args)
-    }
-    if sub == "brief" {
-        return cmd_brief(args)
-    }
-    if sub == "target" {
-        return cmd_target(args)
-    }
-    if sub == "scan" {
-        return cmd_scan(args)
-    }
-    if sub == "pr-check" {
-        return cmd_pr_check(args)
-    }
-    if sub == "nightwatch" {
-        return cmd_nightwatch(args)
-    }
-    if sub == "mcp" {
-        if args.len() > 1u64 {
-            let flag = args[1]
-            if flag == "--help" || flag == "-h" {
-                return write_line("bsynth mcp — Offline stdio JSON-RPC 2.0 MCP server (NDJSON + Content-Length framing; BSYNTH_OFF=1 fail-open)\n")
-            }
-            std.sys.Stdio.eprintln("error: unknown flag '${flag}' for `bsynth mcp`")
-            return 2u8
-        }
-        return run_mcp_server()
-    }
-    if sub == "torture-check" {
-        return cmd_torture_check(args)
-    }
-    std.sys.Stdio.eprintln("error: unknown subcommand '${sub}' (run `bsynth --help`)")
-    2u8
 }
 
 pub fn main() -> u8 {

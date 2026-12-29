@@ -44,12 +44,12 @@ Read-only parallel scanning (`PoolTasks`) across 9 hazard classes (`LEASE_WITHOU
 - **Offline stdio MCP (`bsynth mcp`):** zero-network JSON-RPC 2.0 server supporting both NDJSON and `Content-Length` framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `BSYNTH_OFF=1` fail-open kill switch, `-32700` malformed-JSON recovery, secret-file fencing, and 4 surgical tools (`bsynth_check_file` at **`0.35 ms`** live stdio p50, `bsynth_pr_check`, `bsynth_scan`, `bsynth_replay`).
 - **Overnight multi-fix `bsynth nightwatch --max-fixes N`:** clones each target into a disposable isolated worktree, dispatches a minimal proof packet (`gpt-6.3-astra (high)`), enforces a 3-part anti-BS proof gate + syntax check before emitting per-fix `fix-1/`, `fix-2/`, ... (`draft_pr.md` + `fix.patch`, never auto-pushed) plus morning `summary.md` and `summary.json` (`VERIFIED_PR_READY`, `REJECTED_FAKE_FIX`, `SKIPPED`).
 - **Verified live E2E (`VERIFIED_PR_READY`):** real Python `RENAME_WITHOUT_FSYNC` module hardened with `flush()` + `os.fsync(fd)` before `os.replace` + parent-dir `os.fsync`, passing **`50,000/50,000`** fresh chaos timelines in **413 ms** (`0` violations) and `37/37` real unit tests.
-- **Adversarial torture suite (`bsynth torture-check --all`):** **`13/13 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 9-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, and fixture/eval + ephemeral CI temp redirect noise filtering.
+- **Adversarial torture suite (`bsynth torture-check --all`):** **`14/14 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 9-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, fixture/eval + ephemeral CI temp redirect noise filtering, and answers an agent can act on (skip reasons, severities, one-line fixes).
 
 ## Build
 
 ```sh
-blood build --release -o bsynth    # needs Blood 0.0.25
+blood build --release -o bsynth    # needs Blood 0.0.26
 ```
 
 ## Use
@@ -59,22 +59,29 @@ blood build --release -o bsynth    # needs Blood 0.0.25
 ./bsynth hunt     --model sqlite-wal-buggy                            # explore 10k timelines; exits 1 on violation
 ./bsynth replay   --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # reproduce the shrunk proof deterministically
 ./bsynth brief    --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # emit agent-ready fix packet
+./bsynth pr-check --include-dirty                                     # start here: only the files you changed
 ./bsynth scan     --repo /path/to/repo --prove --sarif                # read-only polyglot scan + shrunk proofs (SARIF 2.1.0)
 ./bsynth pr-check --repo . --changed-lines-only --json               # opt-in hunk triage
 ./bsynth pr-check --repo . --base main --head HEAD --prove --sarif    # <15 ms read-only PR diff chaos guard (BSYNTH_OFF=1 bypasses)
 ./bsynth mcp                                                          # offline stdio JSON-RPC 2.0 MCP server (<1 ms check_file)
 ./bsynth target   --demo py-lock-buggy --runs 15 --fail-fast          # real subprocess chaos testing in TempDir
 ./bsynth nightwatch --repo /path/to/repo --max-fixes 3 --dry-run --out-dir /tmp/nw
-./bsynth torture-check --all                                          # run 12-suite adversarial torture verification
+./bsynth torture-check --all                                          # run the 14 adversarial checks
 ```
 
-`--json` works across every subcommand.
+`--json` works across every subcommand except `mcp`. `bsynth COMMAND --help` lists the flags, an example and the exit codes. `scan` and `pr-check` use the current directory when `--repo` is missing.
 
 ## PR triage and audited exceptions
 
 `pr-check` scans each touched file in full by default. Use `--changed-lines-only` for added or replaced lines only. `--repo` may name a subdirectory: only changed files below it are checked, with paths from the top of the repository. With `--include-dirty`, this uses working tree line numbers and includes untracked files. `scan` and `pr-check` accept `# bsynth-ok: guarded by caller flock` or `// bsynth-ok: guarded by caller flock` behind the finding itself or alone on the line above it. A comment behind code never covers the next line, and every hazard line in a function is its own finding. Use the source language’s comment syntax. A trimmed reason needs eight characters. CRITICAL findings always remain. Review `suppressed_count` and `suppressed` in JSON, including when display limits apply.
 
-The self-scan also reports four intentional direct writes in the simulated crash models. These exercise the unsafe paths during replay.
+The header shows the diff that was read: `diff=main...HEAD`, or `diff=main...HEAD (+dirty)` with `--include-dirty`. When `scanned` is lower than `changed`, the next line says why for every file, for example `skipped | 7: 2 documentation: README.md, docs/guide.md; 1 unsupported file type: settings.toml`. JSON has the same list in `skipped_reasons`.
+
+### Severity and exit codes
+
+Each finding has `suggested_fix`: one line of code in the language of the file. CRITICAL is a lease or lock with two owners. HIGH is a state, lock or deploy hazard. MEDIUM is a timing, report or cache file that the next run replaces. LOW is a test or fixture that writes its own files. A lock, queue or shared file stays HIGH in a test too. `pr-check` fails from `--fail-on` upward (`high` by default; `critical`, `medium`, `low` and `none` are the others). `scan` exits `1` on any finding. Exit `2` is a wrong call: an unknown or repeated flag, or a path, branch or model that does not exist. The message names it.
+
+The self-scan reports no hazards. Eight intentional writes in the simulated crash models are accepted with a reason, because the torn write is the bug that the model shows.
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 

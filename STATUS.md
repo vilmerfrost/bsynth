@@ -1,7 +1,8 @@
 # bsynth Status
 
-- **Toolchain:** Blood `0.0.25`
-- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. The torture gate is `13/13`.
+- **Version:** `1.5.0`
+- **Toolchain:** Blood `0.0.26`
+- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. Suite 14 checks skip reasons, severities, one-line fixes and named errors. The torture gate is `14/14`.
 
 ## Milestones
 
@@ -17,6 +18,21 @@
 | **Monster Adversarial Torture Suite (`bsynth torture-check --all`):** 10 end-to-end adversarial suites (`torture.blood`, `torture_tests.blood`) + real bug fixes (single-line TOCTOU false negative in TS/Go/Rust, SQL pragma prose FP filter, post-fix syntax-error anti-BS gate, symlink-loop/depth/NUL-binary guards, secret-fenced MCP paths & snippet redaction, git quoted-path unescaping, total deterministic parallel sort) | Done | `blood check`, `blood lint` (0 findings), `blood test` (**49/49 passed**), `./bsynth torture-check --all` **`10/10 PASS`** in **14.36 s** (`4.49 MB` peak footprint), **500,000** fresh hardened chaos timelines (`0` violations), **500** rapid MCP calls (`0.04 ms` in-process p50, `0` crashes, `0` secret leaks), **20/20** byte-identical 8-way parallel scans |
 | **GitHub Actions, Vue SFC & Azure Bicep Expansion:** `.github/workflows/*.yml`/`*.yaml` (`WORKFLOW_CONCURRENCY_RACE` + inline `run:` non-atomic writes), `.vue` (`<script>`/`<script setup>` exact-line extraction + `VUE_ASYNC_RACE`), and `.bicep` (`BICEP_STATE_HAZARD` for `mode: 'Complete'`, disabled/missing KeyVault/Storage/SQL/Cosmos durability, and non-idempotent `deploymentScripts`) + 3 new chaos model pairs (`workflow-deploy`, `vue-async`, `bicep-deploy`) | Done | `blood check`, `blood lint` (0 findings), `blood test` (**53/53 passed**), `./bsynth torture-check --all` **`10/10 PASS`** in **14.13 s** (`3.97 MB` peak footprint), **800,000** fresh hardened chaos timelines (`0` violations), **16** polyglot files (**26** real hazards caught across all **9** classes, `0` FPs on hardened & read-only CI files) |
 | **Fixture/Eval & Ephemeral CI Redirect Precision Pass:** Expanded default test/fixture exclusions (`*_fixture.*`, `*_fixtures.*`, `**/fixtures/**`, `**/evals/**`, `**/*-evals/**`, `**/testdata/**`, `**/__mocks__/**`, `test_*`, `canary_*`/`*_canary_*`, `selftest_*`) when `--include-tests` is unset; ignored single-runner ephemeral CI redirects (`/tmp/...`, `/var/tmp/...`, `/dev/shm/...`, `$RUNNER_TEMP/...`, `${{ runner.temp }}/...`, `$TMPDIR/...`, `$GITHUB_OUTPUT`/`$GITHUB_ENV`/`$GITHUB_STEP_SUMMARY`/`$GITHUB_PATH`) for workflow `NON_ATOMIC_STATE_WRITE` while keeping durable workspace overwrites and `WORKFLOW_CONCURRENCY_RACE` | Done | `blood check`, `blood lint` (0 findings), `blood test` (**55/55 passed**), `./bsynth torture-check --all` **`11/11 PASS`** in **12.60 s** (`3.84 MB` peak footprint); **`-61`** real-world false alarms eliminated across 3 anonymized production polyglot monorepos (`238 -> 177`) with **`0`** real bugs dropped |
+| **v1.5:** faster scan, severities, one-line fixes, skip reasons, one help page per command | Done | `68/68` tests, `14/14` torture checks, `0` lint findings, `0` hazards in the self-scan |
+
+## v1.5 Summary
+
+Median, same input, Apple Silicon macOS, the previous release compared with `1.5.0`:
+
+| Workload | Time | Peak memory |
+|---|---|---|
+| `scan`, Python standard library | 131.9 → 73.2 ms | 15.9 → 15.5 MiB |
+| the same with `--include-tests --prove` | 906.7 → 253.6 ms | 25.9 → 24.5 MiB |
+| `scan` of this repository | 30.4 → 19.9 ms | 5.3 → 5.4 MiB |
+
+- The old and the new version find the same places in five code bases. 57 of 96 findings with `--include-tests` moved to LOW, all of them in test files.
+- `pr-check --fail-on high` no longer fails on MEDIUM findings. Use `--fail-on medium` for the old gate.
+- `scan` and `pr-check` now exit `2`, not `1`, when they cannot read the repository or a branch does not exist.
 
 ## Slice 0 Live Benchmark (`./bsynth`, release `-O3`, `--max-steps 40`)
 

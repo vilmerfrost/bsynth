@@ -1,0 +1,383 @@
+namespace bsynth
+
+// Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
+// checks against the same table, so a flag cannot exist without help or be ignored in silence.
+
+pub const BSYNTH_VERSION: str = "1.5.0"
+
+const COMMANDS: str = "scan pr-check hunt replay brief target nightwatch mcp models torture-check"
+
+const REPO_LINE: str = "--repo, -r DIR | repository or plain directory to check (default: current directory)"
+const FINDING_LINES: str = """
+--prove | add the shortest failing timeline to each finding
+--max-findings N | most findings to print, 0 for all (default 50; the totals always count all)
+--include-tests | also check tests, docs, examples and scripts
+--json | JSON report
+--sarif | SARIF 2.1.0 for code scanning, with proofs
+"""
+const RUN_LINES: str = """
+--max-steps N | longest timeline (default 40)
+--json | JSON report
+"""
+
+fn flag_table(sub: str) -> str {
+    match sub {
+        "scan" => """
+$REPO_LINE
+${FINDING_LINES.trim()}
+"""
+        "pr-check" => """
+--repo, -r DIR | Git repository, or a directory in it to check only that part (default: current directory)
+--base REF | compare with this branch or commit (default main)
+--head REF | branch or commit to check (default HEAD)
+--include-dirty | also check uncommitted and untracked files
+--changed-lines-only | only findings on added or changed lines, not in the whole changed file
+--fail-on LEVEL | critical|high|medium|low|none: lowest severity that exits 1 (default high)
+${FINDING_LINES.trim()}
+"""
+        "hunt" => """
+--model, -m MODEL | built-in model, see `bsynth models`
+--runs, -n N | timelines to try (default 10000)
+--seed, -s SEED | first seed, hex or decimal
+--fail-fast | stop at the first failure
+${RUN_LINES.trim()}
+"""
+        "replay" | "brief" => """
+--model, -m MODEL | built-in model, see `bsynth models`
+--seed, -s SEED | seed printed by `hunt` or by a proof
+${RUN_LINES.trim()}
+"""
+        "target" => """
+--script, --cmd FILE | your script; it is called with one operation as its argument
+--demo NAME | py-lock-buggy or py-lock-fixed instead of --script
+--ops LIST | comma-separated operations, for example acquire,write,release
+--invariants LIST | no_corrupt_json, single_owner, no_lost_records, clean_exit_or_expected_refusal (default: all)
+--runs, -n N | timelines to try (default 25)
+--max-steps N | longest timeline (default 14)
+--seed, -s SEED | first seed, or the seed for --replay and --brief
+--workers N | parallel workers, 1 to 16 (default 2)
+--timeout-ms N | limit for one call of the script (default 5000)
+--fail-fast | stop at the first failure
+--replay | run one seed again
+--brief | print a fix brief for one seed
+--no-shim | do not load the Python crash shim
+--json | JSON report
+"""
+        "nightwatch" => """
+$REPO_LINE
+--file, --target-file PATH | fix only this file, given from the top of the repository
+--model-cmd TEXT | command that starts your coding agent in a separate worktree
+--dry-run | write the fix briefs, start no agent
+--max-fixes N | files to fix (default 1)
+--chaos-runs N | timelines that each fix must survive (default 50000)
+--gate-cmd TEXT | extra command that must pass, for example your tests
+--out-dir PATH | where briefs, patches and the summary go
+--timeout-ms N | limit for one command (default 120000)
+--json | JSON report
+"""
+        "models" => "--json | JSON list\n"
+        "torture-check" => """
+--all | all 14 checks (default)
+--only NAME | checks whose name contains NAME
+--fixed-runs N | timelines per hardened model in check 1 (default 100000)
+--json | JSON report
+"""
+        _ => "",
+    }
+}
+
+/// (use instead of, example)
+fn command_intro(sub: str) -> (str, str) {
+    match sub {
+        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Prints file, line, reason and a one-line fix. Changes nothing.", "bsynth scan --repo ."),
+        "pr-check" => ("Use this instead of `scan` before a commit or merge: it checks only the files that changed. Changes nothing.", "bsynth pr-check --base main --include-dirty"),
+        "hunt" => ("Use this instead of running a flaky concurrency test in a loop. Tries thousands of timelines on a built-in model.", "bsynth hunt --model lock-lease-buggy --runs 1000"),
+        "replay" => ("Runs one failing seed again, step by step, always with the same result.", "bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
+        "brief" => ("Prints a failing seed as a task for a coding agent.", "bsynth brief --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
+        "target" => ("Use this instead of killing your script by hand. Runs the real script with crashes and parallel workers in a temporary directory.", "bsynth target --demo py-lock-buggy --runs 15 --fail-fast"),
+        "nightwatch" => ("Lets a coding agent fix findings in a separate worktree and keeps only fixes that pass the proofs. It never pushes.", "bsynth nightwatch --repo . --dry-run --out-dir /tmp/fixes"),
+        "mcp" => ("MCP server on stdio with the tools bsynth_check_file, bsynth_pr_check, bsynth_scan and bsynth_replay.", "bsynth mcp"),
+        "models" => ("Lists the built-in models for `hunt`, `replay` and `brief`.", "bsynth models"),
+        "torture-check" => ("Runs bsynth's own adversarial checks in temporary directories.", "bsynth torture-check --all"),
+        _ => ("", ""),
+    }
+}
+
+const HELP_SEVERITY: str = """
+Severity:
+  CRITICAL  two owners of one lock or lease; cannot be silenced with a comment
+  HIGH      state, lock or deploy hazard
+  MEDIUM    timing, report and cache files: the next run replaces them
+  LOW       tests and fixtures that write their own files
+Accept a finding with a comment on its line or alone on the line above: # bsynth-ok: REASON (8 characters
+  or more, // in languages that use it). Accepted findings are listed as `suppressed` in --json.
+"""
+
+const HELP_EXIT: str = """
+Exit codes: 0 clean, or below --fail-on · 1 a hazard, a failing timeline or a failed check · 2 bad flag or
+  value, path, branch or model not found, or files that cannot be read
+Off switch: BSYNTH_OFF=1 makes pr-check, nightwatch and the MCP tools answer BYPASSED. It does not stop scan.
+"""
+
+fn usage_text() -> str {
+    """
+bsynth — use this instead of reading code for lock, crash and race bugs by eye. Offline, changes nothing.
+
+  bsynth pr-check --include-dirty        only the files you changed, before a commit
+  bsynth scan --repo .                   the whole repository
+  bsynth scan --repo . --prove           the same, with the shortest failing timeline per finding
+
+Commands (`bsynth COMMAND --help` lists flags, an example and exit codes):
+  scan           find hazards in Python, TypeScript, JavaScript, Vue, Go, Rust, Blood, Bicep and GitHub workflows
+  pr-check       find them only in the files that changed
+  hunt           try thousands of timelines on a built-in model; replay and brief take a failing seed
+  target         crash and race your own script
+  nightwatch     let a coding agent fix findings, keep only proven fixes
+  mcp            MCP server on stdio
+  models         list the built-in models
+  torture-check  bsynth's own proofs
+
+${HELP_SEVERITY.trim_start()}
+
+${HELP_EXIT.trim_start()}
+
+"""
+}
+
+fn command_help(sub: str) -> str {
+    let (intro, example) = command_intro(sub)
+    let out = "bsynth $sub — $intro\n\nExample:\n  $example\n\nUsage: bsynth $sub"
+    let table = flag_table(sub)
+    if table.is_empty() {
+        out.push("\n")
+    } else {
+        out.push(" [flags]\n\nFlags:\n")
+    }
+    for line in table.lines() {
+        let (names, arg) = parse_flag_line(line)
+        if names.is_empty() { continue }
+        let left = std.text.join(names, ", ")
+        if !arg.is_empty() { left.push(" $arg") }
+        while left.len() < 26 { left.push(" ") }
+        out.push("  $left ${line.split(" | ")[1]}\n")
+    }
+    if sub == "scan" || sub == "pr-check" { out.push("\n${HELP_SEVERITY.trim_start()}\n") }
+    out.push("\n${HELP_EXIT.trim_start()}\n")
+    out
+}
+
+/// `--runs, -n N | text` -> (names, argument name)
+fn parse_flag_line(line: str) -> (Vec<str>, str) {
+    let names: Vec<str> = []
+    let arg = ""
+    let head = line.split(" | ")[0].trim()
+    if !head.starts_with("-") { return (names, arg) }
+    for tok in head.split(" ") {
+        let t = tok.trim()
+        if t.ends_with(",") { t = t[0..(t.len() - 1)].clone() }
+        if t.is_empty() { continue }
+        if t.starts_with("-") { names.push(t); continue }
+        arg = t
+    }
+    (names, arg)
+}
+
+fn edit_distance(a: str, b: str) -> u64 {
+    let prev: Vec<u64> = []
+    for j in 0u64..(b.len() + 1) { prev.push(j) }
+    for i in 0u64..a.len() {
+        let cur: Vec<u64> = [i + 1]
+        for j in 0u64..b.len() {
+            let sub = prev[j] + (if a.byte(i) == b.byte(j) { 0 } else { 1 })
+            cur.push(std.num.min(sub, std.num.min(prev[j + 1], cur[j]) + 1))
+        }
+        prev = cur
+    }
+    prev[b.len()]
+}
+
+/// " Did you mean X or Y?", or nothing when no candidate is close.
+fn did_you_mean(name: str, candidates: Vec<str>) -> str {
+    let scored: Vec<(u64, str)> = []
+    let want = name.lower()
+    let limit = std.num.max(2, want.len() / 3)
+    for c in candidates {
+        let have = c.lower()
+        let d = edit_distance(want, have)
+        if want.len() >= 4 && have.len() >= 4 && (have.contains(want) || want.contains(have)) { d = std.num.min(d, 1) }
+        if d <= limit { scored.push((d, c.clone())) }
+    }
+    scored.sort_by(|a, b| if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
+    let near: Vec<str> = []
+    for (_, c) in scored {
+        if near.len() < 3 && !near.contains(c) { near.push(c.clone()) }
+    }
+    if near.is_empty() { "" } else { " Did you mean ${std.text.join(near, " or ")}?" }
+}
+
+/// Checked arguments of one subcommand. Aliases are stored under the first name of the flag.
+struct Args {
+    sub: str,
+    flags: Vec<(str, str)>,
+}
+
+fn has_flag(args: Args, name: str) -> bool {
+    for (k, _) in args.flags { if k == name { return true } }
+    false
+}
+
+/// The value of a flag, or `fallback` without it.
+fn flag_value(args: Args, name: str, fallback: str) -> str {
+    for (k, v) in args.flags { if k == name { return v.clone() } }
+    fallback.clone()
+}
+
+fn flag_number(args: Args, name: str, fallback: u64) -> u64 {
+    std.num.parse_u64(flag_value(args, name, "")) ?? fallback
+}
+
+fn flag_seed(args: Args, fallback: u64) -> u64 {
+    parse_seed(flag_value(args, "--seed", "")) ?? fallback
+}
+
+/// The names a value may have, for the flags whose values are fixed words.
+priv fn allowed_values(arg: str) -> Vec<str> {
+    if arg == "LEVEL" { return ["critical", "high", "medium", "low", "none"] }
+    let names: Vec<str> = []
+    if arg == "MODEL" { for m in ModelId.all() { names.push(m.name()) } }
+    names
+}
+
+/// Checks every argument against the flag table of the subcommand.
+fn parse_args(args: Vec<str>) -> Result<Args, str> {
+    let sub = args[0].clone()
+    let commands = COMMANDS.split(" ")
+    if !commands.contains(sub) {
+        return .Err("unknown command '$sub'.${did_you_mean(sub, commands)} Run `bsynth --help`.")
+    }
+    let known: Vec<str> = []
+    let specs: Vec<(Vec<str>, str)> = []
+    for line in flag_table(sub).lines() {
+        let spec = parse_flag_line(line)
+        for n in spec.0 { known.push(n.clone()) }
+        if !spec.0.is_empty() { specs.push(spec) }
+    }
+    let hint = "Run `bsynth $sub --help`."
+    let out = Args { sub: sub.clone(), flags: [] }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            let fix = if known.contains("--repo") { " Use --repo $a?" } else if known.contains("--model") { " Use --model $a?" } else { "" }
+            return .Err("$sub: unexpected argument '$a'.$fix $hint")
+        }
+        let inline: Option<str> = .None
+        if a.starts_with("--") && (try a.find("=")) is .Ok(eq) {
+            inline = .Some(a[(eq + 1)..a.len()].clone())
+            a = a[0..eq].clone()
+        }
+        let hit: Option<u64> = .None
+        for k in 0u64..specs.len() {
+            if specs[k].0.contains(a) { hit = .Some(k) }
+        }
+        let .Some(at) = hit else {
+            return .Err("$sub: unknown flag '$a'.${did_you_mean(a, known)} $hint")
+        }
+        let name = specs[at].0[0].clone()
+        let arg = specs[at].1.clone()
+        if arg.is_empty() {
+            if inline is .Some(_) { return .Err("$sub: $a takes no value. $hint") }
+            out.flags.push((name, ""))
+            continue
+        }
+        if has_flag(out, name) { return .Err("$sub: $a given more than once. $hint") }
+        let value = match inline {
+            .Some(v) => v.clone(),
+            .None => {
+                if i >= args.len() || known.contains(args[i]) { return .Err("$sub: missing value for $a ($arg). $hint") }
+                i += 1
+                args[i - 1].clone()
+            }
+        }
+        if value.trim().is_empty() { return .Err("$sub: missing value for $a ($arg). $hint") }
+        let number: Option<u64> = try std.num.parse_u64(value)
+        if arg == "N" && number.is_none() { return .Err("$sub: $a needs a number, got '$value'. $hint") }
+        if arg == "SEED" && parse_seed(value).is_none() { return .Err("$sub: $a needs a hex or decimal seed, got '$value'. $hint") }
+        let words = allowed_values(arg)
+        let low = value.lower()
+        if !words.is_empty() && !words.contains(low) {
+            let more = if arg == "MODEL" { "${did_you_mean(low, words)} Run `bsynth models`." } else { " Use one of: ${std.text.join(words, ", ")}." }
+            return .Err("$sub: unknown value '$value' for $a.$more")
+        }
+        out.flags.push((name, value))
+    }
+    .Ok(out)
+}
+
+/// Help for the whole tool or for one subcommand, when the arguments ask for it.
+fn cli_help(args: Vec<str>) -> Option<str> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" { return .Some(usage_text()) }
+    let commands = COMMANDS.split(" ")
+    if args[0] == "help" {
+        if args.len() > 1 && commands.contains(args[1]) { return .Some(command_help(args[1])) }
+        return .Some(usage_text())
+    }
+    if !commands.contains(args[0]) { return .None }
+    for a in args { if a == "-h" || a == "--help" { return .Some(command_help(args[0])) } }
+    .None
+}
+
+test "every command has help with an example and a complete flag table" {
+    for sub in COMMANDS.split(" ") {
+        let text = command_help(sub)
+        assert text.starts_with("bsynth $sub — ")
+        assert text.contains("Example:\n  bsynth $sub")
+        assert text.contains("Exit codes:")
+        for line in flag_table(sub).lines() {
+            if line.trim().is_empty() { continue }
+            let (names, _) = parse_flag_line(line)
+            assert !names.is_empty()
+            // One flag per line: joined tables must not lose a line break.
+            assert line.split(" | ").len() == 2
+            assert text.contains(names[0])
+        }
+        assert usage_text().contains(sub)
+        assert cli_help([sub.clone(), "--bogus", "--help"]) == .Some(text.clone())
+        assert cli_help(["help", sub.clone()]) == .Some(text)
+    }
+    let first = usage_text().lines()
+    assert first[0].starts_with("bsynth — use this instead of")
+    assert first[2].starts_with("  bsynth pr-check ")
+}
+
+priv fn refused(args: Vec<str>, want: str) -> bool {
+    match parse_args(args) {
+        .Ok(_) => false,
+        .Err(msg) => msg.contains(want),
+    }
+}
+
+test "unknown, repeated and incomplete flags are named" {
+    assert refused(["scna"], "unknown command 'scna'. Did you mean scan?")
+    assert refused(["scan", "--bogus"], "unknown flag '--bogus'")
+    assert refused(["scan", "--max-finding", "3"], "Did you mean --max-findings?")
+    assert refused(["scan", "--repo", "a", "-r", "b"], "-r given more than once")
+    assert refused(["scan", "--repo"], "missing value for --repo (DIR)")
+    assert refused(["scan", "--repo", "--json"], "missing value for --repo (DIR)")
+    assert refused(["scan", "--max-findings", "many"], "--max-findings needs a number, got 'many'")
+    assert refused(["scan", "--json=1"], "--json takes no value")
+    assert refused(["scan", "src"], "unexpected argument 'src'. Use --repo src?")
+    assert refused(["hunt", "--model", "lock-lease-bugy"], "Did you mean lock-lease-buggy")
+    assert refused(["replay", "--seed", "xyz"], "--seed needs a hex or decimal seed, got 'xyz'")
+    assert refused(["pr-check", "--fail-on", "hihg"], "Use one of: critical, high, medium, low, none.")
+    assert refused(["models", "--jsn"], "Did you mean --json?")
+    assert refused(["mcp", "--port", "1"], "unknown flag '--port'")
+    let ok = match parse_args(["hunt", "-m", "lock-lease-buggy", "-n=5", "--seed", "0x10"]) { .Ok(a) => a, .Err(_) => Args { sub: "", flags: [] } }
+    assert ok.sub.is_empty()
+    let good = match parse_args(["hunt", "-m", "lock-lease-buggy", "-n", "5", "--seed=0x10"]) { .Ok(a) => a, .Err(_) => Args { sub: "", flags: [] } }
+    assert flag_value(good, "--model", "") == "lock-lease-buggy"
+    assert flag_number(good, "--runs", 1) == 5
+    assert flag_seed(good, 0) == 16
+    assert flag_number(good, "--max-steps", 40) == 40
+}

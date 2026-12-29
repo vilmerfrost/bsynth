@@ -149,6 +149,8 @@ pub struct ScanFinding {
     pub function: str,
     pub detail: str,
     pub snippet: str,
+    /// One line of code, in the language of the file, that removes the hazard.
+    pub suggested_fix: str = "",
     pub proof: Option<HazardProof>,
 }
 
@@ -180,8 +182,14 @@ pub struct ScanReport {
     pub lines_scanned: u64,
     pub elapsed_ms: f64,
     pub total_hazards: u64,
+    pub critical_hazards: u64 = 0,
+    pub high_hazards: u64 = 0,
+    pub medium_hazards: u64 = 0,
+    pub low_hazards: u64 = 0,
     pub shown_findings: u64,
     pub counts_by_class: Vec<HazardClassCount>,
+    /// Why files were not scanned. Filled for a list of files (`pr-check`), not for a whole repository.
+    pub skipped_reasons: Vec<SkipReason> = [],
     pub findings: Vec<ScanFinding>,
 }
 
@@ -617,14 +625,23 @@ priv fn is_ident_byte(b: u8) -> bool {
 }
 
 priv fn to_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let src: [u8] = s
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    // Copy unchanged runs in one push; most source text is already lower case.
+    let run: u64 = 0u64
+    for i in 0..n {
+        let b = src[i]
         if b >= 65u8 && b <= 90u8 {
+            if i > run {
+                out.push_bytes(src[run..i])
+            }
             out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
+            run = i + 1u64
         }
+    }
+    if n > run {
+        out.push_bytes(src[run..n])
     }
     try {
         out.to_str()?
@@ -1213,7 +1230,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
 // High-Signal Hazard Detection Rules (Zero False Positives on Hardened Code)
 // ============================================================================
 
-priv fn has_any_marker(lower_text: str, markers: Vec<str>) -> bool {
+priv fn has_any_marker(lower_text: str, markers: [str]) -> bool {
     for m in markers {
         if lower_text.contains(m) {
             return true
@@ -1319,6 +1336,8 @@ priv struct RenameSeverityCtx {
 }
 
 priv fn classify_rename_without_fsync_severity(c: RenameSeverityCtx) -> str {
+    let write = state_write_severity(c.rel_file, c.fn_lower, c.line_lower)
+    if write != "HIGH" { return write }
     let base_low = to_ascii_lower(path_basename(c.rel_file))
     let ctx = "${base_low} ${c.fn_lower} ${c.line_lower}"
     let strong_durable = has_any_marker(ctx, [
@@ -2795,6 +2814,24 @@ priv fn collect_verified_file_helpers(blocks: Vec<FnBlock>) -> (Vec<str>, Vec<st
     (fsync_helpers, lock_helpers)
 }
 
+priv fn stripped_body(lines: Vec<SourceLine>) -> str {
+    let out = ""
+    for ln in lines {
+        out.push(strip_string_literals(ln.code))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn lease_context_once(mut memo: Option<bool>, lines: Vec<SourceLine>, fn_lower: str) -> bool {
+    if memo is .Some(known) {
+        return known
+    }
+    let answer = is_lease_context(to_ascii_lower(stripped_body(lines)), fn_lower)
+    memo = .Some(answer)
+    answer
+}
+
 priv fn analyze_fn_block(
     rel_file: str,
     lang: SourceLang,
@@ -2806,19 +2843,25 @@ priv fn analyze_fn_block(
     file_lower: str,
     mut out: Vec<RawFinding>,
 ) {
-    let body_str = ""
-    let body_stripped_str = ""
+    // Lower-case each line once. Every check below reads these copies.
+    let lows = Vec.with_capacity<str>(blk.lines.len())
+    let body_len: u64 = 0u64
     for ln in blk.lines {
-        body_str.push(ln.code)
-        body_str.push("\n")
-        body_stripped_str.push(strip_string_literals(ln.code))
-        body_stripped_str.push("\n")
+        body_len = body_len + ln.code.len() + 1u64
+        lows.push(to_ascii_lower(ln.code))
     }
-    let body_lower = to_ascii_lower(body_str)
-    let body_stripped_lower = to_ascii_lower(body_stripped_str)
+    let body_lower = ""
+    body_lower.reserve(body_len)
+    for low in lows {
+        body_lower.push(low)
+        body_lower.push("\n")
+    }
     let fn_lower = to_ascii_lower(blk.name)
 
-    let has_lock = fn_has_lock_guard(body_lower) || calls_any_helper(body_stripped_str, lock_helpers, blk.name)
+    let has_lock = fn_has_lock_guard(body_lower)
+        || (!lock_helpers.is_empty() && calls_any_helper(stripped_body(blk.lines), lock_helpers, blk.name))
+    // Set by the first line that needs it: the answer is the same for the whole function.
+    let lease_context: Option<bool> = .None
     let has_fencing = fn_has_fencing_guard(body_lower)
     let has_toctou_guard = has_lock || fn_has_toctou_error_guard(body_lower)
     let is_atomic_helper = has_any_marker(fn_lower, [
@@ -2841,7 +2884,7 @@ priv fn analyze_fn_block(
         if is_file_rename_line(ln.code, lang) {
             rename_indices.push(idx)
         }
-        let low = to_ascii_lower(ln.code)
+        let low = lows[idx]
         if is_direct_write_line(ln.code, lang)
             || low.contains(".write(")
             || low.contains(".write_all(")
@@ -2876,7 +2919,7 @@ priv fn analyze_fn_block(
     for idx in 0..n {
         let ln = blk.lines[idx]
         let code = ln.code
-        let low = to_ascii_lower(code)
+        let low = lows[idx]
 
         // Record TTL/staleness checks (skip function-header def line itself so naming alone never fakes a TTL check).
         let trimmed_low = low.trim()
@@ -2935,7 +2978,7 @@ priv fn analyze_fn_block(
                 },
                 .None => false,
             }
-            let prev_is_temp_open = idx > 0u64 && is_temp_target(to_ascii_lower(blk.lines[idx - 1u64].code))
+            let prev_is_temp_open = idx > 0u64 && is_temp_target(lows[idx - 1u64])
             if !is_safe_atomic_call(low)
                 && !is_temp_target(low)
                 && !prev_is_temp_open
@@ -2948,6 +2991,7 @@ priv fn analyze_fn_block(
             {
                 out.push(RawFinding {
                     kind: .NonAtomicStateWrite,
+                    severity: state_write_severity(rel_file, fn_lower, low),
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: blk.name.clone(),
@@ -2971,6 +3015,7 @@ priv fn analyze_fn_block(
             if !matched_target.is_empty() && !is_test_fixture_helper_context(fn_lower, body_lower, low) {
                 out.push(RawFinding {
                     kind: .UnlockedRmw,
+                    severity: state_write_severity(rel_file, fn_lower, low),
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: blk.name.clone(),
@@ -2986,7 +3031,7 @@ priv fn analyze_fn_block(
             let fsync_before = false
             for prev in 0..idx {
                 let pcode = blk.lines[prev].code
-                let plow = to_ascii_lower(pcode)
+                let plow = lows[prev]
                 if is_direct_write_line(pcode, lang)
                     || plow.contains(".write(")
                     || plow.contains(".writestring(")
@@ -3024,11 +3069,12 @@ priv fn analyze_fn_block(
         }
 
         // 4. LEASE_WITHOUT_FENCING
-        if !has_fencing && is_lease_context(body_stripped_lower, fn_lower) {
+        if !has_fencing {
             if first_ttl_line is .Some(tline) {
                 if ln.line_no >= tline
                     && (ln.line_no - tline) <= 45u64
                     && is_takeover_mutation(code, lang)
+                    && lease_context_once(mut lease_context, blk.lines, fn_lower)
                     && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
                 {
                     out.push(RawFinding {
@@ -3066,6 +3112,7 @@ priv fn analyze_fn_block(
             if !matched_toctou.is_empty() {
                 out.push(RawFinding {
                     kind: .ToctouCheckThenAct,
+                    severity: if state_write_severity(rel_file, fn_lower, low) == "LOW" { "LOW" } else { "HIGH" },
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: blk.name.clone(),
@@ -3079,7 +3126,7 @@ priv fn analyze_fn_block(
         // 6a. PRAGMA synchronous = OFF left on without restoring NORMAL/FULL later in function.
         if is_sqlite_sync_off_line(low) {
             let restored_later = for after in (idx + 1u64)..n {
-                if is_sqlite_sync_restore_line(to_ascii_lower(blk.lines[after].code)) {
+                if is_sqlite_sync_restore_line(lows[after]) {
                     break true
                 }
             } else {
@@ -4046,50 +4093,6 @@ priv fn normalize_rel_path(raw: str) -> str {
     s
 }
 
-priv fn should_skip_selected_rel(rel: str, rules: Vec<IgnoreRule>, include_tests: bool) -> bool {
-    if rel.is_empty() {
-        return true
-    }
-    let parts = rel.split("/")
-    let n = parts.len()
-    if n == 0u64 {
-        return true
-    }
-    let prefix = ""
-    for i in 0..(n - 1u64) {
-        let dir_name = parts[i]
-        if dir_name.is_empty() { continue }
-        let prev_is_dot_github = prefix == ".github" || prefix.ends_with("/.github")
-        if prev_is_dot_github && dir_name != "workflows" {
-            return true
-        }
-        prefix = if prefix.is_empty() { dir_name.clone() } else { "${prefix}/${dir_name}" }
-        if is_always_skipped_dir(dir_name) {
-            return true
-        }
-        if !include_tests && is_test_dir_name(dir_name) {
-            return true
-        }
-        if is_ignored(rules, prefix, dir_name, true) {
-            return true
-        }
-    }
-    let base = parts[n - 1u64]
-    if is_secret_file_name(base) {
-        return true
-    }
-    if detect_lang_for_rel(rel, base).is_none() {
-        return true
-    }
-    if !include_tests && is_test_file_name(base) {
-        return true
-    }
-    if is_ignored(rules, rel, base, false) {
-        return true
-    }
-    false
-}
-
 priv fn finalize_scan_report(
     repo_path: str,
     prove: bool,
@@ -4128,7 +4131,9 @@ priv fn finalize_scan_report(
     let c_workflow: u64 = 0u64
     let c_vue: u64 = 0u64
     let c_bicep: u64 = 0u64
+    let by_severity: Vec<u64> = [0, 0, 0, 0]
     for rf in raw_findings {
+        by_severity[severity_level_rank(raw_finding_severity(rf))] += 1
         match rf.kind {
             .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
             .UnlockedRmw => { c_rmw = c_rmw + 1u64 },
@@ -4241,6 +4246,7 @@ priv fn finalize_scan_report(
             function: rf.function.clone(),
             detail: rf.detail.clone(),
             snippet: rf.snippet.clone(),
+            suggested_fix: suggest_fix(rf),
             proof: proof_opt,
         })
     }
@@ -4269,6 +4275,10 @@ priv fn finalize_scan_report(
         lines_scanned,
         elapsed_ms,
         total_hazards,
+        critical_hazards: by_severity[0],
+        high_hazards: by_severity[1],
+        medium_hazards: by_severity[2],
+        low_hazards: by_severity[3],
         shown_findings: findings.len(),
         counts_by_class: counts,
         findings,
@@ -4300,8 +4310,9 @@ priv fn scan_scoped_files(
     let seen = Vec.new<str>()
     let raw_findings = Vec.new<RawFinding>()
     let files_scanned: u64 = 0u64
-    let files_skipped: u64 = 0u64
     let lines_scanned: u64 = 0u64
+
+    let skips = Vec.new<SkipReason>()
 
     for raw_rel in rel_files {
         let rel = normalize_rel_path(raw_rel)
@@ -4309,23 +4320,18 @@ priv fn scan_scoped_files(
             continue
         }
         seen.push(rel.clone())
-        if should_skip_selected_rel(rel, rules, cfg.include_tests) {
-            files_skipped = files_skipped + 1u64
+        if skip_reason_for_path(rel, rules, cfg.include_tests) is .Some(reason) {
+            count_skip(mut skips, reason, rel)
             continue
         }
-        let base = path_basename(rel)
-        let .Some(lang) = detect_lang_for_rel(rel, base) else {
-            files_skipped = files_skipped + 1u64
-            continue
-        }
-        let full = std.path.join(root, rel)
-        let .Some(text) = read_bounded_source(full) else {
-            files_skipped = files_skipped + 1u64
+        let .Some(lang) = detect_lang_for_rel(rel, path_basename(rel)) else { continue }
+        let .Some(text) = read_bounded_source(std.path.join(root, rel)) else {
+            count_skip(mut skips, "not in the working tree, not text, or over 1.5 MiB", rel)
             continue
         }
         let line_count = count_lines_fast(text)
         if is_minified_blob(text, line_count) {
-            files_skipped = files_skipped + 1u64
+            count_skip(mut skips, "minified", rel)
             continue
         }
         files_scanned = files_scanned + 1u64
@@ -4344,8 +4350,10 @@ priv fn scan_scoped_files(
         }
     }
 
+    let files_skipped: u64 = 0
+    for s in skips { files_skipped += s.count }
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
-    finalize_scan_report(
+    let report = finalize_scan_report(
         cfg.repo_path,
         cfg.prove,
         cfg.include_tests,
@@ -4356,6 +4364,8 @@ priv fn scan_scoped_files(
         mut raw_findings,
         elapsed_ms,
     )
+    report.skipped_reasons = skips
+    report
 }
 
 /// Fast single-file scan (no directory walk, no git subprocess, no `.gitignore` crawl).
@@ -4767,12 +4777,13 @@ priv fn count_lines_fast(text: str) -> u64 {
         return 0u64
     }
     let count: u64 = 0u64
-    for i in 0..n {
-        if text.byte(i) == 10u8 {
+    let src: [u8] = text
+    for b in src {
+        if b == 10u8 {
             count = count + 1u64
         }
     }
-    if text.byte(n - 1u64) != 10u8 {
+    if src[n - 1u64] != 10u8 {
         count = count + 1u64
     }
     count
@@ -5059,7 +5070,7 @@ pub fn format_scan_text(r: ScanReport) -> str {
     let frac_s = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
 
     let out = "bsynth scan | repo=${r.repo} | files=${r.files_scanned} (skipped=${r.files_skipped}) | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
-    out.push("hazards     | total=${r.total_hazards} (showing ${r.shown_findings}) |")
+    out.push("hazards     | total=${r.total_hazards} (showing ${r.shown_findings}; critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}) |")
     for c in r.counts_by_class {
         out.push(" ${c.hazard}=${c.count}")
     }
@@ -5071,21 +5082,6 @@ pub fn format_scan_text(r: ScanReport) -> str {
     }
 
     out.push("result      | HAZARDS_FOUND\n\n")
-    let idx: u64 = 0u64
-    for f in r.findings {
-        idx = idx + 1u64
-        out.push("${idx}. [${f.severity}] ${f.hazard} at ${f.file}:${f.line} (fn `${f.function}`)\n")
-        out.push("   code   : ${f.snippet}\n")
-        out.push("   reason : ${f.detail}\n")
-        if f.proof is .Some(p) {
-            out.push("   proof  : ${p.model} -> ${p.invariant} (${p.original_steps} -> ${p.shrunk_steps} steps, seed=${p.seed})\n")
-            for st in p.trace {
-                out.push("            ${st.step}. [t=${st.clock_ms}ms] ${st.op}  // ${st.note}\n")
-            }
-            out.push("   replay : ${p.replay_command}\n")
-            out.push("   fix    : [${p.recommended_worker}] ${p.fix_recommendation}\n")
-        }
-        out.push("\n")
-    }
+    push_findings_text(mut out, r.findings)
     out
 }

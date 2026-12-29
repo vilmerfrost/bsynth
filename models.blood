@@ -580,6 +580,7 @@ priv fn exec_lock_lease(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecRe
                             my_fence[wi] = next_f
                             if record_trace { note = "acquired lock atomically (fence=${next_f}, exp=${exp}ms)" }
                         } else {
+                            // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                             fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
                             holds[wi] = true
                             my_fence[wi] = 0u64
@@ -600,6 +601,7 @@ priv fn exec_lock_lease(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecRe
                                 my_fence[wi] = next_f
                                 if record_trace { note = "reclaimed/acquired atomically (fence=${next_f}, exp=${exp}ms)" }
                             } else {
+                                // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                                 fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
                                 holds[wi] = true
                                 my_fence[wi] = 0u64
@@ -630,6 +632,7 @@ priv fn exec_lock_lease(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecRe
                                 if record_trace { note = "renew rejected (lock absent)" }
                             } else {
                                 let exp = clock.now() + lease_ttl
+                                // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                                 fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
                                 if record_trace { note = "renewed absent lock via direct write (exp=${exp}ms)" }
                             }
@@ -646,6 +649,7 @@ priv fn exec_lock_lease(ops: Vec<Op>, fixed: bool, record_trace: bool) -> ExecRe
                                 }
                             } else {
                                 let exp = clock.now() + lease_ttl
+                                // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                                 fs.write_direct("lock.meta", encode_lock_file(.Some(worker), exp, 0u64))
                                 if record_trace { note = "blind direct renew (exp=${exp}ms)" }
                             }
@@ -901,6 +905,7 @@ priv fn exec_lane_handoff_buggy(ops: Vec<Op>, record_trace: bool) -> ExecResult 
             .LanePrepareHandoff { from, to } => {
                 let fi = from.to_u64()
                 if from != to && local_active[fi] {
+                    // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                     fs.write_direct("lane.handoff", "H:${from}:${to}:E")
                     if record_trace { note = "wrote pending handoff ${from}->${to} via direct write" }
                 } else {
@@ -933,6 +938,7 @@ priv fn exec_lane_handoff_buggy(ops: Vec<Op>, record_trace: bool) -> ExecResult 
                     },
                     .Valid { from, to } if to == agent => {
                         // Bug: adopts via direct write without atomically fencing out old owner!
+                        // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                         fs.write_direct("lane.owner", "O:${agent}:E")
                         local_active[ai] = true
                         let fi = from.to_u64()
@@ -1393,6 +1399,7 @@ priv fn exec_queue_worker(ops: Vec<Op>, fixed: bool, record_trace: bool) -> Exec
                         // Buggy: non-atomic check-then-write (already checked on deliver, applies blindly + direct write).
                         applied[ji] = applied[ji] + 1u64
                         work_done = work_done + 1u64
+                        // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                         fs.write_direct(p, "D:${job}:1:E")
                         enqueued[ji] = false
                         worker_job[wi] = .None
@@ -1937,6 +1944,7 @@ priv fn exec_workflow_deploy(ops: Vec<Op>, fixed: bool, record_trace: bool) -> E
                             if record_trace { note = "VIOLATION: CONCURRENT_DEPLOY_COLLISION (run ${run} vs run ${other_i})" }
                         } else {
                             applied_half[ri] = true
+                            // bsynth-ok: simulated disk, this torn write is the bug that the model shows
                             fs.write_direct("deploy.state", "D:${version_seq + 1u64}:PARTIAL")
                             if record_trace { note = "run ${run} began unguarded infra apply (half-applied)" }
                         }

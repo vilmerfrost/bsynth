@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automatically in pure Blood `0.0.23+`** by exploring 10,000–100,000+ deterministic adversarial schedules (virtual clock jumps, partial-write crashes, concurrent lock claims, handoff races, duplicate queue deliveries), **shrinking any broken invariant to a minimal 3–5 step deterministic reproducer + replay seed**, and packaging a ready-to-fix agent brief (for `gpt-6.3-astra` overnight PR synthesis).
+Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automatically in pure Blood `0.0.26+`** by exploring 10,000–100,000+ deterministic adversarial schedules (virtual clock jumps, partial-write crashes, concurrent lock claims, handoff races, duplicate queue deliveries), **shrinking any broken invariant to a minimal 3–5 step deterministic reproducer + replay seed**, and packaging a ready-to-fix agent brief (for `gpt-6.3-astra` overnight PR synthesis).
 
 ---
 
@@ -30,3 +30,5 @@ Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automat
      - minimal N-step counterexample trace,
      - deterministic `bsynth replay` command,
      - target files/invariants for an autonomous `gpt-6.3-astra` fix lane to write a regression test, implement the minimal fix, re-prove 100k chaos runs pass, and open a draft PR.
+4. **Command line (`cli.blood`, `main.blood`):** one flag table per command drives `--help` and the argument check. A flag without help, or a flag that is ignored in silence, cannot exist.
+5. **Advice (`advice.blood`):** severity from what the file is for, one line of code per finding, and the exact reason for each changed file that was not scanned.

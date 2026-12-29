@@ -1,0 +1,173 @@
+namespace bsynth
+
+// Torture #14: answers an agent can act on. Which diff was read, why a changed file was not scanned,
+// how serious a finding is, and one line of code that fixes it.
+
+priv struct AnswerChecks {
+    done: u64,
+    bad: Vec<str>,
+}
+
+priv fn expect(mut checks: AnswerChecks, name: str, ok: bool) {
+    checks.done += 1
+    if !ok { checks.bad.push(name.clone()) }
+}
+
+priv fn has_skip(rep: PrCheckReport, reason: str, count: u64) -> bool {
+    for s in rep.skipped_reasons { if s.reason.starts_with(reason) && s.count == count { return true } }
+    false
+}
+
+/// "SEVERITY fix" of the finding in `file`, or "" without one.
+priv fn verdict(findings: Vec<ScanFinding>, file: str) -> str {
+    for f in findings { if f.file == file { return "${f.severity} ${f.suggested_fix}" } }
+    ""
+}
+
+priv fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
+    std.sys.write_text(path, text)?
+}
+
+fn torture_14_answers_agents_can_act_on() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let checks = AnswerChecks { done: 0, bad: [] }
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-answers-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        put(repo, "app.py", "print('hello')\n")?
+        put(repo, ".gitignore", "generated/\n")?
+        let _ = tt_commit_all(repo, "baseline")?
+        let _ = tt_git(repo, ["checkout", "-q", "-b", "work"])?
+        put(repo, "README.md", "# text\n")?
+        put(repo, "docs/guide.md", "# text\n")?
+        put(repo, "settings.toml", "a = 1\n")?
+        put(repo, "vendor/lib.py", "x = 1\n")?
+        put(repo, "service.env", "A=1\n")?
+        put(repo, "tests/test_app.py", "import json\ndef write_case(path, d):\n    path.write_text(json.dumps(d))\n")?
+        put(repo, "tests/test_lock.py", "import json\ndef write_case(lock_path, d):\n    lock_path.write_text(json.dumps(d))\n")?
+        put(repo, "timing.py", "import json\ndef write_timings(path, d):\n    path.write_text(json.dumps(d))\n")?
+        let _ = tt_commit_all(repo, "docs, tests and a report writer")?
+        let cfg = PrCheckConfig { repo_path: repo.clone(), base_ref: "main", head_ref: "HEAD",
+            include_dirty: false, prove: false, max_findings: 0, fail_on: .High, include_tests: false }
+
+        // Why 8 files changed and only 1 was read.
+        let rep = run_pr_check(cfg)?
+        let text = format_pr_check_text(rep)
+        expect(mut checks, "8 changed, 1 scanned, 7 skipped", rep.changed_files_total == 8 && rep.files_scanned == 1 && rep.files_skipped == 7)
+        expect(mut checks, "skip reasons", has_skip(rep, "documentation", 2) && has_skip(rep, "unsupported file type", 1) && has_skip(rep, "dependency or build directory", 1) && has_skip(rep, "secret file", 1) && has_skip(rep, "test, docs, example or script path", 2))
+        let total: u64 = 0
+        for s in rep.skipped_reasons { total += s.count }
+        expect(mut checks, "every skipped file has a reason", total == rep.files_skipped)
+        expect(mut checks, "skip line", text.contains("skipped         | 7: ") && text.contains("2 documentation: README.md, docs/guide.md") && text.contains("(add --include-tests)"))
+        expect(mut checks, "clean diff label", text.contains("diff=main...HEAD |"))
+
+        // A report writer is not a broken lock.
+        let timing = verdict(rep.findings, "timing.py")
+        expect(mut checks, "report writer: $timing", timing.starts_with("MEDIUM ") && rep.medium_hazards == 1 && rep.high_hazards == 0)
+        expect(mut checks, "MEDIUM does not fail --fail-on high", !rep.should_fail && rep.status == "ADVISORY")
+        cfg.fail_on = .Medium
+        expect(mut checks, "MEDIUM fails --fail-on medium", run_pr_check(cfg)?.should_fail)
+        cfg.fail_on = .High
+        cfg.include_tests = true
+        let tests = run_pr_check(cfg)?
+        expect(mut checks, "test fixture is LOW", verdict(tests.findings, "tests/test_app.py").starts_with("LOW "))
+        expect(mut checks, "lock file in a test stays HIGH", verdict(tests.findings, "tests/test_lock.py").starts_with("HIGH ") && tests.should_fail)
+
+        // Uncommitted work is named in the header.
+        cfg.include_tests = false
+        cfg.include_dirty = true
+        put(repo, "state.py", "def save(state_path, d):\n    state_path.write_text(d)\n")?
+        let dirty = run_pr_check(cfg)?
+        let dirty_text = format_pr_check_text(dirty)
+        expect(mut checks, "dirty diff label", dirty_text.contains("diff=main...HEAD (+dirty) |"))
+        let state = verdict(dirty.findings, "state.py")
+        expect(mut checks, "state writer: $state", state.starts_with("HIGH ") && state.contains("os.replace(f.name, state_path)") && dirty.should_fail)
+        expect(mut checks, "fix line in text", dirty_text.contains("   fix    : f = open(str(state_path)"))
+        let sarif = format_pr_check_sarif(dirty)
+        expect(mut checks, "fix in SARIF", sarif.contains("Suggested fix: f = open(str(state_path)"))
+
+        // Each language gets a fix in its own words, on one line.
+        put(repo, "blob.py", "def save_state(p, b):\n    p.write_bytes(b)\n")?
+        put(repo, "store.go", "package p\nfunc save(b []byte) {\n\tos.WriteFile(\"state.json\", b, 0644)\n}\n")?
+        put(repo, "store.ts", "import fs from 'fs'\nfunction save(d: string) {\n  fs.writeFileSync('state.json', d)\n}\n")?
+        put(repo, "store.rs", "fn save(d: &str) {\n    fs::write(\"state.json\", d).unwrap();\n}\n")?
+        put(repo, "lease.py", "import time\ndef steal(lock_file, ttl):\n    if time.time() - lock_file.stat().st_mtime > ttl:\n        lock_file.unlink()\n")?
+        put(repo, "db.py", "import sqlite3\ndef connect_store(path):\n    db = sqlite3.connect(path)\n    db.execute('PRAGMA journal_mode=WAL')\n    return db\n")?
+        put(repo, ".github/workflows/deploy.yml", "on: push\njobs:\n  a:\n    steps:\n      - run: terraform apply -auto-approve\n")?
+        put(repo, "main.bicep", "module app 'app.bicep' = {\n  name: 'app'\n  mode: 'Complete'\n}\n")?
+        let many = run_pr_check(cfg)?.findings
+        for (file, want) in [("blob.py", "open(str(p) + \".tmp\", \"wb\")"), ("store.go", "os.CreateTemp(filepath.Dir(\"state.json\")"), ("store.ts", "fs.openSync(\"state.json\" + \".tmp\""), ("store.rs", "sync_all()"), ("lease.py", "token"), ("db.py", "PRAGMA busy_timeout=5000;"), (".github/workflows/deploy.yml", "concurrency: { group:"), ("main.bicep", "mode: 'Incremental'")] {
+            let got = verdict(many, file)
+            expect(mut checks, "fix for $file: $got", got.contains(want))
+        }
+        for f in many {
+            expect(mut checks, "one line for ${f.file}", !f.suggested_fix.is_empty() && !f.suggested_fix.contains("\n"))
+        }
+
+        // A wrong name is an error with that name in it, never an empty report.
+        expect(mut checks, "missing base", pr_check_problem(repo, "mian", "HEAD").contains("--base 'mian' is not a commit or branch"))
+        expect(mut checks, "missing head", pr_check_problem(repo, "main", "nope").contains("--head 'nope' is not a commit or branch"))
+        for (args, want) in [("scan --bogus", "unknown flag '--bogus'"), ("scan --repo a --repo b", "--repo given more than once"), ("scna --repo a", "Did you mean scan?"), ("pr-check --fail-on hihg", "Use one of: critical, high, medium, low, none.")] {
+            let said = match parse_args(args.split(" ")) { .Ok(_) => "accepted", .Err(why) => why }
+            expect(mut checks, "`$args` said: $said", said.contains(want))
+        }
+        if !checks.bad.is_empty() { return .Err("${checks.bad.len()} of ${checks.done} checks failed: ${std.text.join(checks.bad, " | ")}") }
+        .Ok("${checks.done} checks: skip reasons, (+dirty), severities, one-line fixes in 6 languages, named errors")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}"),
+    }
+}
+
+test "answers name the diff, the skipped files, the severity and a fix" {
+    provide { std.sys.Host } {
+        let result = torture_14_answers_agents_can_act_on()
+        if result is .Err(why) { dbg(why.clone()) }
+        assert result is .Ok(_)
+    }
+}
+
+test "severity follows what the file is for" {
+    assert state_write_severity("app/store.py", "save", "path.write_text(json.dumps(d))") == "HIGH"
+    assert state_write_severity("app/report.py", "write_report", "path.write_text(json.dumps(d))") == "MEDIUM"
+    assert state_write_severity("app/report.py", "write_report_state", "path.write_text(json.dumps(d))") == "HIGH"
+    assert state_write_severity("app/clock_timing.py", "save", "path.write_text(json.dumps(d))") == "MEDIUM"
+    assert state_write_severity("tests/helpers.py", "save", "path.write_text(json.dumps(d))") == "LOW"
+    assert state_write_severity("tests/helpers.py", "save", "queue_path.write_text(json.dumps(d))") == "HIGH"
+    // A deploy script is not a fixture, and a checkout below a directory named tests is not a test.
+    assert state_write_severity("scripts/deploy.py", "save", "path.write_text(json.dumps(d))") == "HIGH"
+    assert state_write_severity("/home/me/tests/work/app/src/store.py", "save", "path.write_text(json.dumps(d))") == "HIGH"
+}
+
+test "exit codes: 0 for help and clean, 1 for a hazard, 2 for a wrong call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-exit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        std.sys.write_text(dir.join("a.py")?, "x = 1\n")?
+        provide { std.sys.Stdio.Capture } {
+            for sub in COMMANDS.split(" ") {
+                assert run_cli([sub.clone(), "--help"]) == 0u8
+                assert run_cli([sub.clone(), "--bogus"]) == 2u8
+            }
+            assert run_cli([]) == 0u8
+            assert run_cli(["--version"]) == 0u8
+            assert run_cli(["bogus"]) == 2u8
+            assert run_cli(["scan", "--repo", repo.clone()]) == 0u8
+            assert run_cli(["scan", "--repo", dir.join("missing")?]) == 2u8
+            assert run_cli(["pr-check", "--repo", repo.clone()]) == 2u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Use `bsynth scan --repo")
+            assert run_cli(["target", "--script", dir.join("missing.py")?, "--ops", "a"]) == 2u8
+            assert run_cli(["target", "--demo", "nope"]) == 2u8
+            assert run_cli(["nightwatch", "--repo", repo.clone(), "--file", "missing.py", "--dry-run"]) == 2u8
+            assert run_cli(["torture-check", "--only", "nope"]) == 2u8
+            assert run_cli(["replay", "--model", "lock-lease-buggy"]) == 2u8
+            std.sys.write_text(dir.join("state.py")?, "def save(state_path, d):\n    state_path.write_text(d)\n")?
+            assert run_cli(["scan", "--repo", repo]) == 1u8
+        }
+    }
+}

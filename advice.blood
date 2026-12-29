@@ -1,0 +1,282 @@
+namespace bsynth
+
+// What a reader does with a finding: how serious it is, one line of code that fixes it, and why a
+// changed file was not looked at.
+
+/// Files that were not scanned, grouped by the exact reason.
+@derive(std.Json, Eq)
+pub struct SkipReason {
+    pub reason: str,
+    pub count: u64,
+    /// The first three paths.
+    pub examples: Vec<str>,
+}
+
+priv const SKIP_TESTS: str = "test, docs, example or script path (add --include-tests)"
+
+fn count_skip(mut skips: Vec<SkipReason>, reason: str, rel: str) {
+    for i in 0..skips.len() {
+        if skips[i].reason == reason {
+            skips[i].count += 1
+            if skips[i].examples.len() < 3 { skips[i].examples.push(rel.clone()) }
+            return
+        }
+    }
+    skips.push(SkipReason { reason: reason.clone(), count: 1, examples: [rel.clone()] })
+}
+
+/// Why `rel` is not scanned, or nothing when it is. The type comes first: --include-tests cannot
+/// help a Markdown file.
+fn skip_reason_for_path(rel: str, rules: Vec<IgnoreRule>, include_tests: bool) -> Option<str> {
+    let parts = rel.split("/")
+    let base = parts[parts.len() - 1].clone()
+    if is_secret_file_name(base) { return .Some("secret file") }
+    if detect_lang_for_rel(rel, base).is_none() {
+        let low = to_ascii_lower(base)
+        for ext in [".md", ".mdx", ".rst", ".txt", ".adoc"] {
+            if low.ends_with(ext) { return .Some("documentation") }
+        }
+        return .Some("unsupported file type")
+    }
+    let prefix = ""
+    for i in 0..(parts.len() - 1) {
+        let dir = parts[i]
+        if dir.is_empty() { continue }
+        if (prefix == ".github" || prefix.ends_with("/.github")) && dir != "workflows" {
+            return .Some("in .github, but not a workflow")
+        }
+        prefix = if prefix.is_empty() { dir.clone() } else { "$prefix/$dir" }
+        if is_always_skipped_dir(dir) { return .Some("dependency or build directory") }
+        if !include_tests && is_test_dir_name(dir) { return .Some(SKIP_TESTS.clone()) }
+        if is_ignored(rules, prefix, dir, true) { return .Some("ignored by .gitignore") }
+    }
+    if !include_tests && is_test_file_name(base) { return .Some(SKIP_TESTS.clone()) }
+    if is_ignored(rules, rel, base, false) { return .Some("ignored by .gitignore") }
+    .None
+}
+
+fn format_skips(skips: Vec<SkipReason>) -> str {
+    let parts: Vec<str> = []
+    for s in skips {
+        let more = if s.count > s.examples.len() { ", ..." } else { "" }
+        parts.push("${s.count} ${s.reason}: ${std.text.join(s.examples, ", ")}$more")
+    }
+    std.text.join(parts, "; ")
+}
+
+// ============================================================================
+// Severity
+// ============================================================================
+
+/// Tests and their fixtures. Narrower than `is_test_dir_name`: a deploy script is not a fixture.
+priv fn is_fixture_path(rel_file: str) -> bool {
+    let parts = to_ascii_lower(rel_file).split("/")
+    let n = parts.len()
+    // An absolute path starts outside the repository, so only its last directories count.
+    let first = if rel_file.starts_with("/") && n > 3 { n - 3 } else { 0 }
+    for i in first..(n - 1) {
+        let d = parts[i]
+        for name in ["test", "tests", "__tests__", "testing", "testdata", "test_data", "test-data", "fixture", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__", "evals"] {
+            if d == name { return true }
+        }
+        if d.ends_with("_test") || d.ends_with("_tests") || d.ends_with("-tests") || d.ends_with("_fixtures") || d.ends_with("-fixtures") { return true }
+    }
+    let base = parts[n - 1]
+    for start in ["test_", "test-", "fixture", "mock_", "mock-", "selftest", "conftest."] {
+        if base.starts_with(start) { return true }
+    }
+    has_any_marker(base, ["_test.", "_tests.", ".test.", ".spec.", "_fixture", "-fixture"])
+}
+
+/// Severity of a file write that is not a lease. HIGH stays the answer as soon as the name of the
+/// file, function or line points to a lock or to state that others share.
+///   LOW     a test or fixture that writes its own files
+///   MEDIUM  a timing, benchmark or report file: a torn one is annoying, and the next run replaces it
+fn state_write_severity(rel_file: str, fn_lower: str, line_lower: str) -> str {
+    let base = to_ascii_lower(path_basename(rel_file))
+    let ctx = "$base $fn_lower $line_lower".replace("block", "").replace("clock", "")
+    if has_any_marker(ctx, ["lock", "lease", "shared", "ledger", "registry", "queue", "journal", "claim", "handoff", "owner"]) {
+        return "HIGH"
+    }
+    if is_fixture_path(rel_file) { return "LOW" }
+    if has_any_marker(ctx, ["state", "config", "settings", "manifest", "receipt", "checkpoint", "session", "token", "credential", "policy", "schema", "store", ".db"]) {
+        return "HIGH"
+    }
+    if has_any_marker(ctx, ["timing", "report", "benchmark", "bench_", "_bench", "metrics", "stats", "summary", "results", "coverage", "telemetry", "elapsed", "duration"]) {
+        return "MEDIUM"
+    }
+    "HIGH"
+}
+
+// ============================================================================
+// One line of code per finding
+// ============================================================================
+
+/// The file expression in the flagged line, or `path` when it is not a plain name or literal.
+priv fn fix_target(snippet: str) -> str {
+    let found = ""
+    for call in [".write_text(", ".write_bytes(", ".unlink(", ".mkdir(", ".touch("] {
+        if found.is_empty() && find_substr(snippet, call) is .Some(at) { found = extract_ident_before(snippet, at) }
+    }
+    for call in ["writeFileSync(", "writeFile(", "os.WriteFile(", "ioutil.WriteFile(", "fs::write(", "write_direct(", "open(", "mkdirSync(", "unlinkSync(", "os.makedirs(", "os.mkdir(", "os.unlink(", "os.remove(", "os.Remove(", "os.Mkdir(", "remove_file(", "create_dir("] {
+        if !found.is_empty() { break }
+        if find_substr(snippet, call) is .Some(at) {
+            let open = at + call.len()
+            found = extract_first_arg_token(snippet, open - 1)
+            let quoted = open < snippet.len() && (snippet.byte(open) == '"' || snippet.byte(open) == '\'')
+            if quoted && !found.is_empty() { found = "\"$found\"" }
+        }
+    }
+    if found.is_empty() || found.len() > 40 { return "path" }
+    for i in 0..found.len() {
+        let b = found.byte(i)
+        let ok = is_ident_byte(b) || b == '.' || b == '/' || b == '-' || b == '&' || b == '"'
+        if !ok { return "path" }
+    }
+    found
+}
+
+priv fn fix_atomic_write(lang: SourceLang, t: str) -> str {
+    match lang {
+        .Python => "f = open(str($t) + \".tmp\", \"w\"); f.write(data); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(f.name, $t)",
+        .JsTs | .Vue => "const fd = fs.openSync($t + \".tmp\", \"w\"); fs.writeSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd); fs.renameSync($t + \".tmp\", $t)",
+        .Blood => "std.sys.Fs.write($t, data)?  // temporary file, flush and rename in one call",
+        .Go => "f, err := os.CreateTemp(filepath.Dir($t), \".tmp-*\"); f.Write(data); f.Sync(); f.Close(); os.Rename(f.Name(), $t)  // check every error",
+        .Rust => "let tmp = Path::new($t).with_extension(\"tmp\"); let mut f = File::create(&tmp)?; f.write_all(data)?; f.sync_all()?; fs::rename(&tmp, $t)?;",
+        .GhWorkflow | .Bicep => "command > FILE.tmp && sync FILE.tmp && mv FILE.tmp FILE",
+    }
+}
+
+priv fn fix_locked_update(lang: SourceLang) -> str {
+    match lang {
+        .Python => "lk = open(str(path) + \".lock\", \"w\"); fcntl.flock(lk, fcntl.LOCK_EX)  # before the read; close lk after the write",
+        .JsTs | .Vue => "const lk = fs.openSync(path + \".lock\", \"wx\"); try { /* read, change, write */ } finally { fs.closeSync(lk); fs.unlinkSync(path + \".lock\") }",
+        .Blood => "std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?  // before the read; close fd after the write",
+        .Go => "syscall.Flock(int(lk.Fd()), syscall.LOCK_EX); defer lk.Close()  // open path+\".lock\" as lk, before the read",
+        .Rust => "let lk = File::create(path.with_extension(\"lock\"))?; lk.lock()?;  // before the read; drop lk after the write",
+        .GhWorkflow | .Bicep => "( flock 9; read-change-write ) 9> FILE.lock",
+    }
+}
+
+priv fn fix_flush_first(lang: SourceLang) -> str {
+    match lang {
+        .Python => "f.flush(); os.fsync(f.fileno())  # on the temporary file, before the rename",
+        .JsTs | .Vue => "fs.fsyncSync(fd)  // on the temporary file, before the rename",
+        .Blood => "std.sys.Fs.write(path, data)?  // replaces the write and the rename, and flushes",
+        .Go => "if err := f.Sync(); err != nil { return err }  // on the temporary file, before os.Rename",
+        .Rust => "f.sync_all()?;  // on the temporary file, before fs::rename",
+        .GhWorkflow | .Bicep => "sync FILE.tmp && mv FILE.tmp FILE",
+    }
+}
+
+priv fn fix_fenced_takeover(lang: SourceLang) -> str {
+    match lang {
+        .Python => "if read_lease(path)[\"token\"] != my_token: raise RuntimeError(\"lease lost\")  # takeover stores token + 1; check before each write",
+        .Go => "if readLease(path).Token != myToken { return errors.New(\"lease lost\") }  // takeover stores Token + 1; check before each write",
+        .Rust => "if read_lease(&path)?.token != my_token { return Err(LeaseLost.into()); }  // takeover stores token + 1; check before each write",
+        .Blood => "if read_lease(path)?.token != my_token { return false }  // takeover stores token + 1; check before each write",
+        .JsTs | .Vue | .GhWorkflow | .Bicep => "if (readLease(path).token !== myToken) throw new Error(\"lease lost\")  // takeover stores token + 1; check before each write",
+    }
+}
+
+priv fn fix_no_precheck(lang: SourceLang, snippet: str) -> str {
+    let t = fix_target(snippet)
+    let low = to_ascii_lower(snippet)
+    let makes_dir = has_any_marker(low, ["mkdir", "makedirs", "create_dir", "make_dir"])
+    let removes = has_any_marker(low, ["unlink", "remove", "rmsync", "rm("])
+    match lang {
+        .Python => {
+            if makes_dir { return "os.makedirs($t, exist_ok=True)  # without the exists() check" }
+            if removes { return "Path($t).unlink(missing_ok=True)  # without the exists() check" }
+            "f = open($t, \"x\")  # without the exists() check; FileExistsError means that somebody was first"
+        },
+        .JsTs | .Vue => {
+            if makes_dir { return "fs.mkdirSync($t, { recursive: true })  // without the exists check" }
+            if removes { return "fs.rmSync($t, { force: true })  // without the exists check" }
+            "fs.writeFileSync($t, data, { flag: \"wx\" })  // without the exists check; EEXIST means that somebody was first"
+        },
+        .Go => {
+            if makes_dir { return "err := os.MkdirAll($t, 0o755)  // without the Stat check" }
+            if removes { return "if err := os.Remove($t); err != nil && !errors.Is(err, fs.ErrNotExist) { return err }  // without the Stat check" }
+            "f, err := os.OpenFile($t, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)  // without the Stat check"
+        },
+        .Rust => {
+            if makes_dir { return "fs::create_dir_all($t)?;  // without the exists() check" }
+            if removes { return "if let Err(e) = fs::remove_file($t) { if e.kind() != ErrorKind::NotFound { return Err(e.into()); } }  // without the exists() check" }
+            "let f = OpenOptions::new().write(true).create_new(true).open($t)?;  // without the exists() check"
+        },
+        .Blood => {
+            if makes_dir { return "std.sys.Fs.make_dir_all($t)?  // without the exists check" }
+            if removes { return "let _ = try std.sys.Fs.remove($t)  // without the exists check" }
+            "let fd = std.sys.Fs.open($t, std.sys.OpenHow.CreateNew)?  // without the exists check"
+        },
+        .GhWorkflow | .Bicep => "set -o noclobber; command > FILE",
+    }
+}
+
+priv fn fix_bicep(detail: str) -> str {
+    let low = to_ascii_lower(detail)
+    if low.contains("mode: 'complete'") { return "mode: 'Incremental'" }
+    if low.contains("enablesoftdelete") { return "enableSoftDelete: true, enablePurgeProtection: true, softDeleteRetentionInDays: 90" }
+    if low.contains("enablepurgeprotection") { return "enablePurgeProtection: true" }
+    if low.contains("deleteretentionpolicy") { return "deleteRetentionPolicy: { enabled: true, days: 14 }  // properties of the blobServices resource" }
+    if low.contains("sql database") { return "requestedBackupStorageRedundancy: 'Geo'" }
+    if low.contains("sql server") { return "retentionDays: 7" }
+    if low.contains("cosmos") { return "backupPolicy: { type: 'Continuous' }" }
+    if low.contains("utcnow") { return "forceUpdateTag: '1'  // change it by hand when the script must run again" }
+    "forceUpdateTag: '1', cleanupPreference: 'OnSuccess'"
+}
+
+/// One line of code that removes the hazard, in the language of the file. Names such as `data` and
+/// `my_token` stand for the reader's own.
+fn suggest_fix(f: RawFinding) -> str {
+    let lang: SourceLang = detect_lang_for_rel(f.file, path_basename(f.file)) ?? .GhWorkflow
+    match f.kind {
+        .NonAtomicStateWrite => {
+            let line = fix_atomic_write(lang, fix_target(f.snippet))
+            let binary = has_any_marker(f.snippet, ["write_bytes(", "'wb'", "\"wb\""])
+            if lang == .Python && binary { line.replace("\"w\"", "\"wb\"") } else { line }
+        },
+        .UnlockedRmw => fix_locked_update(lang),
+        .RenameWithoutFsync => fix_flush_first(lang),
+        .LeaseWithoutFencing => fix_fenced_takeover(lang),
+        .ToctouCheckThenAct => fix_no_precheck(lang, f.snippet),
+        .SqliteUnsafeTx => {
+            if f.detail.contains("synchronous=OFF") { return "PRAGMA synchronous=NORMAL;" }
+            if f.detail.contains("busy_timeout") { return "PRAGMA busy_timeout=5000;  -- next to PRAGMA journal_mode=WAL" }
+            "BEGIN IMMEDIATE;"
+        },
+        .WorkflowConcurrencyRace => {
+            if f.detail.contains("cancel-in-progress") { return "cancel-in-progress: false" }
+            "concurrency: { group: \"deploy-$${{ github.ref }}\", cancel-in-progress: false }"
+        },
+        .VueAsyncRace => {
+            if f.function == "watch" {
+                return "const c = new AbortController(); onCleanup(() => c.abort()); const r = await fetch(url, { signal: c.signal })"
+            }
+            "if (isSubmitting.value) return; isSubmitting.value = true; try { await save() } finally { isSubmitting.value = false }"
+        },
+        .BicepStateHazard => fix_bicep(f.detail),
+    }
+}
+
+/// The findings of a report as text, the same for `scan` and `pr-check`.
+fn push_findings_text(mut out: str, findings: Vec<ScanFinding>) {
+    let idx: u64 = 0
+    for f in findings {
+        idx += 1
+        out.push("$idx. [${f.severity}] ${f.hazard} at ${f.file}:${f.line} (fn `${f.function}`)\n")
+        out.push("   code   : ${f.snippet}\n")
+        out.push("   reason : ${f.detail}\n")
+        out.push("   fix    : ${f.suggested_fix}\n")
+        if f.proof is .Some(p) {
+            out.push("   proof  : ${p.model} -> ${p.invariant} (${p.original_steps} -> ${p.shrunk_steps} steps, seed=${p.seed})\n")
+            for st in p.trace {
+                out.push("            ${st.step}. [t=${st.clock_ms}ms] ${st.op}  // ${st.note}\n")
+            }
+            out.push("   replay : ${p.replay_command}\n")
+            out.push("   plan   : [${p.recommended_worker}] ${p.fix_recommendation}\n")
+        }
+        out.push("\n")
+    }
+}
