@@ -184,7 +184,7 @@ priv fn cmd_pr_check(args: Args) -> u8
     } catch {
         std.sys.IoError { .. } => { return refuse("pr-check: ${pr_check_problem(repo_path, base_ref, head_ref)}") },
     }
-    let out = if as_sarif { format_pr_check_sarif(report) } else if as_json { format_pr_check_json(report) } else { format_pr_check_text(report) }
+    let out = if as_sarif { format_pr_check_sarif(report) } else if as_json { format_pr_check_json(report) } else { pr_check_text(report, has_flag(args, "--verbose")) }
     finish(out, report.should_fail)
 }
 

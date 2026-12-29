@@ -1,8 +1,8 @@
 # bsynth Status
 
-- **Version:** `1.5.0`
+- **Version:** `1.5.2`
 - **Toolchain:** Blood `0.0.26`
-- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. Suite 14 checks skip reasons, severities, one-line fixes and named errors. The torture gate is `14/14`.
+- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. Suite 14 checks skip reasons, severities, one-line fixes and named errors. Suite 15 covers stale async responses and base selection. Suite 16 checks a feature without an upstream, 20 unrelated commits, an explicit `--base` and compact versus `--verbose` skip samples. The torture gate is `16/16`.
 
 ## Milestones
 

@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bsynth" height="56">
 </picture>
 
-bsynth finds crash, race, SQLite durability, deploy-workflow, async UI / stale-response, and Bicep state-loss bugs in locks, handoffs, queues, infrastructure, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.jsx`/`.vue`/`.bicep`/`.github/workflows/*.yml`/`.go`/`.rs`/`.blood`) in sub-second time with SARIF 2.1.0 + shrunk proofs, guards PR diffs in `<15 ms`, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
+bsynth finds crash, race, SQLite durability, deploy-workflow, async UI / stale-response, and Bicep state-loss bugs in locks, handoffs, queues, infrastructure, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.jsx`/`.vue`/`.bicep`/`.github/workflows/*.yml`/`.go`/`.rs`/`.blood`) in sub-second time with SARIF 2.1.0 + shrunk proofs, checks PR diffs against a selected Git base, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
 
 ## From failing run to proof
 
@@ -44,7 +44,7 @@ Read-only parallel scanning (`PoolTasks`) across 10 hazard classes (`LEASE_WITHO
 - **Offline stdio MCP (`bsynth mcp`):** zero-network JSON-RPC 2.0 server supporting both NDJSON and `Content-Length` framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `BSYNTH_OFF=1` fail-open kill switch, `-32700` malformed-JSON recovery, secret-file fencing, and 4 surgical tools (`bsynth_check_file` at **`0.35 ms`** live stdio p50, `bsynth_pr_check`, `bsynth_scan`, `bsynth_replay`).
 - **Overnight multi-fix `bsynth nightwatch --max-fixes N`:** clones each target into a disposable isolated worktree, dispatches a minimal proof packet (`gpt-6.3-astra (high)`), enforces a 3-part anti-BS proof gate + syntax check before emitting per-fix `fix-1/`, `fix-2/`, ... (`draft_pr.md` + `fix.patch`, never auto-pushed) plus morning `summary.md` and `summary.json` (`VERIFIED_PR_READY`, `REJECTED_FAKE_FIX`, `SKIPPED`).
 - **Verified live E2E (`VERIFIED_PR_READY`):** real Python `RENAME_WITHOUT_FSYNC` module hardened with `flush()` + `os.fsync(fd)` before `os.replace` + parent-dir `os.fsync`, passing **`50,000/50,000`** fresh chaos timelines in **413 ms** (`0` violations) and `37/37` real unit tests.
-- **Adversarial torture suite (`bsynth torture-check --all`):** **`15/15 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 10-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, fixture/eval + ephemeral CI temp redirect noise filtering, audited triage, answers an agent can act on, and web stale-async-response + smart default `--base` auto-detection.
+- **Adversarial torture suite (`bsynth torture-check --all`):** **`16/16 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 10-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, fixture/eval + ephemeral CI temp redirect noise filtering, audited triage, answers an agent can act on, web stale-async-response detection, branch selection and bounded skip output.
 
 ## Build
 
@@ -62,20 +62,25 @@ blood build --release -o bsynth    # needs Blood 0.0.26
 ./bsynth pr-check --include-dirty                                     # start here: only the files you changed
 ./bsynth scan     --repo /path/to/repo --prove --sarif                # read-only polyglot scan + shrunk proofs (SARIF 2.1.0)
 ./bsynth pr-check --repo . --changed-lines-only --json               # opt-in hunk triage
+./bsynth pr-check --repo . --verbose                                 # complete skipped-file samples
 ./bsynth pr-check --repo . --base main --head HEAD --prove --sarif    # <15 ms read-only PR diff chaos guard (BSYNTH_OFF=1 bypasses)
 ./bsynth mcp                                                          # offline stdio JSON-RPC 2.0 MCP server (<1 ms check_file)
 ./bsynth target   --demo py-lock-buggy --runs 15 --fail-fast          # real subprocess chaos testing in TempDir
 ./bsynth nightwatch --repo /path/to/repo --max-fixes 3 --dry-run --out-dir /tmp/nw
-./bsynth torture-check --all                                          # run the 15 adversarial checks
+./bsynth torture-check --all                                          # run the 16 adversarial checks
 ```
 
 `--json` works across every subcommand except `mcp`. `bsynth COMMAND --help` lists the flags, an example and the exit codes. `scan` and `pr-check` use the current directory when `--repo` is missing.
 
 ## PR triage and audited exceptions
 
-`pr-check` scans each touched file in full by default. When `--base` is omitted, it auto-detects the comparison base in priority order: upstream tracking ref (`@{u}` / `branch.<name>.remote` + `merge`) when ahead/different from `HEAD`, then `origin/HEAD`, `origin/main`, `main`, `origin/master`, `master`, or `HEAD` when on the default branch with dirty changes (explicit `--base REF` is always authoritative; JSON includes both `base` and `base_ref`). Use `--changed-lines-only` for added or replaced lines only. `--repo` may name a subdirectory: only changed files below it are checked, with paths from the top of the repository. With `--include-dirty`, this uses working tree line numbers and includes untracked files. `scan` and `pr-check` accept `# bsynth-ok: guarded by caller flock` or `// bsynth-ok: guarded by caller flock` behind the finding itself or alone on the line above it. A comment behind code never covers the next line, and every hazard line in a function is its own finding. Use the source language’s comment syntax. A trimmed reason needs eight characters. CRITICAL findings always remain. Review `suppressed_count` and `suppressed` in JSON, including when display limits apply.
+**Version 1.5.2**
 
-The header shows the diff that was read: `diff=main...HEAD`, or `diff=main...HEAD (+dirty)` with `--include-dirty`. When `scanned` is lower than `changed`, the next line says why for every file, for example `skipped | 7: 2 documentation: README.md, docs/guide.md; 1 unsupported file type: settings.toml`. JSON has the same list in `skipped_reasons`.
+`pr-check` scans each touched file in full by default. An explicit `--base REF` always wins. Otherwise a different upstream wins. On a feature branch with no upstream or one at `HEAD`, check `branch.<name>.gh-merge-base`, then look for a closer fork among the 30 newest `origin` refs and up to 30 local development or integration refs. Exclude `origin/HEAD` and the feature’s own remote. Compare commit counts in `<ref>..HEAD`. A matching tip can anchor dirty work before the first commit. A descendant cannot serve as the fork. The default (`origin/HEAD`, `origin/main`, `main`, `origin/master`, `master` in order) wins ties. For other ties prefer `origin/main`, `origin/develop`, `origin/dev`, then other remote refs over local ones. Dirty work on the default branch uses `HEAD`. JSON reports the choice in `base` and `base_ref`.
+
+Use `--changed-lines-only` for added or replaced lines only. `--repo` may name a subdirectory: only changed files below it are checked, with paths from the top of the repository. With `--include-dirty`, this uses working tree line numbers and includes untracked files. `scan` and `pr-check` accept `# bsynth-ok: guarded by caller flock` or `// bsynth-ok: guarded by caller flock` behind the finding itself or alone on the line above it. A comment behind code never covers the next line, and every hazard line in a function is its own finding. Use the source language’s comment syntax. A trimmed reason needs eight characters. CRITICAL findings always remain. Review `suppressed_count` and `suppressed` in JSON, including when display limits apply.
+
+The header shows the diff that was read: `diff=main...HEAD`, or `diff=main...HEAD (+dirty)` with `--include-dirty`. The `skipped` line shows counts for every reason and up to two short paths per reason within 320 bytes. Use `--verbose` for all saved examples (up to three full paths per reason). JSON always includes the full examples in `skipped_reasons`.
 
 ### Severity and exit codes
 

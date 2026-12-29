@@ -200,11 +200,109 @@ priv fn git_origin_head_ref(root: str) -> Option<str> needs { std.sys.Process } 
     .None
 }
 
+// A branch hint is a branch name, never an arbitrary revision expression or option.
+priv fn pr_base_hint(root: str, branch: str) -> Option<str> needs { std.sys.Process } {
+    let cfg = run_git_readonly(root, ["config", "--get", "branch.${branch}.gh-merge-base"])
+    let name = cfg.stdout.trim()
+    if !cfg.ok || name.is_empty() || name.starts_with("-") || name == "HEAD" ||
+        name == branch || name == "origin/$branch" { return .None }
+    for candidate in ["origin/$name", name.clone()] {
+        let full = if candidate.starts_with("origin/") { "refs/remotes/$candidate" } else { "refs/heads/$candidate" }
+        if run_git_readonly(root, ["show-ref", "--verify", "--quiet", full]).ok {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+priv fn pr_base_rank(name: str) -> u64 {
+    match name {
+        "origin/main" => 0,
+        "origin/develop" => 1,
+        "origin/dev" => 2,
+        _ => if name.starts_with("origin/") { 3 } else { 4 },
+    }
+}
+
+priv fn pr_distance(root: str, base: str, head_oid: str) -> Option<u64> needs { std.sys.Process } {
+    let res = run_git_readonly(root, ["rev-list", "--count", "${base}..${head_oid}", "--"])
+    if !res.ok { return .None }
+    (try std.num.parse_u64(res.stdout.trim())).ok()
+}
+
+// Ask Git to walk history once for the shortlisted refs. Older Git lacks ahead-behind,
+// so fall back to counting each distinct tip, still bounded by the shortlist.
+priv fn pr_distances(root: str, refs: Vec<str>, head_oid: str) -> Map<str, u64> needs { std.sys.Process } {
+    let counts = Map.new<str, u64>()
+    let args: Vec<str> = ["for-each-ref", "--format=%(objectname) %(ahead-behind:$head_oid)"]
+    for name in refs { args.push(name.clone()) }
+    let res = run_git_readonly(root, args)
+    if res.ok {
+        for line in res.stdout.lines() {
+            let fields = line.split(" ")
+            if fields.len() != 3 { continue }
+            if (try std.num.parse_u64(fields[2])).ok() is .Some(n) { counts.insert(fields[0].clone(), n) }
+        }
+    }
+    counts
+}
+
+priv fn nearer_pr_base(root: str, branch: str, head_oid: str, default_ref: Option<str>) -> str needs { std.sys.Process } {
+    let fallback = default_ref ?? ""
+    if pr_base_hint(root, branch) is .Some(hint) { return hint }
+    let remote = run_git_readonly(root, ["for-each-ref", "--sort=-committerdate", "--count=30",
+        "--format=%(refname) %(objectname)", "refs/remotes/origin/"])
+    let local = run_git_readonly(root, ["for-each-ref", "--count=30", "--format=%(refname) %(objectname)",
+        "refs/heads/dev", "refs/heads/develop", "refs/heads/development", "refs/heads/integration",
+        "refs/heads/dev-*", "refs/heads/*/dev", "refs/heads/*/dev-*"])
+    let refs = Vec.new<str>()
+    let names = Map.new<str, str>()
+    for listing in [remote.stdout, local.stdout] {
+        for line in listing.lines() {
+            let fields = line.split(" ")
+            if fields.len() != 2 { continue }
+            let full = fields[0]
+            let oid = fields[1]
+            let start: u64 = if full.starts_with("refs/remotes/") { 13 } else { 11 }
+            let name = full[start..full.len()].clone()
+            if name == "origin/HEAD" || name == "origin/$branch" || name == branch ||
+                name == fallback { continue }
+            if names.get_view(oid) is .Some(prev) {
+                if pr_base_rank(prev) <= pr_base_rank(name) { continue }
+            } else {
+                refs.push(full.clone())
+            }
+            names.insert(oid.clone(), name.clone())
+        }
+    }
+    if refs.is_empty() { return fallback.clone() }
+    let limit = if fallback.is_empty() { std.u64.MAX } else { pr_distance(root, fallback, head_oid) ?? 0 }
+    // A just-created branch can still share its fork's tip. A descendant also
+    // has distance zero but would silently hide the branch's committed work.
+    if limit > 0 {
+        if names.get_view(head_oid) is .Some(tip) { return tip.to_owned() }
+    }
+    if limit <= 1 { return fallback.clone() }
+    let counts = pr_distances(root, refs, head_oid)
+    let best = fallback.clone()
+    let distance = limit
+    for oid in names.keys_view() {
+        let .Some(name) = names.get_view(oid) else { continue }
+        let n = counts.lookup(oid) ?? (pr_distance(root, oid, head_oid) ?? limit)
+        if n == 0 || n >= limit || n > distance { continue }
+        if n == distance && pr_base_rank(name) >= pr_base_rank(best) { continue }
+        if fallback.is_empty() && !run_git_readonly(root, ["merge-base", oid.clone(), head_oid.clone()]).ok { continue }
+        best = name.to_owned()
+        distance = n
+    }
+    best
+}
+
 /// Resolves the comparison base ref for `bsynth pr-check`.
 /// Explicit `--base` is always authoritative. When omitted, auto-detects in priority order:
 /// 1. Current branch upstream tracking ref (`@{u}` / `branch.<name>.remote` + `merge`) if it differs from HEAD
-/// 2. `origin/HEAD`, then `origin/main` / `main` / `origin/master` / `master`
-/// 3. If HEAD itself IS the default/base branch (e.g. with uncommitted changes), diff against `HEAD`.
+/// 2. On feature branches, gh-merge-base or a strictly closer origin or integration ref.
+/// 3. The default branch (HEAD for dirty work on the default branch itself).
 pub fn resolve_pr_base_ref(
     root: str,
     requested_base: str,
@@ -268,10 +366,19 @@ pub fn resolve_pr_base_ref(
         if on_base_branch && (include_dirty || same_commit) {
             return "HEAD"
         }
+        if !on_base_branch && !same_commit {
+            if cur_branch is .Some(br) {
+                if head_oid is .Some(oid) { return nearer_pr_base(root, br, oid, .Some(base_cand.clone())) }
+            }
+        }
         return base_cand
     }
 
-    if head_oid.is_some() {
+    if head_oid is .Some(oid) {
+        if cur_branch is .Some(br) {
+            let nearest = nearer_pr_base(root, br, oid, .None)
+            if !nearest.is_empty() { return nearest }
+        }
         return "HEAD"
     }
     "main"
@@ -539,6 +646,10 @@ pub fn format_pr_check_json(r: PrCheckReport) -> str {
 }
 
 pub fn format_pr_check_text(r: PrCheckReport) -> str {
+    pr_check_text(r, false)
+}
+
+fn pr_check_text(r: PrCheckReport, verbose: bool) -> str {
     if r.bypassed {
         return "bsynth pr-check | status=BYPASSED (BSYNTH_OFF=1 no-op)\n"
     }
@@ -549,7 +660,8 @@ pub fn format_pr_check_text(r: PrCheckReport) -> str {
     let dirty = if r.include_dirty { " (+dirty)" } else { "" }
     let out = "bsynth pr-check | repo=${r.repo} | diff=${r.base_ref}...${r.head_ref}$dirty | changed=${r.changed_files_total} | scanned=${r.files_scanned} | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
     if r.files_skipped > 0 {
-        out.push("skipped         | ${r.files_skipped}: ${format_skips(r.skipped_reasons)}\n")
+        out.push(skip_line(r.files_skipped, r.skipped_reasons, verbose))
+        out.push("\n")
     }
     out.push("hazards         | total=${r.total_hazards} (critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}, fail_on=${r.fail_on})\n")
     out.push("result          | ${r.status}\n")

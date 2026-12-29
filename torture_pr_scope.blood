@@ -1,0 +1,144 @@
+namespace bsynth
+
+// A feature forked from a long-running integration branch has no tracking ref yet.
+// Keep the hazards real so a scan that silently drops all findings cannot pass.
+fn torture_16_pr_scope() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-pr-scope-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        std.sys.write_text(dir.join("base.ts")?, "export const start = 1\n")?
+        let _ = tt_commit_all(repo, "baseline")?
+        let _ = tt_git(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
+        let _ = tt_git(repo, ["checkout", "-qb", "dev"])?
+        let long = "long-documentation-path-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz"
+        for i in 0..20 {
+            std.sys.write_text(dir.join("state-$i.ts")?, "import fs from 'fs'\nfunction save(d: string) {\n  fs.writeFileSync('state.json', d)\n}\n")?
+            std.sys.write_text(dir.join("$long-$i.md")?, "notes\n")?
+            std.sys.write_text(dir.join("$long-$i.toml")?, "a = 1\n")?
+            let _ = tt_commit_all(repo, "integration $i")?
+        }
+        let _ = tt_git(repo, ["update-ref", "refs/remotes/origin/feat/dev-line", "HEAD"])?
+        let _ = tt_git(repo, ["checkout", "-qb", "fix/my-bug", "--no-track", "origin/feat/dev-line"])?
+        std.sys.write_text(dir.join("fix.ts")?, "export const corrected = true\n")?
+        if resolve_pr_base_ref(repo, "", "HEAD", true) != "origin/feat/dev-line" {
+            return .Err("dirty feature lost its fork before the first commit")
+        }
+        let _ = tt_commit_all(repo, "one fix")?
+        let cfg = PrCheckConfig { repo_path: repo.clone(), base_ref: "", head_ref: "HEAD",
+            changed_lines_only: true, include_dirty: false, prove: false, max_findings: 0,
+            fail_on: .High, include_tests: false }
+        let small = run_pr_check(cfg)?
+        if small.base_ref != "origin/feat/dev-line" || small.changed_files != ["fix.ts"] ||
+            small.files_scanned != 1 || small.total_hazards != 0 || small.should_fail {
+            return .Err("wrong feature scope: ${format_pr_check_text(small)}")
+        }
+        cfg.base_ref = "origin/main"
+        let wide = run_pr_check(cfg)?
+        if wide.base != "origin/main" || wide.high_hazards != 20 || !wide.should_fail ||
+            wide.files_scanned != 21 || wide.files_skipped != 40 {
+            return .Err("explicit base lost integration hazards: ${format_pr_check_text(wide)}")
+        }
+        let compact = format_pr_check_text(wide).lines()[1].clone()
+        let full = pr_check_text(wide, true).lines()[1].clone()
+        let json = format_pr_check_json(wide)
+        if compact.len() > 320 || !compact.contains("20 documentation") || !compact.contains("20 unsupported file type") ||
+            compact.contains(long) || full.len() <= 320 || !full.contains("$long-10.md") || !json.contains("$long-10.md") {
+            return .Err("skip samples: $compact / $full")
+        }
+        .Ok("1 feature file, 0 hazards. Explicit origin/main found all 20 HIGH hazards. Skips ${compact.len()} bytes, verbose ${full.len()} bytes.")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+test "torture_16_pr_scope_in_unit_test" {
+    provide { std.sys.Host } {
+        let result = torture_16_pr_scope()
+        if result is .Err(why) { dbg(why.clone()) }
+        assert result is .Ok(_)
+    }
+}
+
+test "pr_check_skip_samples_are_bounded_and_verbose_is_text_only" {
+    let skips: Vec<SkipReason> = []
+    for path in ["a.md", "b.md", "c.md", "d.md"] { count_skip(mut skips, "documentation", path) }
+    assert skip_line(4, skips, false) == "skipped         | 4: 4 documentation: a.md, b.md"
+    assert skip_line(4, skips, true) == "skipped         | 4: 4 documentation: a.md, b.md, c.md, ..."
+    let long = "📄📄📄📄📄📄📄📄📄📄📄📄📄📄📄📄📄📄.md"
+    for label in ["unsupported file type", "secret file", "minified", "ignored by .gitignore"] {
+        count_skip(mut skips, label, long)
+    }
+    let short = skip_line(8, skips, false)
+    assert short.len() <= 320 && short.contains("📄") && short.contains("1 ignored by .gitignore")
+    assert skip_line(8, skips, true).contains(long)
+    assert parse_args(["pr-check", "--verbose", "--json"]) is .Ok(_)
+    assert parse_args(["pr-check", "--verbose=yes"]) is .Err(_)
+    assert parse_args(["scan", "--verbose"]) is .Err(_)
+}
+
+test "pr_check_prefers_a_closer_fork_even_after_integration_moves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-pr-distance-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        assert tt_init_git_repo(repo) is .Ok(_)
+        std.sys.write_text(dir.join("a.ts")?, "const a = 1\n")?
+        assert tt_commit_all(repo, "main") is .Ok(_)
+        assert tt_git(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]) is .Ok(_)
+        assert tt_git(repo, ["checkout", "-qb", "integration"]) is .Ok(_)
+        std.sys.write_text(dir.join("b.ts")?, "const b = 2\n")?
+        assert tt_commit_all(repo, "integration") is .Ok(_)
+        assert tt_git(repo, ["branch", "topic"]) is .Ok(_)
+        std.sys.write_text(dir.join("c.ts")?, "const c = 3\n")?
+        assert tt_commit_all(repo, "advance integration") is .Ok(_)
+        assert tt_git(repo, ["checkout", "-q", "topic"]) is .Ok(_)
+        std.sys.write_text(dir.join("d.ts")?, "const d = 4\n")?
+        assert tt_commit_all(repo, "feature") is .Ok(_)
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "integration"
+        for name in ["feature/other", "dev", "develop"] {
+            assert tt_git(repo, ["update-ref", "refs/remotes/origin/$name", "integration"]) is .Ok(_)
+        }
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "origin/develop"
+        assert tt_git(repo, ["remote", "add", "origin", "."]) is .Ok(_)
+        assert tt_git(repo, ["update-ref", "refs/remotes/origin/topic", "HEAD"]) is .Ok(_)
+        assert tt_git(repo, ["branch", "--set-upstream-to=origin/topic"]) is .Ok(_)
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "origin/develop"
+        assert tt_git(repo, ["config", "branch.topic.gh-merge-base", "dev"]) is .Ok(_)
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "origin/dev"
+        assert resolve_pr_base_ref(repo, "origin/main", "HEAD", false) == "origin/main"
+        assert tt_git(repo, ["branch", "--set-upstream-to=origin/main"]) is .Ok(_)
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "origin/main"
+    }
+}
+
+test "pr_check_keeps_origin_main_on_equal_distance_and_ignores_own_remote" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-pr-default-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        assert tt_init_git_repo(repo) is .Ok(_)
+        std.sys.write_text(dir.join("a.ts")?, "const n = 0\n")?
+        assert tt_commit_all(repo, "main") is .Ok(_)
+        assert tt_git(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]) is .Ok(_)
+        assert tt_git(repo, ["checkout", "-qb", "topic"]) is .Ok(_)
+        std.sys.write_text(dir.join("a.ts")?, "const n = 1\n")?
+        assert tt_commit_all(repo, "one") is .Ok(_)
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "origin/main"
+        assert tt_git(repo, ["update-ref", "refs/remotes/origin/topic", "HEAD"]) is .Ok(_)
+        assert tt_git(repo, ["update-ref", "refs/remotes/origin/dev", "main"]) is .Ok(_)
+        assert tt_git(repo, ["config", "branch.topic.gh-merge-base", "missing"]) is .Ok(_)
+        std.sys.write_text(dir.join("a.ts")?, "const n = 2\n")?
+        assert tt_commit_all(repo, "two") is .Ok(_)
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "origin/main"
+        assert tt_git(repo, ["checkout", "-qb", "child"]) is .Ok(_)
+        std.sys.write_text(dir.join("a.ts")?, "const n = 3\n")?
+        assert tt_commit_all(repo, "three") is .Ok(_)
+        assert tt_git(repo, ["update-ref", "refs/remotes/origin/child", "HEAD"]) is .Ok(_)
+        assert tt_git(repo, ["checkout", "-q", "topic"]) is .Ok(_)
+        assert resolve_pr_base_ref(repo, "", "HEAD", false) == "origin/main"
+    }
+}

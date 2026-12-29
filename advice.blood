@@ -55,13 +55,41 @@ fn skip_reason_for_path(rel: str, rules: Vec<IgnoreRule>, include_tests: bool) -
     .None
 }
 
-fn format_skips(skips: Vec<SkipReason>) -> str {
+// Reserve every count before spending the remaining bytes on examples.
+fn skip_line(total: u64, skips: Vec<SkipReason>, verbose: bool) -> str {
+    let prefix = "skipped         | $total: "
     let parts: Vec<str> = []
     for s in skips {
-        let more = if s.count > s.examples.len() { ", ..." } else { "" }
-        parts.push("${s.count} ${s.reason}: ${std.text.join(s.examples, ", ")}$more")
+        let label = if verbose { s.reason.clone() } else {
+            match s.reason {
+                name if name == SKIP_TESTS => "tests/docs/examples/scripts (add --include-tests)",
+                "in .github, but not a workflow" => ".github non-workflow",
+                "not in the working tree, not text, or over 1.5 MiB" => "missing/binary/oversize",
+                "dependency or build directory" => "dependency/build",
+                _ => s.reason.clone(),
+            }
+        }
+        parts.push("${s.count} $label")
     }
-    std.text.join(parts, "; ")
+    let used = prefix.len() + std.text.join(parts, "; ").len()
+    for i in 0..skips.len() {
+        let s = skips[i]
+        for j in 0..s.examples.len() {
+            if !verbose && j == 2 { break }
+            let path = s.examples[j]
+            let sample = if !verbose && path.len() > 48 {
+                let end = path.floor_char_boundary(45)
+                "${path[0..end]}..."
+            } else { path.clone() }
+            if !verbose && used + 2 + sample.len() > 320 { break }
+            parts[i].push(if j == 0 { ": " } else { ", " })
+            parts[i].push(sample)
+            used += 2 + sample.len()
+        }
+        if verbose && s.count > s.examples.len() { parts[i].push(", ...") }
+    }
+    prefix.push(std.text.join(parts, "; "))
+    prefix
 }
 
 // ============================================================================
