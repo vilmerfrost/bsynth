@@ -8,6 +8,34 @@ priv fn source_tool(name: str, args: str) -> Result<str, str>
     .Ok(body)
 }
 
+priv fn node_declaration_cases() -> Result<(), str> {
+    let rows = Vec.new<RawFinding>()
+    for source in [
+        "export class SafeStore { async writeFile(statePath: string, data: string): Promise<void> { await writeAtomic(statePath, data); } }\n",
+        "export interface StateDriver { writeFile(statePath: string, data: string): Promise<void>; }\n",
+        "export const driver = { async writeFile(statePath, data) { return backend.put(statePath, data); } };\n",
+        "async function saveState() {\n  const fh: FileHandle = await open(statePath, 'w')\n  await writeFile(fh, data)\n  await fh.sync()\n}\n",
+        "function saveState() {\n  const fd: number = fs.openSync(statePath, 'w')\n  fs.writeFileSync(fd, data)\n  fs.fsyncSync(fd)\n}\n",
+        "abstract class Store { abstract writeFile(statePath: string, data: string): void; }\n",
+        "interface Store { rename(tmp: string, statePath: string): void; }\n",
+    ] {
+        analyze_source_file("state.ts", .JsTs, source, mut rows)
+        if !rows.is_empty() { return .Err("unexpected Node finding in $source") }
+    }
+    for source in [
+        "await writeFile(statePath, data)",
+        "writeFile(statePath, data)",
+        "const store = { writeFile(statePath, data) { return writeFile(statePath, data); } };",
+    ] {
+        rows.clear()
+        analyze_source_file("state.ts", .JsTs, source, mut rows)
+        if rows.len() != 1 || rows[0].kind != .NonAtomicStateWrite || raw_finding_severity(rows[0]) != "HIGH" {
+            return .Err("expected one HIGH Node write in $source")
+        }
+    }
+    .Ok(())
+}
+
 priv fn source_lexing_cases() -> Result<(), str> {
     let py = "def refresh(clock, blocks, state_path):\n    # \"\"\" ignored\n    if blocks.startswith('\"\"\"'):\n        if clock.now() - state_path.stat().st_mtime > 3:\n            state_path.unlink()\n    state_path.write_text(data)\n"
     let rows = Vec.new<RawFinding>()
@@ -55,6 +83,7 @@ fn torture_17_scan_sources() -> Result<str, str>
         let dir = std.r#test.TempDir.with_prefix("bsynth-sources-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let _ = source_lexing_cases()?
+        let _ = node_declaration_cases()?
         let repo = dir.path()
         let _ = tt_init_git_repo(repo)?
         if (tt_git(repo, ["config", "--local", "--get", "core.excludesfile"])?).trim() != "/dev/null" {
@@ -146,6 +175,26 @@ test "raw markers preserve writes renames and check-then-act in every language" 
     assert extract_toctou_check("if std.sys.Fs.exists(state)", .Blood, 1, 0).is_some()
     assert extract_toctou_check("if _, err := os.Stat(state)", .Go, 1, 0).is_some()
     assert extract_toctou_check("if state.is_file()", .Rust, 1, 0).is_some()
+}
+
+test "Node declarations and typed handles preserve real write findings" {
+    assert node_declaration_cases() == .Ok(())
+    assert !is_direct_write_line("writeFile(statePath, data = serialize(value)) {", .JsTs)
+    assert !is_file_rename_line("public async rename(tmp, statePath) {", .JsTs)
+    assert is_direct_write_line("ready ? writeFile(statePath, data) : fallback();", .JsTs)
+    assert is_direct_write_line("ready ? await writeFile(statePath, data) : fallback();", .JsTs)
+}
+
+test "Node typed handle flushes must match the binding" {
+    let rows = Vec.new<RawFinding>()
+    for decl in ["const", "let", "var"] {
+        let source = "async function saveState() {\n  $decl fh: fs.FileHandle = await open(statePath, 'w')\n  await writeFile(fh, data)\n  await fh.sync()\n}\n"
+        rows.clear()
+        analyze_source_file("state.ts", .JsTs, source, mut rows)
+        assert rows.is_empty()
+        analyze_source_file("state.ts", .JsTs, source.replace("fh.sync()", "other.sync()"), mut rows)
+        assert rows.len() == 1 && rows[0].line == 3
+    }
 }
 
 test "descriptor flushes apply to preceding writes on the same open handle only" {

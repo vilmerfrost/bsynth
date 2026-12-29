@@ -1610,13 +1610,62 @@ priv fn is_python_open_write(code: str) -> bool {
         || code.contains("('wb'")
 }
 
-priv fn bare_node_call(code: str, marker: str) -> bool {
-    let .Some(pos) = find_substr(code, marker) else { return false }
-    if pos == 0 { return true }
-    let prev = code.byte(pos - 1)
-    if is_ident_byte(prev) || prev == 36 { return false }
+// Strings are masked. Match the outer parameter list even with nested defaults.
+priv fn node_method_declaration(code: str, pos: u64, args: u64) -> bool {
+    let before = extract_ident_before(code, pos)
+    if before == "function" || before == "async" || before == "public" || before == "private"
+        || before == "protected" || before == "static" || before == "readonly" || before == "override"
+        || before == "abstract" || before == "declare" || before == "get" || before == "set" {
+        return true
+    }
+    // A colon after a call in a conditional expression is not a return type.
     let prefix = code[0..pos].trim()
-    !prefix.ends_with(".") && !prefix.ends_with("function") && !prefix.ends_with("function*")
+    if !prefix.is_empty() && !prefix.ends_with("{") && !prefix.ends_with("}")
+        && !prefix.ends_with(";") && !prefix.ends_with(",") { return false }
+    let depth = 1u64
+    for i in args..code.len() {
+        let b = code.byte(i)
+        if b == 40 { depth += 1 }
+        if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                let tail = code[(i + 1)..code.len()].trim()
+                return tail.starts_with("{") || tail.starts_with(":")
+            }
+        }
+    }
+    false
+}
+
+priv fn bare_node_call(code: str, marker: str) -> bool {
+    let start = 0u64
+    while start < code.len() {
+        let .Some(offset) = find_substr(code[start..code.len()], marker) else { return false }
+        let pos = start + offset
+        // Keep looking inside a method body on the same line.
+        start = pos + marker.len()
+        if pos > 0 {
+            let prev = code.byte(pos - 1)
+            if is_ident_byte(prev) || prev == 36 { continue }
+            let prefix = code[0..pos].trim()
+            if prefix.ends_with(".") || prefix.ends_with("function*") { continue }
+        }
+        if !node_method_declaration(code, pos, start) { return true }
+    }
+    false
+}
+
+// Only skip a type annotation on a variable declaration. A label or
+// conditional before a plain reassignment must not change its target.
+priv fn node_assignment_target(code: str, eq: u64) -> str {
+    let lhs = code[0..eq]
+    if find_substr(lhs, ":") is .Some(colon) {
+        let binding = lhs[0..colon].trim()
+        let name = extract_ident_before(binding, binding.len())
+        let keyword = extract_ident_before(binding, binding.len() - name.len())
+        if keyword == "const" || keyword == "let" || keyword == "var" { return name }
+    }
+    extract_ident_before(code, eq)
 }
 
 // A descriptor write is already staged when this function opens and
@@ -1629,7 +1678,7 @@ priv fn synced_node_writes(lines: Vec<SourceLine>) -> Set<u64> {
         if !line.contains("=") && !line.contains("writeFile") && !line.contains("sync") { continue }
         let code = strip_string_literals(line)
         if find_substr(code, "=") is .Some(eq) {
-            let fd = extract_ident_before(code, eq)
+            let fd = node_assignment_target(code, eq)
             let rhs = code[(eq + 1)..code.len()].trim()
             if !fd.is_empty() && !rhs.starts_with("=") && !rhs.starts_with(">") {
                 let _ = pending.remove(fd)

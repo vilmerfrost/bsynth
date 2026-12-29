@@ -76,7 +76,7 @@ blood build --release -o bsynth    # needs Blood 0.0.26
 
 **Version 1.5.3**
 
-`scan --repo PATH` accepts a file or directory. Each pruned directory counts once. JSON groups skipped paths by reason in `skipped_reasons`. The scanner handles Node module extensions (`.mjs`, `.cjs`, `.mts`, `.cts`), bare `writeFile` and `rename`, and recognizes a flush on the same open descriptor.
+`scan --repo PATH` accepts a file or directory. Each pruned directory counts once. JSON groups skipped paths by reason in `skipped_reasons`. The scanner handles Node module extensions (`.mjs`, `.cjs`, `.mts`, `.cts`). It checks bare `writeFile` and `rename` calls and skips method declarations and TypeScript signatures. A flush covers earlier writes to the same open handle, including handles declared with a TypeScript type such as `fh: FileHandle` or `fd: number`.
 
 CLI `pr-check` reads blobs and ignore rules at the resolved head commit. Use `--include-dirty` for working files. MCP `bsynth_pr_check` defaults to `include_dirty: true` and `changed_lines_only: false`. Set `include_dirty: false` to check a committed ref.
 
