@@ -256,9 +256,51 @@ pub fn run_cli(args: Vec<str>) -> u8
     }
 }
 
+// Count successful CLI writes at the service boundary, including streaming
+// responses. Forward the original bytes immediately and leave stderr alone.
+layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+test "telemetry uses only known command labels" {
+    assert telemetry_command(["scan", "input.txt"]) == "scan"
+    assert telemetry_command(["--help"]) == "help"
+    assert telemetry_command(["--version"]) == "version"
+    assert telemetry_command(["unlisted"]) == ""
+    assert telemetry_command(["input.txt"]) == ""
+}
+
+fn telemetry_command(args: Vec<str>) -> str {
+    if args.is_empty() { return "help" }
+    match args[0] {
+        "--help" | "-h" | "help" => "help",
+        "--version" | "-V" | "version" => "version",
+        _ => {
+            for name in COMMANDS.split(" ") {
+                if args[0] == name { return name.clone() }
+            }
+            ""
+        },
+    }
+}
+
+fn measured_cli(args: Vec<str>, out: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    provide { CountStdout(out) } { run_cli(args) }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys, std.tasks.PoolTasks } {
         let args = std.os.args()
-        run_cli(args)
+        let span = btelemetry.begin("bsynth", telemetry_command(args))
+        let out = std.sync.Atomic.new(0u64)
+        let code = measured_cli(args, out)
+        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
+        code
     }
 }

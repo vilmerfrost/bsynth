@@ -85,6 +85,18 @@ The self-scan reports no hazards. Eight intentional writes in the simulated cras
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 
+## Local telemetry
+
+`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+name, project directory name, elapsed time, peak RSS, stdout bytes written
+by the CLI, estimated tokens and exit status. It records no arguments or
+output content and sends nothing over the network.
+
+The log defaults to `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or
+`~/.cache/bloodtools/telemetry.jsonl`. Set `BLOODTOOLS_TELEMETRY_FILE` to
+choose a file. Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1`
+to disable recording, including in sensitive project directories.
+
 ## License
 
 [MIT](LICENSE).
