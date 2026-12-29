@@ -251,10 +251,19 @@ fn suggest_fix(f: RawFinding) -> str {
             "concurrency: { group: \"deploy-$${{ github.ref }}\", cancel-in-progress: false }"
         },
         .VueAsyncRace => {
-            if f.function == "watch" {
+            if f.function == "watch" || f.function == "watchEffect" {
                 return "const c = new AbortController(); onCleanup(() => c.abort()); const r = await fetch(url, { signal: c.signal })"
             }
             "if (isSubmitting.value) return; isSubmitting.value = true; try { await save() } finally { isSubmitting.value = false }"
+        },
+        .StaleAsyncResponse => {
+            if f.function == "useEffect" || f.function == "useLayoutEffect" {
+                return "let cancelled = false; /* after await: */ if (!cancelled) setState(res); return () => { cancelled = true }"
+            }
+            if f.function == "watch" || f.function == "watchEffect" {
+                return "const c = new AbortController(); onCleanup(() => c.abort()); const r = await fetch(url, { signal: c.signal })"
+            }
+            "const id = ++requestSeq; const res = await fetchData(); if (id !== requestSeq) return; state.value = res"
         },
         .BicepStateHazard => fix_bicep(f.detail),
     }

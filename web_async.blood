@@ -1,0 +1,1053 @@
+namespace bsynth
+
+// High-precision stale-async-response hazard analyzer for web frontends
+// (.vue, .ts, .tsx, .js, .jsx).
+//
+// Detects async watch / watchEffect / useEffect / useLayoutEffect callbacks and
+// reactive async loader/event-handler functions that `await` (or `.then()`) an
+// async call and write shared/reactive state (`*.value = ...`, `set*(...)`,
+// `this.* = ...`, reactive store properties) without a stale-request guard
+// (AbortController/signal, onCleanup/onWatcherCleanup, cleanup return,
+// monotonic sequence/requestId counter check, or cancelled/stale/disposed flag).
+
+@derive(Copy)
+priv struct WebSpan {
+    start_line: u64,
+    end_line: u64,
+}
+
+/// Zero-allocation pre-filter for `.ts`/`.tsx`/`.js`/`.jsx` files.
+priv fn web_might_have_async_race(text: str) -> bool {
+    if text.contains("watch(")
+        || text.contains("watchEffect(")
+        || text.contains("useEffect(")
+        || text.contains("useLayoutEffect(")
+    {
+        if text.contains("await ") || text.contains(".then(") {
+            return true
+        }
+    }
+    if text.contains("await ") {
+        if text.contains(".value")
+            || text.contains("useState")
+            || text.contains("setState")
+            || text.contains("createSignal")
+            || text.contains("reactive(")
+        {
+            return true
+        }
+        if text.contains("this.")
+            && (text.contains("fetch(")
+                || text.contains("$$fetch(")
+                || text.contains("axios")
+                || text.contains("client.")
+                || text.contains("api.")
+                || text.contains("http.")
+                || text.contains("trpc.")
+                || text.contains("defineStore")
+                || text.contains("defineComponent")
+                || text.contains("@Component"))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips `'...'`, `"..."`, and backtick template literal chunks outside `${...}`
+/// so URLs or log strings (e.g. `"/api/signals/"`, `"/api/cancelled"`) never
+/// masquerade as stale-request guards or reactive calls.
+priv fn web_strip_strings(code: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let esc = false
+    let n = code.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = code.byte(i)
+        if esc {
+            esc = false
+            out.push_byte(32u8)
+            i = i + 1u64
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq || in_bt) {
+            esc = true
+            out.push_byte(32u8)
+            i = i + 1u64
+            continue
+        }
+        if b == 39u8 && !in_dq && !in_bt {
+            in_sq = !in_sq
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 && !in_sq && !in_bt {
+            in_dq = !in_dq
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == 96u8 && !in_sq && !in_dq {
+            in_bt = !in_bt
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if in_sq || in_dq || in_bt {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => code.clone(),
+    }
+}
+
+priv fn web_find_word_call(stripped: str, name: str, allow_react_prefix: bool) -> Option<u64> {
+    let needle = "${name}("
+    let nlen = needle.len()
+    let slen = stripped.len()
+    if slen < nlen {
+        return .None
+    }
+    let pos: u64 = 0u64
+    while pos + nlen <= slen {
+        let rest = stripped[pos..slen]
+        let .Some(rel) = find_substr(rest, needle) else {
+            return .None
+        }
+        let at = pos + rel
+        if at == 0u64 {
+            return .Some(at)
+        }
+        let prev = stripped.byte(at - 1u64)
+        if !is_ident_byte(prev) && prev != 46u8 {
+            return .Some(at)
+        }
+        if allow_react_prefix && prev == 46u8 && at >= 6u64 {
+            let pfx = stripped[(at - 6u64)..at]
+            if pfx == "React." && (at == 6u64 || !is_ident_byte(stripped.byte(at - 7u64))) {
+                return .Some(at)
+            }
+        }
+        pos = at + 1u64
+    }
+    .None
+}
+
+priv fn web_detect_effect_call(stripped: str) -> Option<str> {
+    if web_find_word_call(stripped, "watchEffect", false).is_some() {
+        return .Some("watchEffect")
+    }
+    if web_find_word_call(stripped, "watch", false).is_some() {
+        return .Some("watch")
+    }
+    if web_find_word_call(stripped, "useEffect", true).is_some() {
+        return .Some("useEffect")
+    }
+    if web_find_word_call(stripped, "useLayoutEffect", true).is_some() {
+        return .Some("useLayoutEffect")
+    }
+    .None
+}
+
+priv fn web_is_loading_or_guard_ident(ident_raw: str) -> bool {
+    let low = to_ascii_lower(ident_raw)
+    if low.is_empty() {
+        return false
+    }
+    for name in [
+        "loading", "isloading", "fetching", "isfetching", "pending", "ispending",
+        "submitting", "issubmitting", "saving", "issaving", "busy", "isbusy",
+        "inflight", "in_flight", "processing", "isprocessing", "spinner",
+        "controller", "abortcontroller", "ac", "signal", "canceltoken",
+        "cancelled", "canceled", "stale", "isstale", "disposed", "isdisposed",
+        "mounted", "ismounted", "active", "isactive", "ignore", "ignored",
+        "seq", "reqseq", "requestseq", "reqid", "requestid", "fetchid", "loadid",
+        "latestseq", "currentseq", "latestid", "currentid", "activerequest",
+        "latestrequest", "currentrequest", "generation", "epoch", "nonce",
+    ] {
+        if low == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn web_is_single_assign_at(s: str, eq_pos: u64) -> bool {
+    let n = s.len()
+    if eq_pos >= n || s.byte(eq_pos) != 61u8 {
+        return false
+    }
+    if eq_pos > 0u64 {
+        let prev = s.byte(eq_pos - 1u64)
+        // Reject ==, !=, <=, >=
+        if prev == 61u8 || prev == 33u8 || prev == 60u8 || prev == 62u8 {
+            return false
+        }
+    }
+    if eq_pos + 1u64 < n {
+        let nxt = s.byte(eq_pos + 1u64)
+        // Reject ==, ===, =>
+        if nxt == 61u8 || nxt == 62u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn web_has_value_state_write(stripped: str) -> bool {
+    let slen = stripped.len()
+    let pos: u64 = 0u64
+    while pos + 6u64 <= slen {
+        let rest = stripped[pos..slen]
+        let .Some(rel) = find_substr(rest, ".value") else {
+            break
+        }
+        let at = pos + rel
+        let after = at + 6u64
+        // Ensure `.value` is not `.values` or `.valueOf`
+        if after < slen && is_ident_byte(stripped.byte(after)) {
+            pos = after
+            continue
+        }
+        let owner = extract_ident_before(stripped, at)
+        let owner_parts = owner.split(".")
+        let leaf = if owner_parts.is_empty() { owner.clone() } else { owner_parts[owner_parts.len() - 1u64].clone() }
+        if !web_is_loading_or_guard_ident(leaf) {
+            let k = after
+            while k < slen && (stripped.byte(k) == 32u8 || stripped.byte(k) == 9u8) {
+                k = k + 1u64
+            }
+            if k < slen && web_is_single_assign_at(stripped, k) {
+                return true
+            }
+            // `.value.prop = ...` or `.value[k] = ...` or `.value.push(` / `.value.splice(`
+            if k < slen && (stripped.byte(k) == 46u8 || stripped.byte(k) == 91u8) {
+                let tail = stripped[k..slen]
+                if has_any_marker(tail, [".push(", ".splice(", ".set(", ".delete(", ".clear(", ".unshift(", ".pop(", ".shift("]) {
+                    return true
+                }
+                if find_substr(tail, "=") is .Some(eq_rel) {
+                    if web_is_single_assign_at(stripped, k + eq_rel) {
+                        return true
+                    }
+                }
+            }
+        }
+        pos = after
+    }
+    if stripped.contains("Object.assign(") && stripped.contains(".value") {
+        return true
+    }
+    false
+}
+
+priv fn web_is_excluded_setter(name: str) -> bool {
+    let low = to_ascii_lower(name)
+    for blocked in [
+        "settimeout", "setinterval", "setimmediate", "setprototypeof",
+        "setheader", "setcookie", "setstatus", "setattribute", "setproperty",
+        "setitem", "setoption", "setrequestheader",
+        "setloading", "setisloading", "setpending", "setispending",
+        "setsubmitting", "setissubmitting", "setfetching", "setisfetching",
+        "setbusy", "setisbusy", "setrequestid", "setreqid", "setseq",
+        "setcancelled", "setcanceled", "setstale", "setdisposed",
+    ] {
+        if low == blocked {
+            return true
+        }
+    }
+    false
+}
+
+priv fn web_has_react_setter_write(stripped: str) -> bool {
+    if stripped.contains("this.setState(") {
+        return true
+    }
+    let slen = stripped.len()
+    let pos: u64 = 0u64
+    while pos + 4u64 <= slen {
+        let rest = stripped[pos..slen]
+        let .Some(rel) = find_substr(rest, "set") else {
+            return false
+        }
+        let at = pos + rel
+        let valid_before = at == 0u64 || (!is_ident_byte(stripped.byte(at - 1u64)) && stripped.byte(at - 1u64) != 46u8)
+        if valid_before && at + 3u64 < slen {
+            let c3 = stripped.byte(at + 3u64)
+            // Must be camelCase `setX...` (ASCII uppercase A..Z)
+            if c3 >= 65u8 && c3 <= 90u8 {
+                let end = at + 3u64
+                while end < slen && is_ident_byte(stripped.byte(end)) {
+                    end = end + 1u64
+                }
+                let ident = stripped[at..end].clone()
+                if !web_is_excluded_setter(ident) {
+                    let k = end
+                    while k < slen && (stripped.byte(k) == 32u8 || stripped.byte(k) == 9u8) {
+                        k = k + 1u64
+                    }
+                    // Direct call `setData(...)`
+                    if k < slen && stripped.byte(k) == 40u8 {
+                        return true
+                    }
+                    // Point-free promise callback `.then(setData)`
+                    if at >= 6u64 && stripped[(at - 6u64)..at] == ".then(" && k < slen && (stripped.byte(k) == 41u8 || stripped.byte(k) == 44u8) {
+                        return true
+                    }
+                }
+                pos = end
+                continue
+            }
+        }
+        pos = at + 3u64
+    }
+    false
+}
+
+priv fn web_has_this_state_write(stripped: str) -> bool {
+    let slen = stripped.len()
+    let pos: u64 = 0u64
+    while pos + 5u64 <= slen {
+        let rest = stripped[pos..slen]
+        let .Some(rel) = find_substr(rest, "this.") else {
+            return false
+        }
+        let at = pos + rel
+        if at > 0u64 && is_ident_byte(stripped.byte(at - 1u64)) {
+            pos = at + 5u64
+            continue
+        }
+        let pstart = at + 5u64
+        let pend = pstart
+        while pend < slen && is_ident_byte(stripped.byte(pend)) {
+            pend = pend + 1u64
+        }
+        if pend > pstart {
+            let prop = stripped[pstart..pend].clone()
+            if !web_is_loading_or_guard_ident(prop) {
+                let k = pend
+                while k < slen && (stripped.byte(k) == 32u8 || stripped.byte(k) == 9u8) {
+                    k = k + 1u64
+                }
+                if k < slen && web_is_single_assign_at(stripped, k) {
+                    return true
+                }
+                if k < slen && stripped.byte(k) == 46u8 {
+                    let tail = stripped[k..slen]
+                    if has_any_marker(tail, [".push(", ".splice(", ".set(", ".delete(", ".clear("]) {
+                        return true
+                    }
+                    if find_substr(tail, "=") is .Some(eq_rel) {
+                        if web_is_single_assign_at(stripped, k + eq_rel) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        pos = pend
+    }
+    false
+}
+
+priv fn web_has_reactive_obj_write(stripped: str) -> bool {
+    let t = stripped.trim()
+    if t.starts_with("const ") || t.starts_with("let ") || t.starts_with("var ") {
+        return false
+    }
+    if stripped.contains("Object.assign(") {
+        let low = to_ascii_lower(stripped)
+        if has_any_marker(low, ["object.assign(state", "object.assign(store", "object.assign(this", "object.assign(form", "object.assign(model"]) {
+            return true
+        }
+    }
+    for prefix in ["state.", "store.", "draft.", "form.", "model."] {
+        let slen = stripped.len()
+        let plen = prefix.len()
+        if slen <= plen { continue }
+        if find_substr(stripped, prefix) is .Some(at) {
+            if at > 0u64 && (is_ident_byte(stripped.byte(at - 1u64)) || stripped.byte(at - 1u64) == 46u8) {
+                continue
+            }
+            let pstart = at + plen
+            let pend = pstart
+            while pend < slen && is_ident_byte(stripped.byte(pend)) {
+                pend = pend + 1u64
+            }
+            if pend > pstart {
+                let prop = stripped[pstart..pend].clone()
+                if !web_is_loading_or_guard_ident(prop) {
+                    let k = pend
+                    while k < slen && (stripped.byte(k) == 32u8 || stripped.byte(k) == 9u8) {
+                        k = k + 1u64
+                    }
+                    if k < slen && web_is_single_assign_at(stripped, k) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn web_line_has_state_write(
+    stripped: str,
+    allow_react: bool,
+    allow_this: bool,
+    allow_obj: bool,
+) -> bool {
+    if web_has_value_state_write(stripped) {
+        return true
+    }
+    if allow_react && web_has_react_setter_write(stripped) {
+        return true
+    }
+    if allow_this && web_has_this_state_write(stripped) {
+        return true
+    }
+    if allow_obj && web_has_reactive_obj_write(stripped) {
+        return true
+    }
+    false
+}
+
+priv fn web_is_trivial_await(low: str) -> bool {
+    has_any_marker(low, [
+        "await nexttick",
+        "await promise.resolve",
+        "await flushpromises",
+        "await sleep(",
+        "await delay(",
+    ])
+}
+
+priv fn web_line_has_async_data_call(low: str, is_effect_block: bool) -> bool {
+    if low.contains("await ") {
+        if web_is_trivial_await(low) {
+            return false
+        }
+        if has_any_marker(low, ["await fs.", "await fsp.", "await promises.", "await db.", "await prisma.", "await knex.", "await pool."]) {
+            return false
+        }
+        if is_effect_block {
+            // Inside watch/watchEffect/useEffect, any non-trivial await call can resolve out-of-order.
+            return low.contains("(")
+        }
+        return has_any_marker(low, [
+            "fetch(",
+            "$$fetch(",
+            "usefetch(",
+            "axios",
+            "ky.",
+            "got.",
+            "superagent",
+            "client.",
+            "api.",
+            "apiclient.",
+            "http.",
+            "httpclient.",
+            "service.",
+            "svc.",
+            "rpc.",
+            "trpc.",
+            "sdk.",
+            "supabase.",
+            "graphql",
+            "gql",
+            "invoke(",
+            "request(",
+            ".get(",
+            ".query(",
+            ".list(",
+            ".search(",
+            ".find(",
+            ".load(",
+            ".fetch(",
+            ".request(",
+            ".call(",
+            ".json(",
+            "await load",
+            "await fetch",
+            "await get",
+            "await list",
+            "await search",
+            "await query",
+            "await find",
+            "await resolve",
+            "await lookup",
+            "await refresh",
+            "await reload",
+            "await retrieve",
+        ])
+    }
+    if is_effect_block && low.contains(".then(") {
+        return has_any_marker(low, [
+            "fetch(",
+            "$$fetch(",
+            "axios",
+            "client.",
+            "api.",
+            "http.",
+            "trpc.",
+            "service.",
+            "rpc.",
+            ".get(",
+            ".query(",
+            ".list(",
+            ".search(",
+            ".json(",
+            "load",
+        ])
+    }
+    false
+}
+
+priv fn web_line_is_status_or_null_check(low: str) -> bool {
+    has_any_marker(low, [
+        ".status !=",
+        ".status!=",
+        ".status ==",
+        ".status==",
+        ".code !=",
+        ".code ==",
+        ".length",
+        "=== null",
+        "!== null",
+        "== null",
+        "!= null",
+        "=== undefined",
+        "!== undefined",
+        "== undefined",
+        "!= undefined",
+    ])
+}
+
+/// High-precision stale-request guard detector.
+/// Returns true iff the handler uses a real cancellation/fencing mechanism:
+/// - AbortController / AbortSignal / `.abort(` / `.aborted` / `{ signal }` / CancelToken
+/// - Vue `onCleanup(` / `onWatcherCleanup(` / `onInvalidate(` / `onScopeDispose(`
+/// - React `return () => { cancelled = true }` / `return () => controller.abort()`
+/// - Monotonic sequence / request-ID / token counter (`++seq`, `+= 1`, etc.) checked after `await`
+/// - `cancelled` / `stale` / `disposed` / `ignore` / `active` / `mounted` boolean check after `await`
+/// - Concurrency combinators (`switchMap`, `takeLatest`, `singleflight`, `mutex`, etc.)
+priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
+    let full_no_str = ""
+    let has_counter_inc = false
+    let in_cleanup_return = false
+
+    for ln in lines {
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
+        full_no_str.push(low)
+        full_no_str.push("\n")
+
+        if has_any_marker(low, [
+            "++",
+            "+= 1",
+            "+=1",
+            "symbol(",
+            "randomuuid(",
+            "activerequest =",
+            "latestrequest =",
+            "currentrequest =",
+            "lastrequest =",
+            "activetoken =",
+            "latesttoken =",
+            "currenttoken =",
+            "latestfetch =",
+            "currentfetch =",
+        ]) {
+            has_counter_inc = true
+        }
+        if low.contains("return () =>") || low.contains("return ()=>") || low.contains("return function") {
+            in_cleanup_return = true
+        }
+        if in_cleanup_return
+            && has_any_marker(low, [
+                "cancelled", "canceled", "ignore", "ignored", "stale", "isstale",
+                "active", "isactive", "mounted", "ismounted", "disposed", "isdisposed",
+                "aborted", "alive", "unmounted", "abort", "cancel", "++",
+            ])
+        {
+            return true
+        }
+    }
+
+    // 1. AbortController / AbortSignal / CancelToken / Vue cleanup / concurrency combinators.
+    if has_any_marker(full_no_str, [
+        "abortcontroller",
+        "abortsignal",
+        ".abort(",
+        ".aborted",
+        ".signal",
+        "{ signal",
+        "{signal",
+        ", signal",
+        ",signal",
+        "signal:",
+        "(signal",
+        "canceltoken",
+        ".cancel(",
+        "oncleanup(",
+        "onwatchercleanup(",
+        "oninvalidate(",
+        "onscopedispose(",
+        "singleflight",
+        "switchmap",
+        "takelatest",
+        "latestonly",
+        "abortprevious",
+        "cancelprevious",
+        "restartable",
+        "pqueue",
+        "plimit",
+        "mutex",
+    ]) {
+        return true
+    }
+
+    // 2. Post-await / `.then` boolean cancellation flag OR sequence/request-ID comparison.
+    let seen_async = false
+    for ln in lines {
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
+        if low.contains("await ") || low.contains(".then(") {
+            seen_async = true
+        }
+        if !seen_async {
+            continue
+        }
+        let is_cond = low.contains("if (") || low.contains("if(") || low.contains("&&") || low.contains("?")
+        if !is_cond {
+            continue
+        }
+        // Boolean stale/cancelled/disposed/mounted/active/ignore flag check after await.
+        if has_any_marker(low, [
+            "cancelled", "canceled", "isstale", "stale", "disposed", "isdisposed",
+            "unmounted", "isunmounted", "aborted", "isaborted",
+            "!ignore", "if (ignore", "if(ignore", "ignored",
+            "!active", "if (active)", "if(active)", "active &&",
+            "!isactive", "if (isactive)", "if(isactive)", "isactive &&",
+            "!mounted", "if (mounted)", "if(mounted)", "mounted &&",
+            "!ismounted", "if (ismounted)", "if(ismounted)", "ismounted &&",
+            "!alive", "if (alive)", "if(alive)", "alive &&",
+        ]) {
+            return true
+        }
+        // Comparison guard (`!==`, `!=`, `===`, `==`, `<`, `>`) after await.
+        let has_cmp = has_any_marker(low, ["!==", "!=", "===", "==", " < ", " > "])
+        if has_cmp && !web_line_is_status_or_null_check(low) {
+            if has_counter_inc {
+                return true
+            }
+            if has_any_marker(low, [
+                "seq", "reqid", "requestid", "fetchid", "loadid", "callid", "runid",
+                "generation", "epoch", "nonce", "latest", "current", "active", "version",
+                "reqtoken", "fetchtoken", "requesttoken",
+                "token !=", "token!=", "token ==", "token==",
+                "!= token", "!=token", "== token", "==token",
+                ".value !=", ".value!=", ".value ==", ".value==",
+                "props.", "this.",
+            ]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn web_is_mount_only_empty_deps(block_lines: Vec<SourceLine>) -> bool {
+    if block_lines.is_empty() {
+        return false
+    }
+    let tail = ""
+    let start = if block_lines.len() >= 3u64 { block_lines.len() - 3u64 } else { 0u64 }
+    for k in start..block_lines.len() {
+        tail.push(block_lines[k].code)
+    }
+    let compact = tail.replace(" ", "").replace("\t", "")
+    compact.ends_with(",[])") || compact.ends_with(",[]);")
+}
+
+priv fn web_is_reactive_loader_name(fn_low: str) -> bool {
+    if fn_low.is_empty() || fn_low == "<module>" {
+        return false
+    }
+    // Exclude one-shot mutations and lifecycle methods (Vue double-submit is handled separately).
+    if has_any_marker(fn_low, [
+        "submit", "save", "create", "delete", "remove", "destroy",
+        "checkout", "pay", "purchase", "publish", "confirm", "order",
+        "apply", "write", "upload", "export", "download", "send",
+        "post", "patch", "put", "mutate", "login", "logout",
+        "signin", "signout", "register", "signup",
+        "init", "bootstrap", "setup", "teardown", "dispose", "cleanup",
+        "close", "migrate", "seed", "install", "uninstall",
+        "start", "stop", "connect", "disconnect", "mount", "unmount",
+    ]) {
+        return false
+    }
+    for pfx in [
+        "load", "fetch", "refresh", "reload", "refetch", "search",
+        "query", "filter", "lookup", "resolve", "select", "switch",
+        "sync", "poll", "paginate", "hydrate",
+    ] {
+        if fn_low.starts_with(pfx) {
+            return true
+        }
+    }
+    if fn_low.starts_with("on") || fn_low.starts_with("handle") {
+        if has_any_marker(fn_low, [
+            "change", "select", "search", "filter", "input", "query",
+            "tab", "page", "sort", "switch", "open", "refresh",
+            "reload", "load", "fetch", "click", "focus", "update", "nav", "route",
+        ]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Detects an `async` function, arrow function, or class/object method header at any nesting depth.
+priv fn web_detect_async_fn_header(trimmed: str) -> Option<str> {
+    if !trimmed.contains("async") {
+        return .None
+    }
+    let stripped = web_strip_strings(trimmed)
+    // Skip effect calls like `watch(id, async (v) => {`
+    if web_detect_effect_call(stripped).is_some() {
+        return .None
+    }
+    // 1. `[export [default]] async function name(`
+    if find_substr(stripped, "async function ") is .Some(pos) {
+        let nm = extract_ident_after(stripped, pos + 15u64)
+        if !nm.is_empty() && !is_js_control_keyword(nm) {
+            return .Some(nm)
+        }
+    }
+    // 2. `[export] const|let|var name[: Type] = async (...) =>` or `= async x =>` or `= async function(`
+    let decl_off: Option<u64> = if stripped.starts_with("export const ") {
+        .Some(13u64)
+    } else if stripped.starts_with("export let ") {
+        .Some(11u64)
+    } else if stripped.starts_with("const ") {
+        .Some(6u64)
+    } else if stripped.starts_with("let ") {
+        .Some(4u64)
+    } else if stripped.starts_with("var ") {
+        .Some(4u64)
+    } else {
+        .None
+    }
+    if decl_off is .Some(off) {
+        if stripped.contains("= async ")
+            || stripped.contains("= async(")
+            || stripped.contains("=async ")
+            || stripped.contains("=async(")
+            || stripped.contains("useCallback(async ")
+            || stripped.contains("useCallback(async(")
+        {
+            let nm = extract_ident_after(stripped, off)
+            if !nm.is_empty() && !nm.contains(".") && !is_js_control_keyword(nm) {
+                return .Some(nm)
+            }
+        }
+    }
+    // 3. Class / object method: `[public|private|protected|static|override] async name(`
+    let rest = stripped.clone()
+    let changed = true
+    while changed {
+        changed = false
+        if rest.starts_with("public ") { rest = rest[7..rest.len()].trim(); changed = true }
+        else if rest.starts_with("private ") { rest = rest[8..rest.len()].trim(); changed = true }
+        else if rest.starts_with("protected ") { rest = rest[10..rest.len()].trim(); changed = true }
+        else if rest.starts_with("static ") { rest = rest[7..rest.len()].trim(); changed = true }
+        else if rest.starts_with("override ") { rest = rest[9..rest.len()].trim(); changed = true }
+    }
+    if rest.starts_with("async ") {
+        let after_async = rest[6..rest.len()].trim()
+        if !after_async.starts_with("(") && !after_async.starts_with("function ") && after_async.contains("(") {
+            if find_substr(after_async, "(") is .Some(lp) {
+                let cand = after_async[0..lp].trim()
+                let clean = if find_substr(cand, "<") is .Some(lt) { cand[0..lt].trim() } else { cand }
+                if !clean.is_empty() && !clean.contains(" ") && !clean.contains(".") && !is_js_control_keyword(clean) {
+                    let ok = for ci in 0..clean.len() {
+                        if !is_ident_byte(clean.byte(ci)) { break false }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        return .Some(clean)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn web_line_in_spans(line_no: u64, spans: Vec<WebSpan>) -> bool {
+    for sp in spans {
+        if line_no >= sp.start_line && line_no <= sp.end_line {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts named functions referenced as callbacks or calls inside an effect block
+/// (e.g. `watch(queryId, loadItems)` or `useEffect(() => { loadItems(id) }, [id])`).
+priv fn web_collect_effect_callees(block_lines: Vec<SourceLine>, mut out_names: Vec<str>) {
+    for ln in block_lines {
+        let stripped = web_strip_strings(ln.code)
+        let n = stripped.len()
+        // 1. Direct call `foo(` inside effect body
+        let i: u64 = 0u64
+        while i < n {
+            if stripped.byte(i) == 40u8 && i > 0u64 {
+                let ident = extract_ident_before(stripped, i)
+                if !ident.is_empty() && !ident.contains(".") && !is_js_control_keyword(ident)
+                    && ident != "watch" && ident != "watchEffect" && ident != "useEffect" && ident != "useLayoutEffect"
+                    && !out_names.contains(ident)
+                {
+                    out_names.push(ident)
+                }
+            }
+            i = i + 1u64
+        }
+        // 2. Second argument reference `watch(source, loadItems)`
+        if web_find_word_call(stripped, "watch", false) is .Some(wpos) {
+            let tail = stripped[wpos..n]
+            if find_substr(tail, ",") is .Some(cpos) {
+                let nm = extract_ident_after(tail, cpos + 1u64)
+                if !nm.is_empty() && !nm.contains(".") && nm != "async" && nm != "function" && !is_js_control_keyword(nm)
+                    && !out_names.contains(nm)
+                {
+                    out_names.push(nm)
+                }
+            }
+        }
+    }
+}
+
+priv fn web_line_has_async_call_seed(low: str) -> bool {
+    has_any_marker(low, [
+        "fetch(",
+        "$$fetch(",
+        "axios",
+        "client.",
+        "api.",
+        "http.",
+        "trpc.",
+        "service.",
+        "rpc.",
+        ".get(",
+        ".query(",
+        ".list(",
+        ".search(",
+        ".json(",
+    ])
+}
+
+priv fn web_find_first_post_async_write(
+    block_lines: Vec<SourceLine>,
+    is_effect_block: bool,
+    allow_react: bool,
+    allow_this: bool,
+    allow_obj: bool,
+) -> Option<(u64, str, bool)> {
+    let seen_async = false
+    let seen_seed = false
+    for cln in block_lines {
+        let stripped = web_strip_strings(cln.code)
+        let low = to_ascii_lower(stripped)
+        if web_line_has_async_call_seed(low) {
+            seen_seed = true
+        }
+        if web_line_has_async_data_call(low, is_effect_block) || (is_effect_block && seen_seed && low.contains(".then(")) {
+            seen_async = true
+        }
+        if seen_async {
+            let value_or_obj = web_has_value_state_write(stripped)
+                || (allow_this && web_has_this_state_write(stripped))
+                || (allow_obj && web_has_reactive_obj_write(stripped))
+            if value_or_obj {
+                return .Some((cln.line_no, cln.raw.clone(), false))
+            }
+            if allow_react && web_has_react_setter_write(stripped) {
+                return .Some((cln.line_no, cln.raw.clone(), true))
+            }
+        }
+    }
+    .None
+}
+
+/// Runs high-precision stale-async-response detection for `.vue`, `.ts`, `.tsx`, `.js`, `.jsx`.
+/// For `.vue` `watch`/`watchEffect`, preserves `HazardKind.VueAsyncRace` at the watch line for
+/// backward compatibility; emits `HazardKind.StaleAsyncResponse` for all `.ts`/`.tsx`/`.js`/`.jsx`
+/// effects/loaders and for `.vue` reactive loader/event-handler functions.
+priv fn analyze_web_async_races(
+    rel_file: str,
+    lang: SourceLang,
+    code_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    let slines = Vec.new<SourceLine>()
+    let in_block_comment = false
+    let line_no: u64 = 0u64
+    for raw_ln in code_text.lines() {
+        line_no = line_no + 1u64
+        let no_blk = strip_block_comments_line(raw_ln, mut in_block_comment)
+        let code = strip_line_comment(no_blk, .JsTs).trim()
+        if !code.is_empty() {
+            slines.push(SourceLine {
+                line_no,
+                indent: indent_width(raw_ln),
+                code,
+                raw: raw_ln.trim(),
+            })
+        }
+    }
+    if slines.is_empty() {
+        return
+    }
+
+    let rel_low = to_ascii_lower(rel_file)
+    let is_jsx_file = rel_low.ends_with(".tsx") || rel_low.ends_with(".jsx")
+    let file_has_react = is_jsx_file
+        || has_any_marker(code_text, ["useState", "useEffect", "useLayoutEffect", "useReducer", "createSignal", "setState"])
+    let file_has_vue_obj = lang == .Vue
+        || has_any_marker(code_text, ["reactive(", "defineStore(", "pinia", "from 'vue'", "from \"vue\""])
+    let file_has_web_this = lang == .Vue || is_jsx_file
+        || has_any_marker(code_text, [
+            "fetch(", "$$fetch(", "axios", "client.", "api.", "http.", "trpc.",
+            "defineStore", "defineComponent", "@Component", "LitElement", "observable", "setState",
+        ])
+
+    let effect_spans = Vec.new<WebSpan>()
+    let effect_callees = Vec.new<str>()
+    let reported_lines = Vec.new<u64>()
+
+    // Pass 1: watch(...) / watchEffect(...) / useEffect(...) / useLayoutEffect(...)
+    let n = slines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ln = slines[i]
+        let stripped = web_strip_strings(ln.code)
+        if web_detect_effect_call(stripped) is .Some(eff_name) {
+            let depth: i64 = 0i64
+            let blk_lines = Vec.new<SourceLine>()
+            let j = i
+            while j < n && j < i + 120u64 {
+                let c = slines[j].code
+                blk_lines.push(slines[j].clone())
+                depth = depth + count_parens_outside_strings(c)
+                if depth <= 0i64 && j >= i {
+                    break
+                }
+                j = j + 1u64
+            }
+            let end_idx = if j < n { j } else { n - 1u64 }
+            effect_spans.push(WebSpan {
+                start_line: slines[i].line_no,
+                end_line: slines[end_idx].line_no,
+            })
+            web_collect_effect_callees(blk_lines, mut effect_callees)
+
+            let is_react_effect = eff_name == "useEffect" || eff_name == "useLayoutEffect"
+            let allow_react = file_has_react || is_react_effect
+            if web_find_first_post_async_write(blk_lines, true, allow_react, true, true) is .Some((wline, wraw, only_react_setter)) {
+                let skip_mount_only = is_react_effect && only_react_setter && web_is_mount_only_empty_deps(blk_lines)
+                if !skip_mount_only && !web_block_has_stale_guard(blk_lines) {
+                    if lang == .Vue && !is_react_effect {
+                        if !reported_lines.contains(ln.line_no) {
+                            reported_lines.push(ln.line_no)
+                            out.push(RawFinding {
+                                kind: .VueAsyncRace,
+                                file: rel_file.clone(),
+                                line: ln.line_no,
+                                function: eff_name,
+                                detail: "Async Vue watch/watchEffect fetches and mutates reactive state without AbortController, onCleanup/onWatcherCleanup, sequence-token, or cancelled guard (stale response can overwrite newer state)",
+                                snippet: redact_secret_snippet(ln.raw),
+                            })
+                        }
+                    } else if !reported_lines.contains(wline) {
+                        reported_lines.push(wline)
+                        out.push(RawFinding {
+                            kind: .StaleAsyncResponse,
+                            file: rel_file.clone(),
+                            line: wline,
+                            function: eff_name.clone(),
+                            detail: "Async `${eff_name}` awaits an async call and overwrites reactive state without AbortController/signal, cleanup hook, request sequence ID, or cancelled/stale guard",
+                            snippet: redact_secret_snippet(wraw),
+                        })
+                    }
+                }
+            }
+            i = end_idx + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+
+    // Pass 2: Named async reactive loader & event handler functions (top-level or nested).
+    let fi: u64 = 0u64
+    while fi < n {
+        let ln = slines[fi]
+        if web_line_in_spans(ln.line_no, effect_spans) {
+            fi = fi + 1u64
+            continue
+        }
+        if web_detect_async_fn_header(ln.code) is .Some(fn_name) {
+            let fn_low = to_ascii_lower(fn_name)
+            let is_candidate = effect_callees.contains(fn_name) || web_is_reactive_loader_name(fn_low)
+            if is_candidate {
+                let depth: i64 = 0i64
+                let saw_open = false
+                let blk_lines = Vec.new<SourceLine>()
+                let j = fi
+                while j < n && j < fi + 120u64 {
+                    let c = slines[j].code
+                    blk_lines.push(slines[j].clone())
+                    let (d, op) = count_braces_outside_strings(c)
+                    if op { saw_open = true }
+                    depth = depth + d
+                    if saw_open && depth <= 0i64 {
+                        break
+                    }
+                    // Single-line expression arrow `const load = async (id) => (data.value = await fetch(id))`
+                    if !saw_open && j == fi && c.contains("=>") && !c.ends_with("=>") && !c.ends_with("{") {
+                        break
+                    }
+                    j = j + 1u64
+                }
+                let allow_this = file_has_web_this
+                let allow_obj = file_has_vue_obj
+                if web_find_first_post_async_write(blk_lines, false, file_has_react, allow_this, allow_obj) is .Some((wline, wraw, _)) {
+                    if !web_block_has_stale_guard(blk_lines) && !reported_lines.contains(wline) {
+                        reported_lines.push(wline)
+                        out.push(RawFinding {
+                            kind: .StaleAsyncResponse,
+                            file: rel_file.clone(),
+                            line: wline,
+                            function: fn_name.clone(),
+                            detail: "Reactive async loader/handler `${fn_name}` awaits an async call and overwrites shared/reactive state without AbortController/signal, request sequence ID, or cancelled/stale guard",
+                            snippet: redact_secret_snippet(wraw),
+                        })
+                    }
+                }
+            }
+        }
+        fi = fi + 1u64
+    }
+}

@@ -51,6 +51,7 @@ pub struct PrCheckReport {
     pub status: str,
     pub bypassed: bool,
     pub repo: str,
+    pub base: str = "",
     pub base_ref: str,
     pub head_ref: str,
     pub include_dirty: bool,
@@ -138,6 +139,142 @@ priv fn repo_top_and_prefix(dir: str) -> (str, str) needs { std.sys.Fs, std.sys.
     let lines = res.stdout.lines()
     if !res.ok || lines.len() != 2 || lines[0].is_empty() || lines[1].is_empty() { return (dir.clone(), "") }
     (std.sys.Fs.resolve(lines[1])?, lines[0].clone())
+}
+
+priv fn git_commit_oid(root: str, ref_name: str) -> Option<str> needs { std.sys.Process } {
+    if ref_name.trim().is_empty() { return .None }
+    let res = run_git_readonly(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${ref_name}^{commit}"])
+    let oid = res.stdout.trim()
+    if res.ok && !oid.is_empty() { .Some(oid) } else { .None }
+}
+
+priv fn git_current_branch(root: str) -> Option<str> needs { std.sys.Process } {
+    let res = run_git_readonly(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let br = res.stdout.trim()
+    if res.ok && !br.is_empty() && br != "HEAD" { return .Some(br) }
+    let fb = run_git_readonly(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    let fbr = fb.stdout.trim()
+    if fb.ok && !fbr.is_empty() && fbr != "HEAD" { .Some(fbr) } else { .None }
+}
+
+priv fn git_upstream_ref(root: str, head_ref: str) -> Option<str> needs { std.sys.Process } {
+    let query = if head_ref == "HEAD" { "@{u}" } else { "${head_ref}@{u}" }
+    let res = run_git_readonly(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", query])
+    let up = res.stdout.trim()
+    if res.ok && !up.is_empty() && !up.ends_with("@{u}") {
+        return .Some(up)
+    }
+    if head_ref == "HEAD" {
+        if git_current_branch(root) is .Some(br) {
+            let rem_res = run_git_readonly(root, ["config", "--get", "branch.${br}.remote"])
+            let mrg_res = run_git_readonly(root, ["config", "--get", "branch.${br}.merge"])
+            let remote = rem_res.stdout.trim()
+            let merge = mrg_res.stdout.trim()
+            if rem_res.ok && mrg_res.ok && !remote.is_empty() && !merge.is_empty() {
+                let short_merge = if merge.starts_with("refs/heads/") {
+                    merge[11..merge.len()].clone()
+                } else {
+                    merge
+                }
+                if remote == "." {
+                    return .Some(short_merge)
+                }
+                return .Some("${remote}/${short_merge}")
+            }
+        }
+    }
+    .None
+}
+
+priv fn git_origin_head_ref(root: str) -> Option<str> needs { std.sys.Process } {
+    let res = run_git_readonly(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    let sym = res.stdout.trim()
+    if res.ok && !sym.is_empty() && sym != "origin/HEAD" {
+        return .Some(sym)
+    }
+    let fb = run_git_readonly(root, ["rev-parse", "--abbrev-ref", "origin/HEAD"])
+    let fsym = fb.stdout.trim()
+    if fb.ok && !fsym.is_empty() && fsym != "origin/HEAD" && fsym != "HEAD" {
+        return .Some(fsym)
+    }
+    .None
+}
+
+/// Resolves the comparison base ref for `bsynth pr-check`.
+/// Explicit `--base` is always authoritative. When omitted, auto-detects in priority order:
+/// 1. Current branch upstream tracking ref (`@{u}` / `branch.<name>.remote` + `merge`) if it differs from HEAD
+/// 2. `origin/HEAD`, then `origin/main` / `main` / `origin/master` / `master`
+/// 3. If HEAD itself IS the default/base branch (e.g. with uncommitted changes), diff against `HEAD`.
+pub fn resolve_pr_base_ref(
+    root: str,
+    requested_base: str,
+    head_ref: str,
+    include_dirty: bool,
+) -> str needs { std.sys.Process } {
+    let explicit = requested_base.trim()
+    if !explicit.is_empty() {
+        return explicit
+    }
+    let head_oid = git_commit_oid(root, head_ref)
+    let cur_branch: Option<str> = if head_ref == "HEAD" { git_current_branch(root) } else { .None }
+
+    // 1. Upstream tracking ref when it differs from HEAD (e.g. feature branch tracking `dev` or `origin/dev`).
+    if git_upstream_ref(root, head_ref) is .Some(up) {
+        if git_commit_oid(root, up) is .Some(up_oid) {
+            match head_oid {
+                .Some(h_oid) => {
+                    if up_oid != h_oid {
+                        return up
+                    }
+                },
+                .None => {
+                    return up
+                },
+            }
+        }
+    }
+
+    // 2. Repo default branch (`origin/HEAD`), then `origin/main`, `main`, `origin/master`, `master`.
+    let candidate: Option<str> = .None
+    if git_origin_head_ref(root) is .Some(oh) {
+        if git_commit_oid(root, oh).is_some() {
+            candidate = .Some(oh)
+        }
+    }
+    if candidate.is_none() {
+        for ref_name in ["origin/main", "main", "origin/master", "master"] {
+            if git_commit_oid(root, ref_name).is_some() {
+                candidate = .Some(ref_name.clone())
+                break
+            }
+        }
+    }
+
+    // 3. When HEAD itself is the default/base branch (with dirty changes or at its tip), diff against HEAD.
+    if candidate is .Some(base_cand) {
+        let base_short = if base_cand.starts_with("origin/") {
+            base_cand[7..base_cand.len()].clone()
+        } else {
+            base_cand.clone()
+        }
+        let on_base_branch = match cur_branch {
+            .Some(br) => br == base_cand || br == base_short,
+            .None => false,
+        }
+        let same_commit = match (head_oid, git_commit_oid(root, base_cand)) {
+            (.Some(h), .Some(b)) => h == b,
+            _ => false,
+        }
+        if on_base_branch && (include_dirty || same_commit) {
+            return "HEAD"
+        }
+        return base_cand
+    }
+
+    if head_oid.is_some() {
+        return "HEAD"
+    }
+    "main"
 }
 
 priv fn strip_surrounding_quotes(s: str) -> str {
@@ -264,6 +401,7 @@ priv fn zero_class_counts() -> Vec<HazardClassCount> {
         HazardClassCount { hazard: HazardKind.WorkflowConcurrencyRace.code(), count: 0u64 },
         HazardClassCount { hazard: HazardKind.VueAsyncRace.code(), count: 0u64 },
         HazardClassCount { hazard: HazardKind.BicepStateHazard.code(), count: 0u64 },
+        HazardClassCount { hazard: HazardKind.StaleAsyncResponse.code(), count: 0u64 },
     ]
 }
 
@@ -277,13 +415,15 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     let timer = std.time.Timer.start()
     if is_bsynth_off() {
         let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+        let bypass_base = if cfg.base_ref.trim().is_empty() { "auto" } else { cfg.base_ref.clone() }
         return PrCheckReport {
             schema_version: "bsynth.pr_check.v1",
             status: "BYPASSED",
             bypassed: true,
             changed_lines_only: cfg.changed_lines_only,
             repo: cfg.repo_path.clone(),
-            base_ref: cfg.base_ref.clone(),
+            base: bypass_base.clone(),
+            base_ref: bypass_base,
             head_ref: cfg.head_ref.clone(),
             include_dirty: cfg.include_dirty,
             prove: cfg.prove,
@@ -305,12 +445,24 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     }
 
     let (root, prefix) = repo_top_and_prefix(std.sys.Fs.resolve(cfg.repo_path)?)?
+    let resolved_base = resolve_pr_base_ref(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty)
     let changed = Vec.new<str>()
-    for file in collect_pr_changed_files(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty)? {
+    for file in collect_pr_changed_files(root, resolved_base, cfg.head_ref, cfg.include_dirty)? {
         if file.starts_with(prefix) { changed.push(file.clone()) }
     }
+    let scope_cfg = PrCheckConfig {
+        changed_lines_only: cfg.changed_lines_only,
+        repo_path: cfg.repo_path.clone(),
+        base_ref: resolved_base.clone(),
+        head_ref: cfg.head_ref.clone(),
+        include_dirty: cfg.include_dirty,
+        prove: cfg.prove,
+        max_findings: cfg.max_findings,
+        fail_on: cfg.fail_on,
+        include_tests: cfg.include_tests,
+    }
     let scope: Option<Vec<ChangedSpan>> = if cfg.changed_lines_only {
-        .Some(pr_line_spans(root, cfg)?)
+        .Some(pr_line_spans(root, scope_cfg)?)
     } else { .None }
     let scan_rep = scan_scoped_files(
         ScanConfig {
@@ -349,7 +501,8 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         suppressed_count: scan_rep.suppressed_count,
         suppressed: scan_rep.suppressed,
         repo: cfg.repo_path.clone(),
-        base_ref: cfg.base_ref.clone(),
+        base: resolved_base.clone(),
+        base_ref: resolved_base,
         head_ref: cfg.head_ref.clone(),
         include_dirty: cfg.include_dirty,
         prove: cfg.prove,
@@ -414,10 +567,15 @@ fn pr_check_problem(repo: str, base_ref: str, head_ref: str) -> str needs { std.
     if !run_git_readonly(repo, ["rev-parse", "--git-dir"]).ok {
         return "$repo is not in a Git repository. Use `bsynth scan --repo $repo` to check a plain directory."
     }
-    for (flag, name) in [("--base", base_ref.clone()), ("--head", head_ref.clone())] {
+    let effective_base = if base_ref.trim().is_empty() {
+        resolve_pr_base_ref(repo, "", head_ref, false)
+    } else {
+        base_ref.clone()
+    }
+    for (flag, name) in [("--base", effective_base.clone()), ("--head", head_ref.clone())] {
         if !run_git_readonly(repo, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$name^{commit}"]).ok {
             return "$flag '$name' is not a commit or branch in $repo. `git -C $repo branch -a` lists the branches."
         }
     }
-    "git could not compare $base_ref with $head_ref in $repo"
+    "git could not compare $effective_base with $head_ref in $repo"
 }

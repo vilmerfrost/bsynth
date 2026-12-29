@@ -3,7 +3,7 @@ namespace bsynth
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BSYNTH_VERSION: str = "1.5.0"
+pub const BSYNTH_VERSION: str = "1.5.1"
 
 const COMMANDS: str = "scan pr-check hunt replay brief target nightwatch mcp models torture-check"
 
@@ -28,7 +28,7 @@ ${FINDING_LINES.trim()}
 """
         "pr-check" => """
 --repo, -r DIR | Git repository, or a directory in it to check only that part (default: current directory)
---base REF | compare with this branch or commit (default main)
+--base REF | compare with this branch or commit (default: auto-detect upstream, origin/HEAD, main, master)
 --head REF | branch or commit to check (default HEAD)
 --include-dirty | also check uncommitted and untracked files
 --changed-lines-only | only findings on added or changed lines, not in the whole changed file
@@ -77,7 +77,7 @@ $REPO_LINE
 """
         "models" => "--json | JSON list\n"
         "torture-check" => """
---all | all 14 checks (default)
+--all | all 15 checks (default)
 --only NAME | checks whose name contains NAME
 --fixed-runs N | timelines per hardened model in check 1 (default 100000)
 --json | JSON report

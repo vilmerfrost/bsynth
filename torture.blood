@@ -349,6 +349,10 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
     let bicep_buggy = "resource dep 'Microsoft.Resources/deployments@2022-09-01' = {\n  name: 'wipe'\n  properties: { mode: 'Complete' }\n}\nresource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: 'kv'\n  location: 'eastus'\n  properties: { enableSoftDelete: false }\n}\n"
     let bicep_clean = "resource dep 'Microsoft.Resources/deployments@2022-09-01' = {\n  name: 'safe'\n  properties: { mode: 'Incremental' }\n}\nresource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: 'kv'\n  location: 'eastus'\n  properties: { enableSoftDelete: true, enablePurgeProtection: true }\n}\n"
 
+    // 9. React TSX (.tsx: stale async response buggy vs hardened)
+    let tsx_buggy = "import { useEffect, useState } from 'react'\nexport function Profile({ id }: { id: string }) {\n  const [user, setUser] = useState(null)\n  useEffect(() => {\n    async function load() {\n      const r = await fetch('/api/users/' + id)\n      setUser(await r.json())\n    }\n    load()\n  }, [id])\n  return null\n}\n"
+    let tsx_clean = "import { useEffect, useState } from 'react'\nexport function Profile({ id }: { id: string }) {\n  const [user, setUser] = useState(null)\n  useEffect(() => {\n    let cancelled = false\n    async function load() {\n      const r = await fetch('/api/users/' + id)\n      if (!cancelled) setUser(await r.json())\n    }\n    load()\n    return () => { cancelled = true }\n  }, [id])\n  return null\n}\n"
+
     let write_res: Result<(), str> = try {
         std.sys.Fs.make_dir_all(dir.join(".github/workflows")?)?
         std.sys.write_text(dir.join("buggy.py")?, py_buggy)?
@@ -367,6 +371,8 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         std.sys.write_text(dir.join("clean.vue")?, vue_clean)?
         std.sys.write_text(dir.join("buggy.bicep")?, bicep_buggy)?
         std.sys.write_text(dir.join("clean.bicep")?, bicep_clean)?
+        std.sys.write_text(dir.join("buggy.tsx")?, tsx_buggy)?
+        std.sys.write_text(dir.join("clean.tsx")?, tsx_clean)?
         .Ok(())
     } catch {
         std.sys.IoError { path, kind } => .Err("write failed (${kind.message()}): ${path}"),
@@ -384,8 +390,8 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         std.sys.IoError { path, kind } => { return .Err("scan failed (${kind.message()}): ${path}") },
     }
 
-    if rep.files_scanned != 16u64 {
-        return .Err("expected 16 polyglot files scanned, got ${rep.files_scanned}")
+    if rep.files_scanned != 18u64 {
+        return .Err("expected 18 polyglot files scanned, got ${rep.files_scanned}")
     }
 
     // Zero false positives allowed on any clean.* file!
@@ -432,7 +438,7 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         return .Err("expected >= 26 polyglot buggy hazards, got ${rep.total_hazards}")
     }
 
-    .Ok("16 polyglot files (Py/TS/Go/Rust/Blood+SQLite/GHA/Vue/Bicep): ${rep.total_hazards} real hazards caught across all 9 classes, 0 FPs on hardened files")
+    .Ok("18 polyglot files (Py/TS/TSX/Go/Rust/Blood+SQLite/GHA/Vue/Bicep): ${rep.total_hazards} real hazards caught across all 10 classes, 0 FPs on hardened files")
 }
 
 // ============================================================================
@@ -1577,6 +1583,92 @@ priv fn torture_13_subdir_and_second_write() -> Result<str, str>
     }
 }
 
+priv fn torture_15_web_stale_async_response() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t15-web-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+
+        // 5 vulnerable files covering .vue, .ts, .tsx, .js, .jsx
+        std.sys.write_text(dir.join("BuggyView.vue")?, "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst item = ref(null)\nasync function loadItem(id: string) {\n  const r = await client.get('/items/' + id, { headers: { Authorization: token } })\n  item.value = r\n}\nwatch(selectedId, loadItem)\n</script>\n")?
+        std.sys.write_text(dir.join("buggyComposable.ts")?, "import { ref, watchEffect } from 'vue'\nexport function useFeed(q: any) {\n  const rows = ref([])\n  watchEffect(async () => {\n    const r = await fetch('/api/signals/' + q.value)\n    if (r.status !== 200) return\n    rows.value = await r.json()\n  })\n}\n")?
+        std.sys.write_text(dir.join("BuggyProfile.tsx")?, "import { useEffect, useState } from 'react'\nexport function BuggyProfile({ id }: { id: string }) {\n  const [u, setU] = useState(null)\n  useEffect(() => {\n    async function run() {\n      const r = await fetch('/u/' + id)\n      setU(await r.json())\n    }\n    run()\n  }, [id])\n  return null\n}\n")?
+        std.sys.write_text(dir.join("BuggyList.jsx")?, "import { useEffect, useState } from 'react'\nexport function BuggyList({ tab }) {\n  const [list, setList] = useState([])\n  useEffect(() => {\n    fetch('/tabs/' + tab).then(r => r.json()).then(setList)\n  }, [tab])\n  return null\n}\n")?
+        std.sys.write_text(dir.join("buggyStore.js")?, "export class Store {\n  items = []\n  async loadItems(q) {\n    const r = await client.get('/items?q=' + q)\n    this.items = r.data\n  }\n}\n")?
+
+        // Guarded files across all 5 extensions: AbortController, onCleanup, onWatcherCleanup, ++seq, cancelled/ignore/disposed flags, mount-only [], fs.watch -> 0 FPs!
+        std.sys.write_text(dir.join("SafeView.vue")?, "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch, onWatcherCleanup } from 'vue'\nconst d = ref(null)\nlet seq = 0\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/i/' + v, { signal: ac.signal })\n  d.value = await r.json()\n})\nwatch(id, async (v) => {\n  const ac = new AbortController()\n  onWatcherCleanup(() => ac.abort())\n  d.value = await client.get('/i/' + v, { signal: ac.signal })\n})\nasync function loadSafe(v: string) {\n  const my = ++seq\n  const r = await client.get('/i/' + v)\n  if (my !== seq) return\n  d.value = r\n}\n</script>\n")?
+        std.sys.write_text(dir.join("safeComposable.ts")?, "import { ref, watch } from 'vue'\nconst d = ref(null)\nconst cur = ref('')\nwatch(cur, async (id) => {\n  const r = await fetch('/i/' + id)\n  if (cur.value !== id) return\n  d.value = await r.json()\n})\nexport async function loadWithSig(id: string, signal?: AbortSignal) {\n  const r = await fetch('/i/' + id, { signal })\n  d.value = await r.json()\n}\n")?
+        std.sys.write_text(dir.join("SafeProfile.tsx")?, "import { useEffect, useState } from 'react'\nexport function SafeProfile({ id }: { id: string }) {\n  const [u, setU] = useState(null)\n  useEffect(() => {\n    let cancelled = false\n    async function run() {\n      const r = await fetch('/u/' + id)\n      if (!cancelled) setU(await r.json())\n    }\n    run()\n    return () => { cancelled = true }\n  }, [id])\n  return null\n}\n")?
+        std.sys.write_text(dir.join("SafeList.jsx")?, "import { useEffect, useState } from 'react'\nexport function SafeList({ tab }) {\n  const [list, setList] = useState([])\n  useEffect(() => {\n    const ac = new AbortController()\n    fetch('/tabs/' + tab, { signal: ac.signal }).then(r => r.json()).then(setList)\n    return () => ac.abort()\n  }, [tab])\n  return null\n}\n")?
+        std.sys.write_text(dir.join("safeNode.js")?, "import * as fs from 'node:fs'\nfs.watch('/tmp', async () => {\n  const r = await fetch('http://localhost/x')\n  state.value = await r.json()\n})\n")?
+
+        let _ = tt_commit_all(repo, "initial web matrix")?
+        // Also create a non-main integration branch (`dev`) and a feature branch tracking `dev`
+        // to prove omitted `--base` auto-detects `dev` without pulling unrelated `main..dev` hazards!
+        let _ = tt_git(repo, ["checkout", "-q", "-b", "dev"])?
+        std.sys.write_text(dir.join("devLegacy.py")?, "def legacy_write(state_path, d):\n    state_path.write_text(d)\n")?
+        let _ = tt_commit_all(repo, "dev integration commit")?
+        let _ = tt_git(repo, ["checkout", "-q", "-b", "feat/stale-check", "--track", "dev"])?
+        std.sys.write_text(dir.join("prNew.ts")?, "import { ref, watch } from 'vue'\nconst out = ref(null)\nwatch(query, async (q) => {\n  const r = await client.get('/search?q=' + q)\n  out.value = r\n})\n")?
+        let _ = tt_commit_all(repo, "add unguarded watcher")?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: repo.clone(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        if rep.files_scanned != 12u64 {
+            return .Err("expected 12 files scanned, got ${rep.files_scanned}")
+        }
+        let stale_count: u64 = 0u64
+        for f in rep.findings {
+            if f.file == "devLegacy.py" { continue }
+            if f.file.starts_with("Safe") || f.file.starts_with("safe") {
+                return .Err("FALSE POSITIVE on guarded file ${f.file}:${f.line} (${f.function}): ${f.hazard}")
+            }
+            if f.hazard != "STALE_ASYNC_RESPONSE" {
+                return .Err("expected STALE_ASYNC_RESPONSE on ${f.file}, got ${f.hazard}")
+            }
+            stale_count = stale_count + 1u64
+        }
+        if stale_count != 6u64 {
+            return .Err("expected 6 STALE_ASYNC_RESPONSE findings, got ${stale_count}")
+        }
+        if rep.elapsed_ms >= 50.0 {
+            return .Err("web scan exceeded 50 ms budget: ${tt_format_ms(rep.elapsed_ms)} ms")
+        }
+
+        // Omitted base_ref (`""`) MUST auto-detect `dev` (NOT `main`), ignoring `devLegacy.py`!
+        let pr_rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: true,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        if !pr_rep.should_fail || pr_rep.base != "dev" || pr_rep.total_hazards != 1u64 || pr_rep.findings[0].file != "prNew.ts" || pr_rep.findings[0].line != 5u64 {
+            return .Err("pr-check auto-base + --changed-lines-only mismatch: ${format_pr_check_json(pr_rep)}")
+        }
+        let sarif = format_pr_check_sarif(pr_rep)
+        if !sarif.contains("\"ruleId\": \"STALE_ASYNC_RESPONSE\"") || !sarif.contains("STALE_ASYNC_OVERWRITE") {
+            return .Err("SARIF missing STALE_ASYNC_RESPONSE ruleId or STALE_ASYNC_OVERWRITE proof")
+        }
+
+        .Ok("12 files (.vue/.ts/.tsx/.js/.jsx): 6/6 stale-async bugs caught, 0 FPs on guarded patterns, auto-base=dev + --changed-lines-only + SARIF verified in ${tt_format_ms(rep.elapsed_ms)} ms")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 pub struct TortureConfig {
     pub only: str,
     pub fixed_chaos_runs: u64,
@@ -1623,7 +1715,7 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let total_timer = std.time.Timer.start()
-    let suites = Vec.with_capacity<TortureSuiteResult>(14u64)
+    let suites = Vec.with_capacity<TortureSuiteResult>(15u64)
     let runs_fixed = if cfg.fixed_chaos_runs == 0u64 { 100000u64 } else { cfg.fixed_chaos_runs }
 
     if tt_should_run(cfg.only, "torture_1_chaos_determinism_100x") {
@@ -1696,6 +1788,11 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let t = std.time.Timer.start()
         let r = torture_14_answers_agents_can_act_on()
         tt_record(mut suites, 14u64, "torture_14_answers_agents_can_act_on", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_15_web_stale_async_response") {
+        let t = std.time.Timer.start()
+        let r = torture_15_web_stale_async_response()
+        tt_record(mut suites, 15u64, "torture_15_web_stale_async_response", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
 
     let passed: u64 = 0u64

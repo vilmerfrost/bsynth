@@ -1,0 +1,420 @@
+namespace bsynth
+
+test "stale_async_response_catches_vue_ts_tsx_js_jsx_races" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-stale-tp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. Vue SFC: watch with auth `token` + `runId` + `r.ok` (must NOT suppress!) AND reactive loader called from watch.
+        let vue_src = "<template><div/></template>\n"
+        vue_src.push("<script setup lang=\"ts\">\n")
+        vue_src.push("import { ref, watch } from 'vue'\n")
+        vue_src.push("const run = ref(null)\n")
+        vue_src.push("const details = ref(null)\n")
+        vue_src.push("const results = ref([])\n")
+        vue_src.push("watch(runId, async (id) => {\n")                                          // line 7: VUE_ASYNC_RACE
+        vue_src.push("  const r = await client.get('/runs/' + id, { headers: { Authorization: token } })\n")
+        vue_src.push("  if (!r.ok) return\n")
+        vue_src.push("  run.value = await r.json()\n")
+        vue_src.push("})\n")
+        vue_src.push("async function loadProjectDetails(id: string) {\n")
+        vue_src.push("  const res = await api.getProject(id)\n")
+        vue_src.push("  details.value = res\n")                                                  // line 14: STALE_ASYNC_RESPONSE
+        vue_src.push("}\n")
+        vue_src.push("watch(projectId, loadProjectDetails)\n")
+        vue_src.push("const handleFilterChange = async (q: string) => {\n")
+        vue_src.push("  const res = await api.search(q)\n")
+        vue_src.push("  results.value = res\n")                                                  // line 19: STALE_ASYNC_RESPONSE
+        vue_src.push("}\n")
+        vue_src.push("</script>\n")
+
+        // 2. TypeScript Vue composable + watchEffect + class store + string-literal trap.
+        let ts_src = "import { ref, watch, watchEffect } from 'vue'\n"
+        ts_src.push("export function useProject(projectId: any) {\n")
+        ts_src.push("  const data = ref(null)\n")
+        ts_src.push("  watch(projectId, async (v) => {\n")
+        ts_src.push("    const r = await fetch('/api/signals/' + v)\n")
+        ts_src.push("    if (r.status !== 200) return\n")
+        ts_src.push("    data.value = await r.json()\n")                                         // line 7: STALE_ASYNC_RESPONSE
+        ts_src.push("  })\n")
+        ts_src.push("  return { data }\n")
+        ts_src.push("}\n")
+        ts_src.push("export function useLiveFeed(filter: any) {\n")
+        ts_src.push("  const items = ref([])\n")
+        ts_src.push("  watchEffect(async () => {\n")
+        ts_src.push("    const res = await trpc.items.query(filter.value)\n")
+        ts_src.push("    items.value = res\n")                                                   // line 15: STALE_ASYNC_RESPONSE
+        ts_src.push("  })\n")
+        ts_src.push("}\n")
+        ts_src.push("export class SearchStore {\n")
+        ts_src.push("  results: any[] = []\n")
+        ts_src.push("  async loadResults(q: string) {\n")
+        ts_src.push("    const r = await fetch('/api/search?q=' + q)\n")
+        ts_src.push("    this.results = await r.json()\n")                                       // line 22: STALE_ASYNC_RESPONSE
+        ts_src.push("  }\n")
+        ts_src.push("}\n")
+
+        // 3. React TSX: useEffect async inner fn + useCallback search handler.
+        let tsx_src = "import { useEffect, useState, useCallback } from 'react'\n"
+        tsx_src.push("export function UserProfile({ userId }: { userId: string }) {\n")
+        tsx_src.push("  const [user, setUser] = useState(null)\n")
+        tsx_src.push("  const [results, setResults] = useState([])\n")
+        tsx_src.push("  useEffect(() => {\n")
+        tsx_src.push("    async function load() {\n")
+        tsx_src.push("      const res = await fetch('/api/users/' + userId)\n")
+        tsx_src.push("      setUser(await res.json())\n")                                        // line 8: STALE_ASYNC_RESPONSE
+        tsx_src.push("    }\n")
+        tsx_src.push("    load()\n")
+        tsx_src.push("  }, [userId])\n")
+        tsx_src.push("  const handleSearch = useCallback(async (q: string) => {\n")
+        tsx_src.push("    const res = await client.get('/search?q=' + q)\n")
+        tsx_src.push("    setResults(res.data)\n")                                               // line 14: STALE_ASYNC_RESPONSE
+        tsx_src.push("  }, [])\n")
+        tsx_src.push("  return null\n")
+        tsx_src.push("}\n")
+
+        // 4. React JSX: promise `.then()` chain inside useEffect.
+        let jsx_src = "import { useEffect, useState } from 'react'\n"
+        jsx_src.push("export function ItemList({ category }) {\n")
+        jsx_src.push("  const [items, setItems] = useState([])\n")
+        jsx_src.push("  useEffect(() => {\n")
+        jsx_src.push("    fetch('/api/items/' + category)\n")
+        jsx_src.push("      .then(r => r.json())\n")
+        jsx_src.push("      .then(setItems)\n")                                                  // line 7: STALE_ASYNC_RESPONSE
+        jsx_src.push("  }, [category])\n")
+        jsx_src.push("  return null\n")
+        jsx_src.push("}\n")
+
+        // 5. Plain JS: watchEffect with reactive ref write.
+        let js_src = "import { ref, watchEffect } from 'vue'\n"
+        js_src.push("const page = ref(1)\n")
+        js_src.push("const rows = ref([])\n")
+        js_src.push("watchEffect(async () => {\n")
+        js_src.push("  const r = await api.list(page.value)\n")
+        js_src.push("  rows.value = r\n")                                                        // line 6: STALE_ASYNC_RESPONSE
+        js_src.push("})\n")
+
+        std.sys.write_text(dir.join("Panel.vue")?, vue_src)?
+        std.sys.write_text(dir.join("composable.ts")?, ts_src)?
+        std.sys.write_text(dir.join("UserProfile.tsx")?, tsx_src)?
+        std.sys.write_text(dir.join("ItemList.jsx")?, jsx_src)?
+        std.sys.write_text(dir.join("feed.js")?, js_src)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 5u64
+        let saw_vue_watch = false
+        let saw_vue_loader = false
+        let saw_vue_filter = false
+        let saw_ts_watch = false
+        let saw_ts_effect = false
+        let saw_ts_store = false
+        let saw_tsx_effect = false
+        let saw_tsx_cb = false
+        let saw_jsx_then = false
+        let saw_js_effect = false
+
+        for f in rep.findings {
+            assert f.severity == "HIGH"
+            assert !f.suggested_fix.is_empty() && !f.suggested_fix.contains("\n")
+            if f.file == "Panel.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 7u64 { saw_vue_watch = true }
+            if f.file == "Panel.vue" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 14u64 && f.function == "loadProjectDetails" { saw_vue_loader = true }
+            if f.file == "Panel.vue" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 19u64 && f.function == "handleFilterChange" { saw_vue_filter = true }
+            if f.file == "composable.ts" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 7u64 && f.function == "watch" { saw_ts_watch = true }
+            if f.file == "composable.ts" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 15u64 && f.function == "watchEffect" { saw_ts_effect = true }
+            if f.file == "composable.ts" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 22u64 && f.function == "loadResults" { saw_ts_store = true }
+            if f.file == "UserProfile.tsx" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 8u64 && f.function == "useEffect" { saw_tsx_effect = true }
+            if f.file == "UserProfile.tsx" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 14u64 && f.function == "handleSearch" { saw_tsx_cb = true }
+            if f.file == "ItemList.jsx" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 7u64 && f.function == "useEffect" { saw_jsx_then = true }
+            if f.file == "feed.js" && f.hazard == "STALE_ASYNC_RESPONSE" && f.line == 6u64 && f.function == "watchEffect" { saw_js_effect = true }
+            if f.hazard == "STALE_ASYNC_RESPONSE" {
+                let .Some(p) = f.proof else { assert false; return }
+                assert p.invariant == "STALE_ASYNC_OVERWRITE"
+                assert p.shrunk_steps >= 1u64 && p.shrunk_steps <= 4u64
+            }
+        }
+        assert saw_vue_watch && saw_vue_loader && saw_vue_filter
+        assert saw_ts_watch && saw_ts_effect && saw_ts_store
+        assert saw_tsx_effect && saw_tsx_cb && saw_jsx_then && saw_js_effect
+        assert rep.total_hazards == 10u64
+
+        // SARIF 2.1.0 integration check
+        let sarif = format_scan_sarif(rep)
+        assert sarif.contains("\"id\": \"STALE_ASYNC_RESPONSE\"")
+        assert sarif.contains("\"name\": \"StaleAsyncResponse\"")
+        assert sarif.contains("\"ruleId\": \"STALE_ASYNC_RESPONSE\"")
+        assert sarif.contains("STALE_ASYNC_OVERWRITE")
+    }
+}
+
+test "stale_async_response_zero_false_positives_across_16_guarded_patterns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-stale-fp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1-4: Vue SFC guarded patterns (AbortController+onCleanup, onWatcherCleanup, ++seq, loading-only finally).
+        let vue_guarded = "<template><div/></template>\n<script setup lang=\"ts\">\n"
+        vue_guarded.push("import { ref, watch, onWatcherCleanup } from 'vue'\n")
+        vue_guarded.push("const item = ref(null)\nconst loading = ref(false)\nlet reqSeq = 0\n")
+        vue_guarded.push("watch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  item.value = await r.json()\n})\n")
+        vue_guarded.push("watch(id, async (v) => {\n  const ac = new AbortController()\n  onWatcherCleanup(() => ac.abort())\n  const r = await client.get('/api/' + v, { signal: ac.signal })\n  item.value = r\n})\n")
+        vue_guarded.push("async function loadItems(q: string) {\n  const myId = ++reqSeq\n  const r = await api.search(q)\n  if (myId !== reqSeq) return\n  item.value = r\n}\n")
+        vue_guarded.push("async function handleRefresh() {\n  loading.value = true\n  try { await api.ping() } finally { loading.value = false }\n}\n")
+        vue_guarded.push("</script>\n")
+
+        // 5-10: TS composables & stores guarded patterns (onCleanup+cancelled, source check, signal param, activeController, disposed flag, CancelToken).
+        let ts_guarded = "import { ref, watch, watchEffect } from 'vue'\n"
+        ts_guarded.push("const data = ref(null)\nconst queryId = ref('')\nlet activeController: AbortController | null = null\n")
+        ts_guarded.push("watchEffect(async (onCleanup) => {\n  let cancelled = false\n  onCleanup(() => { cancelled = true })\n  const res = await client.get('/items/' + queryId.value)\n  if (cancelled) return\n  data.value = res\n})\n")
+        ts_guarded.push("watch(queryId, async (id) => {\n  const r = await fetch('/api/' + id)\n  if (queryId.value !== id) return\n  data.value = await r.json()\n})\n")
+        ts_guarded.push("export async function loadWithSignal(id: string, signal?: AbortSignal) {\n  const r = await fetch('/api/' + id, { signal })\n  data.value = await r.json()\n}\n")
+        ts_guarded.push("export async function loadAbortPrev(q: string) {\n  activeController?.abort()\n  activeController = new AbortController()\n  const r = await fetch('/search?q=' + q, { signal: activeController.signal })\n  data.value = await r.json()\n}\n")
+        ts_guarded.push("export class SafeStore {\n  disposed = false\n  item: any = null\n  async loadItem(id: string) {\n    const r = await client.get('/i/' + id)\n    if (this.disposed) return\n    this.item = r\n  }\n}\n")
+        ts_guarded.push("export async function loadAxios(id: string, source: any) {\n  const r = await axios.get('/i/' + id, { cancelToken: source.token })\n  data.value = r.data\n}\n")
+
+        // 11-14: React TSX & JSX guarded patterns (cancelled + cleanup return, official `ignore`, AbortController, sequence ref, mount-only []).
+        let tsx_guarded = "import { useEffect, useState, useRef, useCallback } from 'react'\n"
+        tsx_guarded.push("export function SafeProfile({ id }: { id: string }) {\n")
+        tsx_guarded.push("  const [user, setUser] = useState(null)\n")
+        tsx_guarded.push("  const [items, setItems] = useState([])\n")
+        tsx_guarded.push("  const [cfg, setCfg] = useState(null)\n")
+        tsx_guarded.push("  const seqRef = useRef(0)\n")
+        tsx_guarded.push("  useEffect(() => {\n    let cancelled = false\n    async function run() {\n      const r = await fetch('/u/' + id)\n      if (!cancelled) setUser(await r.json())\n    }\n    run()\n    return () => { cancelled = true }\n  }, [id])\n")
+        tsx_guarded.push("  useEffect(() => {\n    let ignore = false\n    fetch('/items/' + id).then(r => r.json()).then(d => { if (!ignore) setItems(d) })\n    return () => { ignore = true }\n  }, [id])\n")
+        tsx_guarded.push("  useEffect(() => {\n    const ac = new AbortController()\n    fetch('/u/' + id, { signal: ac.signal }).then(r => r.json()).then(setUser)\n    return () => ac.abort()\n  }, [id])\n")
+        tsx_guarded.push("  const handleSearch = useCallback(async (q: string) => {\n    const reqId = ++seqRef.current\n    const r = await fetch('/s?q=' + q)\n    if (reqId !== seqRef.current) return\n    setItems(await r.json())\n  }, [])\n")
+        tsx_guarded.push("  useEffect(() => {\n    async function loadBoot() {\n      const r = await fetch('/boot')\n      setCfg(await r.json())\n    }\n    loadBoot()\n  }, [])\n")
+        tsx_guarded.push("  return null\n}\n")
+
+        // 15-16: Node.js `fs.watch` + backend FileService (must NOT fire!).
+        let node_clean = "import * as fs from 'node:fs'\n"
+        node_clean.push("fs.watch('/tmp', async () => {\n  const r = await fetch('http://localhost/ping')\n  state.value = await r.json()\n})\n")
+        node_clean.push("export class FileService {\n  config: any = null\n  async loadConfig(p: string) {\n    const raw = await fs.promises.readFile(p, 'utf8')\n    this.config = JSON.parse(raw)\n  }\n}\n")
+
+        let jsx_guarded = "import { useEffect, useState } from 'react'\n"
+        jsx_guarded.push("export function SafeList({ cat }) {\n")
+        jsx_guarded.push("  const [rows, setRows] = useState([])\n")
+        jsx_guarded.push("  useEffect(() => {\n    let active = true\n    async function load() {\n      const r = await fetch('/cat/' + cat)\n      const d = await r.json()\n      if (active) setRows(d)\n    }\n    load()\n    return () => { active = false }\n  }, [cat])\n")
+        jsx_guarded.push("  return null\n}\n")
+
+        std.sys.write_text(dir.join("SafePanel.vue")?, vue_guarded)?
+        std.sys.write_text(dir.join("safeComposable.ts")?, ts_guarded)?
+        std.sys.write_text(dir.join("SafeProfile.tsx")?, tsx_guarded)?
+        std.sys.write_text(dir.join("SafeList.jsx")?, jsx_guarded)?
+        std.sys.write_text(dir.join("nodeService.ts")?, node_clean)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        assert rep.files_scanned == 5u64
+        if rep.total_hazards != 0u64 {
+            dbg(format_scan_text(rep))
+        }
+        assert rep.total_hazards == 0u64
+    }
+}
+
+test "stale_async_response_pr_check_changed_lines_only_and_pragma" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-stale-pr-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        assert tt_init_git_repo(repo) is .Ok(_)
+
+        let base = "import { ref, watch } from 'vue'\n"
+        base.push("export function useLegacy(id: any) {\n")
+        base.push("  const oldData = ref(null)\n")
+        base.push("  watch(id, async (v) => {\n")
+        base.push("    const r = await client.get('/old/' + v)\n")
+        base.push("    oldData.value = r\n")                                                     // line 6: legacy untouched
+        base.push("  })\n")
+        base.push("}\n")
+        std.sys.write_text(dir.join("useData.ts")?, base)?
+        assert tt_commit_all(repo, "baseline") is .Ok(_)
+        assert tt_git(repo, ["checkout", "-q", "-b", "feat/new-loader"]) is .Ok(_)
+
+        let updated = base.clone()
+        updated.push("export function useFresh(id: any) {\n")
+        updated.push("  const freshData = ref(null)\n")
+        updated.push("  const okData = ref(null)\n")
+        updated.push("  watch(id, async (v) => {\n")
+        updated.push("    const r = await client.get('/fresh/' + v)\n")
+        updated.push("    freshData.value = r\n")                                                // line 14: newly added -> MUST FAIL
+        updated.push("  })\n")
+        updated.push("  watch(id, async (v) => {\n")
+        updated.push("    const r = await client.get('/ok/' + v)\n")
+        updated.push("    // bsynth-ok: serialized by single-flight queue\n")
+        updated.push("    okData.value = r\n")                                                   // line 19: suppressed
+        updated.push("  })\n")
+        updated.push("}\n")
+        std.sys.write_text(dir.join("useData.ts")?, updated)?
+        assert tt_commit_all(repo, "add fresh loader") is .Ok(_)
+
+        let rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: true,
+            prove: true,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+
+        assert rep.should_fail
+        assert rep.total_hazards == 1u64
+        assert rep.suppressed_count == 1u64
+        assert rep.findings[0].hazard == "STALE_ASYNC_RESPONSE"
+        assert rep.findings[0].line == 14u64
+        assert rep.elapsed_ms < 500.0
+    }
+}
+
+test "pr_check_auto_detects_non_main_tracking_base_origin_head_master_and_dirty_head" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Multi-branch repo: old `main`, integration branch `dev` with historical hazard,
+        //    feature branch `feat/panel` tracking `dev` with clean edit.
+        let dir = std.r#test.TempDir.with_prefix("bsynth-base-auto-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        assert tt_init_git_repo(repo) is .Ok(_)
+        std.sys.write_text(dir.join("base.py")?, "def ok():\n    return 1\n")?
+        assert tt_commit_all(repo, "main baseline") is .Ok(_)
+
+        // Create integration branch `dev` with an unrelated historical hazard.
+        assert tt_git(repo, ["checkout", "-q", "-b", "dev"]) is .Ok(_)
+        std.sys.write_text(dir.join("legacy_state.py")?, "def write_legacy(state_path, d):\n    state_path.write_text(d)\n")?
+        assert tt_commit_all(repo, "dev integration commit") is .Ok(_)
+
+        // Create feature branch tracking `dev` and commit a clean file.
+        assert tt_git(repo, ["checkout", "-q", "-b", "feat/panel", "--track", "dev"]) is .Ok(_)
+        std.sys.write_text(dir.join("safe_ui.ts")?, "import { ref, watch } from 'vue'\nconst d = ref(null)\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  d.value = await r.json()\n})\n")?
+        assert tt_commit_all(repo, "clean feature commit") is .Ok(_)
+
+        // Omitted `--base` MUST resolve to `dev` and NOT report `legacy_state.py` from `main..dev`!
+        let auto_rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert auto_rep.base == "dev"
+        assert auto_rep.base_ref == "dev"
+        assert auto_rep.total_hazards == 0u64
+        assert !auto_rep.should_fail
+        assert auto_rep.changed_files == ["safe_ui.ts"]
+        let auto_txt = format_pr_check_text(auto_rep)
+        assert auto_txt.contains("diff=dev...HEAD |")
+        let auto_json = format_pr_check_json(auto_rep)
+        assert auto_json.contains("\"base\": \"dev\"")
+
+        // Explicit `--base main` MUST stay 100% authoritative and still see `legacy_state.py`!
+        let explicit_rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert explicit_rep.base == "main"
+        assert explicit_rep.total_hazards == 1u64
+        assert explicit_rep.findings[0].file == "legacy_state.py"
+
+        // 2. When HEAD itself IS `main` with uncommitted dirty changes, omitted `--base` resolves to `HEAD`.
+        assert tt_git(repo, ["checkout", "-q", "main"]) is .Ok(_)
+        std.sys.write_text(dir.join("dirty_ui.ts")?, "import { ref, watch } from 'vue'\nconst d = ref(null)\nwatch(id, async (v) => {\n  const r = await client.get('/api/' + v)\n  d.value = r\n})\n")?
+        let dirty_rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "",
+            head_ref: "HEAD",
+            include_dirty: true,
+            changed_lines_only: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert dirty_rep.base == "HEAD"
+        assert dirty_rep.base_ref == "HEAD"
+        assert dirty_rep.total_hazards == 1u64
+        assert dirty_rep.findings[0].file == "dirty_ui.ts"
+        assert format_pr_check_text(dirty_rep).contains("diff=HEAD...HEAD (+dirty) |")
+
+        // 3. Repo with `master` default branch (no `main` branch) auto-detects `master`.
+        let dir_m = std.r#test.TempDir.with_prefix("bsynth-base-master-")?
+        defer std.r#test.TempDir.close_quiet(move dir_m)
+        let repo_m = dir_m.path()
+        assert tt_git(repo_m, ["init", "-q", "-b", "master"]) is .Ok(_)
+        assert tt_git(repo_m, ["config", "user.name", "bsynth-test"]) is .Ok(_)
+        assert tt_git(repo_m, ["config", "user.email", "bsynth-test@example.invalid"]) is .Ok(_)
+        std.sys.write_text(dir_m.join("ok.py")?, "x = 1\n")?
+        assert tt_commit_all(repo_m, "master init") is .Ok(_)
+        assert tt_git(repo_m, ["checkout", "-q", "-b", "feat/work"]) is .Ok(_)
+        std.sys.write_text(dir_m.join("ok2.py")?, "y = 2\n")?
+        assert tt_commit_all(repo_m, "work") is .Ok(_)
+        let master_rep = run_pr_check(PrCheckConfig {
+            repo_path: repo_m.clone(),
+            base_ref: "",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert master_rep.base == "master"
+        assert master_rep.total_hazards == 0u64
+
+        // 4. Repo with `origin/HEAD -> origin/dev` (no branch upstream tracking) auto-detects `origin/dev`.
+        let dir_o = std.r#test.TempDir.with_prefix("bsynth-base-orighead-")?
+        defer std.r#test.TempDir.close_quiet(move dir_o)
+        let repo_o = dir_o.path()
+        assert tt_init_git_repo(repo_o) is .Ok(_)
+        std.sys.write_text(dir_o.join("base.py")?, "x = 1\n")?
+        assert tt_commit_all(repo_o, "main init") is .Ok(_)
+        assert tt_git(repo_o, ["checkout", "-q", "-b", "dev"]) is .Ok(_)
+        std.sys.write_text(dir_o.join("old_dev.py")?, "def save(state_path, d):\n    state_path.write_text(d)\n")?
+        assert tt_commit_all(repo_o, "dev commit") is .Ok(_)
+        let dev_oid = match tt_git(repo_o, ["rev-parse", "HEAD"]) { .Ok(s) => s.trim(), .Err(_) => "" }
+        assert !dev_oid.is_empty()
+        assert tt_git(repo_o, ["update-ref", "refs/remotes/origin/dev", dev_oid]) is .Ok(_)
+        assert tt_git(repo_o, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev"]) is .Ok(_)
+        assert tt_git(repo_o, ["checkout", "-q", "-b", "feat/no-upstream"]) is .Ok(_)
+        std.sys.write_text(dir_o.join("clean.py")?, "y = 2\n")?
+        assert tt_commit_all(repo_o, "clean feat") is .Ok(_)
+        let oh_rep = run_pr_check(PrCheckConfig {
+            repo_path: repo_o.clone(),
+            base_ref: "",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        assert oh_rep.base == "origin/dev"
+        assert oh_rep.total_hazards == 0u64
+        assert oh_rep.changed_files == ["clean.py"]
+    }
+}

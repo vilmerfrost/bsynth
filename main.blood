@@ -165,7 +165,7 @@ priv fn cmd_pr_check(args: Args) -> u8
     let as_json = has_flag(args, "--json")
     if as_json && as_sarif { return refuse("pr-check: use --json or --sarif, not both") }
     let repo_path = flag_value(args, "--repo", ".")
-    let base_ref = flag_value(args, "--base", "main")
+    let base_ref = flag_value(args, "--base", "")
     let head_ref = flag_value(args, "--head", "HEAD")
     // BSYNTH_OFF=1 answers without touching the disk, so it comes before the path check.
     if !is_bsynth_off() && repo_problem(args, repo_path) is .Some(why) { return refuse(why) }

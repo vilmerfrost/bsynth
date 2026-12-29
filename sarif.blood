@@ -12,6 +12,7 @@ priv fn sarif_rule_name(h: HazardKind) -> str {
         .SqliteUnsafeTx => "SqliteUnsafeTx",
         .WorkflowConcurrencyRace => "WorkflowConcurrencyRace",
         .VueAsyncRace => "VueAsyncRace",
+        .StaleAsyncResponse => "StaleAsyncResponse",
         .BicepStateHazard => "BicepStateHazard",
     }
 }

@@ -12,6 +12,7 @@ pub enum HazardKind {
     WorkflowConcurrencyRace,
     VueAsyncRace,
     BicepStateHazard,
+    StaleAsyncResponse,
 }
 
 pub fn HazardKind.all() -> Vec<HazardKind> {
@@ -25,6 +26,7 @@ pub fn HazardKind.all() -> Vec<HazardKind> {
         .WorkflowConcurrencyRace,
         .VueAsyncRace,
         .BicepStateHazard,
+        .StaleAsyncResponse,
     ]
 }
 
@@ -39,6 +41,7 @@ pub fn HazardKind.code(h: HazardKind) -> str {
         .WorkflowConcurrencyRace => "WORKFLOW_CONCURRENCY_RACE",
         .VueAsyncRace => "VUE_ASYNC_RACE",
         .BicepStateHazard => "BICEP_STATE_HAZARD",
+        .StaleAsyncResponse => "STALE_ASYNC_RESPONSE",
     }
 }
 
@@ -52,6 +55,7 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     if code == "WORKFLOW_CONCURRENCY_RACE" { return .Some(.WorkflowConcurrencyRace) }
     if code == "VUE_ASYNC_RACE" { return .Some(.VueAsyncRace) }
     if code == "BICEP_STATE_HAZARD" { return .Some(.BicepStateHazard) }
+    if code == "STALE_ASYNC_RESPONSE" { return .Some(.StaleAsyncResponse) }
     .None
 }
 
@@ -67,6 +71,7 @@ pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
         .WorkflowConcurrencyRace => (.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x51a7000000000001u64),
         .VueAsyncRace => (.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64),
         .BicepStateHazard => (.BicepDeployBuggy, .BicepDeployFixed, 0x51a7000000000001u64),
+        .StaleAsyncResponse => (.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64),
     }
 }
 
@@ -80,7 +85,8 @@ pub fn HazardKind.severity(h: HazardKind) -> str {
         | .SqliteUnsafeTx
         | .WorkflowConcurrencyRace
         | .VueAsyncRace
-        | .BicepStateHazard => "HIGH",
+        | .BicepStateHazard
+        | .StaleAsyncResponse => "HIGH",
     }
 }
 
@@ -95,6 +101,7 @@ pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
         .WorkflowConcurrencyRace => 6u64,
         .VueAsyncRace => 7u64,
         .BicepStateHazard => 8u64,
+        .StaleAsyncResponse => 9u64,
     }
 }
 
@@ -109,6 +116,7 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .WorkflowConcurrencyRace => "GitHub Actions deploy/infra/migration workflow missing concurrency lock group or setting cancel-in-progress: true (vulnerable to colliding/torn deploys)",
         .VueAsyncRace => "Vue async watch/watchEffect fetch without AbortController/sequence fencing or unguarded double-submit async mutation",
         .BicepStateHazard => "Azure Bicep catastrophic state-loss or idempotency hazard (Complete mode wipe, disabled/missing soft-delete/purge-protection/backup, or non-idempotent deploymentScript)",
+        .StaleAsyncResponse => "Async watch/watchEffect/useEffect or reactive loader awaits an async call and overwrites shared/reactive state without an AbortController, cleanup hook, request sequence ID, or cancelled/stale guard",
     }
 }
 
@@ -123,6 +131,7 @@ pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: 
         .WorkflowConcurrencyRace => "In ${file}:${line} (${func}), add a `concurrency:` block with an environment-scoped `group:` and set `cancel-in-progress: false` so deploy/infra/migration runs serialize cleanly without aborting mid-apply.",
         .VueAsyncRace => "In ${file}:${line} (${func}), cancel stale fetches with `AbortController` + `onCleanup(() => controller.abort())` (or fence commits with a monotonic `requestId`), and guard async submit handlers with `if (isSubmitting.value) return`.",
         .BicepStateHazard => "In ${file}:${line} (${func}), use `mode: 'Incremental'`, enable soft-delete/purge-protection/backup durability policies on stateful Azure resources, and guard `deploymentScripts` with deterministic `forceUpdateTag`, `cleanupPreference: 'OnSuccess'`, and idempotent script logic.",
+        .StaleAsyncResponse => "In ${file}:${line} (${func}), cancel stale requests with `AbortController` + cleanup (`onCleanup`/`onWatcherCleanup`/`return () => controller.abort()`), or fence state writes after `await` with a monotonic sequence counter (`const id = ++reqSeq; if (id !== reqSeq) return`) or a `cancelled` flag.",
     }
 }
 
@@ -474,7 +483,7 @@ priv fn is_gh_workflow_rel(rel_path: str) -> bool {
 priv fn detect_lang(name: str) -> Option<SourceLang> {
     if name.ends_with(".py") { return .Some(.Python) }
     if name.ends_with(".d.ts") { return .None }
-    if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".js") { return .Some(.JsTs) }
+    if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".js") || name.ends_with(".jsx") { return .Some(.JsTs) }
     if name.ends_with(".blood") { return .Some(.Blood) }
     if name.ends_with(".go") { return .Some(.Go) }
     if name.ends_with(".rs") { return .Some(.Rust) }
@@ -3513,32 +3522,6 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
     (out, found_script)
 }
 
-priv fn vue_block_has_watch_race_guard(block_lower: str) -> bool {
-    has_any_marker(block_lower, [
-        "abortcontroller",
-        ".abort(",
-        "signal",
-        "oncleanup",
-        "oninvalidate",
-        "requestid",
-        "reqid",
-        "fetchid",
-        "currentseq",
-        "latestseq",
-        "seq",
-        "nonce",
-        "cancelled",
-        "canceled",
-        "isstale",
-        "stale",
-        "isactive",
-        "generation",
-        "callid",
-        "runid",
-        "token",
-    ])
-}
-
 priv fn vue_is_submit_handler_name(fn_lower: str) -> bool {
     has_any_marker(fn_lower, [
         "submit",
@@ -3619,79 +3602,8 @@ priv fn vue_has_inflight_submit_guard(lines: Vec<SourceLine>, body_lower: str) -
 }
 
 priv fn analyze_vue_async_races(rel_file: str, masked_script: str, blocks: Vec<FnBlock>, mut out: Vec<RawFinding>) {
-    // Collect comment-stripped lines with exact 1-based `.vue` line numbers.
-    let slines = Vec.new<SourceLine>()
-    let in_block_comment = false
-    let line_no: u64 = 0u64
-    for raw_ln in masked_script.lines() {
-        line_no = line_no + 1u64
-        let no_blk = strip_block_comments_line(raw_ln, mut in_block_comment)
-        let code = strip_line_comment(no_blk, .JsTs).trim()
-        if !code.is_empty() {
-            slines.push(SourceLine {
-                line_no,
-                indent: indent_width(raw_ln),
-                code,
-                raw: raw_ln.trim(),
-            })
-        }
-    }
-
-    // 1. Async watch(...) / watchEffect(...) fetch race without AbortController / sequence fencing.
-    let n = slines.len()
-    let i: u64 = 0u64
-    while i < n {
-        let ln = slines[i]
-        let stripped = strip_string_literals(ln.code)
-        let is_watch_start = (stripped.contains("watch(") || stripped.contains("watchEffect("))
-            && !stripped.contains("watchDebounced(")
-            && !stripped.contains("watchThrottled(")
-        if is_watch_start {
-            let depth: i64 = 0i64
-            let body = ""
-            let j = i
-            while j < n && j < i + 60u64 {
-                let c = slines[j].code
-                body.push(c)
-                body.push("\n")
-                depth = depth + count_parens_outside_strings(c)
-                if depth <= 0i64 && j >= i {
-                    break
-                }
-                j = j + 1u64
-            }
-            let body_low = to_ascii_lower(body)
-            let is_async_cb = body_low.contains("async (") || body_low.contains("async(") || body_low.contains("async function")
-            let has_fetch = has_any_marker(body_low, [
-                "await fetch(",
-                "await $$fetch(",
-                "await axios",
-                "await usefetch(",
-                "await api.",
-                "await client.",
-                "await load",
-                "await get",
-            ])
-            let mutates_reactive = body_low.contains(".value =")
-                || body_low.contains(".value=")
-                || body_low.contains(".value.push(")
-                || body_low.contains(".value.splice(")
-                || body_low.contains("object.assign(")
-            if is_async_cb && has_fetch && mutates_reactive && !vue_block_has_watch_race_guard(body_low) {
-                out.push(RawFinding {
-                    kind: .VueAsyncRace,
-                    file: rel_file.clone(),
-                    line: ln.line_no,
-                    function: "watch",
-                    detail: "Async Vue watch/watchEffect fetches and mutates reactive state without AbortController, onCleanup, or sequence-token fencing (stale response can overwrite newer state)",
-                    snippet: redact_secret_snippet(ln.raw),
-                })
-            }
-            i = j + 1u64
-            continue
-        }
-        i = i + 1u64
-    }
+    // 1. High-precision async watch/watchEffect + reactive loader/handler stale-response checks.
+    analyze_web_async_races(rel_file, .Vue, masked_script, mut out)
 
     // 2. Unguarded double-submit async mutation handlers.
     for blk in blocks {
@@ -3979,7 +3891,16 @@ priv fn analyze_source_file(
         .GhWorkflow => analyze_gh_workflow(rel_file, raw_text, mut raw_findings),
         .Vue => analyze_vue_file(rel_file, raw_text, mut raw_findings),
         .Bicep => analyze_bicep_file(rel_file, raw_text, mut raw_findings),
-        .Python | .JsTs | .Blood | .Go | .Rust => {
+        .JsTs => {
+            if jsts_might_have_fs_hazard(raw_text) || text_might_have_sqlite(raw_text) {
+                let blocks = extract_fn_blocks(raw_text, lang)
+                analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
+            }
+            if web_might_have_async_race(raw_text) {
+                analyze_web_async_races(rel_file, .JsTs, raw_text, mut raw_findings)
+            }
+        },
+        .Python | .Blood | .Go | .Rust => {
             let blocks = extract_fn_blocks(raw_text, lang)
             analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
         },
@@ -4131,6 +4052,7 @@ priv fn finalize_scan_report(
     let c_workflow: u64 = 0u64
     let c_vue: u64 = 0u64
     let c_bicep: u64 = 0u64
+    let c_stale_async: u64 = 0u64
     let by_severity: Vec<u64> = [0, 0, 0, 0]
     for rf in raw_findings {
         by_severity[severity_level_rank(raw_finding_severity(rf))] += 1
@@ -4144,6 +4066,7 @@ priv fn finalize_scan_report(
             .WorkflowConcurrencyRace => { c_workflow = c_workflow + 1u64 },
             .VueAsyncRace => { c_vue = c_vue + 1u64 },
             .BicepStateHazard => { c_bicep = c_bicep + 1u64 },
+            .StaleAsyncResponse => { c_stale_async = c_stale_async + 1u64 },
         }
     }
 
@@ -4154,7 +4077,7 @@ priv fn finalize_scan_report(
         max_findings
     }
 
-    // Cache at most one shrunk proof template per HazardKind (9 total) to keep `--prove` <1 ms even on mega-repos.
+    // Cache at most one shrunk proof template per HazardKind (10 total) to keep `--prove` <1 ms even on mega-repos.
     let cache_lease: Option<HazardProof> = .None
     let cache_non_atomic: Option<HazardProof> = .None
     let cache_rmw: Option<HazardProof> = .None
@@ -4164,6 +4087,7 @@ priv fn finalize_scan_report(
     let cache_workflow: Option<HazardProof> = .None
     let cache_vue: Option<HazardProof> = .None
     let cache_bicep: Option<HazardProof> = .None
+    let cache_stale_async: Option<HazardProof> = .None
 
     let findings = Vec.with_capacity<ScanFinding>(cap)
     for idx in 0..cap {
@@ -4233,6 +4157,13 @@ priv fn finalize_scan_report(
                         p
                     }
                 },
+                .StaleAsyncResponse => {
+                    if cache_stale_async is .Some(p) { p } else {
+                        let p = prove_hazard_template(.StaleAsyncResponse)
+                        cache_stale_async = .Some(p.clone())
+                        p
+                    }
+                },
             }
             .Some(instantiate_hazard_proof(tpl, rf))
         } else {
@@ -4261,6 +4192,7 @@ priv fn finalize_scan_report(
         HazardClassCount { hazard: HazardKind.WorkflowConcurrencyRace.code(), count: c_workflow },
         HazardClassCount { hazard: HazardKind.VueAsyncRace.code(), count: c_vue },
         HazardClassCount { hazard: HazardKind.BicepStateHazard.code(), count: c_bicep },
+        HazardClassCount { hazard: HazardKind.StaleAsyncResponse.code(), count: c_stale_async },
     ]
 
     ScanReport {
@@ -4671,7 +4603,13 @@ pub fn verify_hardened_file_contract(
     }
     let eff_lang = if lang == .Vue { SourceLang.JsTs } else { lang }
     let blocks = extract_fn_blocks(eff_text, eff_lang)
-    let found_fn = target_fn == "<module>" || target_fn == "watch" || target_fn.is_empty()
+    let found_fn = target_fn == "<module>"
+        || target_fn == "watch"
+        || target_fn == "watchEffect"
+        || target_fn == "useEffect"
+        || target_fn == "useLayoutEffect"
+        || target_fn.is_empty()
+        || (kind == .StaleAsyncResponse && eff_text.contains(target_fn))
     for blk in blocks {
         if blk.name == target_fn {
             found_fn = true
@@ -4685,6 +4623,7 @@ pub fn verify_hardened_file_contract(
 
     let scope_indices = collect_target_scope_indices(blocks, target_fn)
     let scope_code = ""
+    let scope_lines = Vec.new<SourceLine>()
     let scope_has_rename = false
     let scope_has_fsync_before_rename = false
     for si in scope_indices {
@@ -4699,6 +4638,7 @@ pub fn verify_hardened_file_contract(
         for ln in blk.lines {
             scope_code.push(ln.code)
             scope_code.push("\n")
+            scope_lines.push(ln.clone())
         }
     }
     let scope_lower = to_ascii_lower(scope_code)
@@ -4757,12 +4697,18 @@ pub fn verify_hardened_file_contract(
         },
         .WorkflowConcurrencyRace => (true, "verified workflow concurrency hardening with 0 remaining hazards"),
         .VueAsyncRace => {
-            let safe = vue_block_has_watch_race_guard(scope_lower)
+            let safe = web_block_has_stale_guard(scope_lines)
                 || has_any_marker(scope_lower, ["submitting", "loading", "saving", "pending", "inflight", "busy", "idempotency", "debounce", "throttle"])
             if !safe {
                 return (false, "post-fix '${rel_file}' (${target_fn}) still lacks AbortController/sequence-token or in-flight submit guard")
             }
             (true, "verified Vue async concurrency guard with 0 remaining hazards")
+        },
+        .StaleAsyncResponse => {
+            if !web_block_has_stale_guard(scope_lines) {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks AbortController/signal, cleanup hook, sequence counter, or cancelled/stale guard")
+            }
+            (true, "verified stale-async-response guard with 0 remaining hazards")
         },
         .BicepStateHazard => (true, "verified Bicep state/durability hardening with 0 remaining hazards"),
     }
@@ -4800,13 +4746,30 @@ priv fn is_minified_blob(text: str, line_count: u64) -> bool {
     false
 }
 
-/// Sound zero-allocation raw-text pre-filter: skips expensive block parsing for files that
-/// contain NONE of the filesystem/lock/lease/SQLite trigger keywords required by the 6 hazard classes.
-priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
+priv fn text_might_have_sqlite(text: str) -> bool {
     if text.contains("PRAGMA") || text.contains("pragma") || text.contains("Pragma") || text.contains("journal_mode") || text.contains("BEGIN") || text.contains("begin") {
         if text.contains("sqlite") || text.contains("SQLITE") || text.contains("SQLite") || text.contains("PRAGMA") || text.contains("pragma") || text.contains("journal_mode") {
             return true
         }
+    }
+    false
+}
+
+priv fn jsts_might_have_fs_hazard(text: str) -> bool {
+    text.contains("writeFile")
+        || text.contains("Bun.write(")
+        || text.contains("renameSync(")
+        || text.contains(".rename(")
+        || text.contains("existsSync(")
+        || text.contains("unlink")
+        || text.contains("fs.remove(")
+}
+
+/// Sound zero-allocation raw-text pre-filter: skips expensive block parsing for files that
+/// contain NONE of the filesystem/lock/lease/SQLite/web-async trigger keywords.
+priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
+    if text_might_have_sqlite(text) {
+        return true
     }
     match lang {
         .Python => {
@@ -4825,13 +4788,7 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
                 || text.contains("rmtree(")
         },
         .JsTs => {
-            text.contains("writeFile")
-                || text.contains("Bun.write(")
-                || text.contains("renameSync(")
-                || text.contains(".rename(")
-                || text.contains("existsSync(")
-                || text.contains("unlink")
-                || text.contains("fs.remove(")
+            jsts_might_have_fs_hazard(text) || web_might_have_async_race(text)
         },
         .Blood => {
             text.contains("write_direct(")

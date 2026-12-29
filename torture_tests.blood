@@ -126,3 +126,18 @@ test "torture_11_fixture_and_ephemeral_ci_noise_filter_in_unit_test" {
         assert rep.failed == 0u64
     }
 }
+
+test "torture_15_web_stale_async_response_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig {
+            only: "torture_15_web_stale_async_response",
+            fixed_chaos_runs: 1000u64,
+        })
+        if rep.status != "PASS" {
+            dbg(format_torture_text(rep))
+        }
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+        assert rep.failed == 0u64
+    }
+}
