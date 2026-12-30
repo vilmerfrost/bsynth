@@ -1,8 +1,17 @@
 # bsynth Status
 
-- **Version:** `1.7.0`
+- **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status** — `scan` and `pr-check` resolve the true Git root from subdirectories by default (`--subdir-only` to narrow with exact excluded counts and `partial_reason`), support repeatable `--files`, `--quiet`, `--nonzero-only`, `--strict`, sniff extensionless Python/shell shebang scripts (`config/bin/*`), emit canonical V01 `bsafe.coverage.ScopeCoverage` in JSON and beside `PASS`, classify baseline findings into `new` / `changed_function` / `pre_existing` (with enclosing function body + string-whitespace-preserving line fingerprints), expose `severity` + `confidence` + concrete `evidence`, strictly audit `# bsynth-ok` suppressions (rejecting empty/short reasons after stripping `expires:`/`until:` tags, duplicate expiry tags, expired dates, and `CRITICAL` suppressions), and detect `T1741` macOS/POSIX lock-file TOCTOU/exclusive-create/flock-unlink races (`LOCK_FILE_RACE`) with real `O_NOFOLLOW` fixes. The torture gate is `24/24`.
+- **Status** — Builds on `bsafe 0.4.0` and `btelemetry 0.4.0` for `bloodtools v0.7.0`. Adds 5 F58 regression-backed cross-stack detectors (`MULTI_TAB_IDENTITY_RACE`, `CANCELLED_STATE_COMMIT`, `NON_TERMINAL_SQL_UPDATE`, `FLAKY_TIMER_TEST`, `VACUOUS_ASSERTION`), 6 F60 Pure-Blood systems detectors (`BLOOD_PGID_CLEANUP`, `BLOOD_PIPE_DEADLOCK`, `BLOOD_SYMLINK_EXEC_ESCAPE`, `BLOOD_NON_ATOMIC_STATE_WRITE`, `BLOOD_LOOP_FSYNC`, `BLOOD_STALE_INDEX_AFTER_DROP`), V06 `bsafe.index` context awareness (zero stale misses on live dirty/staged/committed content), and V04 `--handle` redacted `bsafe.handle.HandleEnvelope` JSON receipts for `bprep` pipelines, while preserving Round-2 `L04` explicit subdirectory `--repo` scoping, V01 `ScopeCoverage`, content-based baselines, and `T1741` `LOCK_FILE_RACE`. The torture gate is `26/26`.
+
+### 1.8.0
+
+Built with Blood `0.0.28`, `bsafe` `0.4.0`, and `btelemetry` `0.4.0` for bloodtools `0.7.0`.
+
+- **V04 `--handle` & V06 `bsafe.index` (`index_handle.blood`):** `scan` and `pr-check` accept `--handle` to emit a single-line, SHA-256-tagged, secret-redacted, home-path-stripped `bsafe.handle.HandleEnvelope` JSON receipt verified by `bsafe.handle.decode_envelope`. When a `bsafe.index` snapshot/overlay is available under `.bsafe-index`, `.bsafe/index`, or `.git/bsafe-index`, `bsynth` enriches generic `<module>`/`<shell>`/`<sql>` finding symbol names and anchors handle `tree_hash` while always scanning live dirty/staged/committed content with zero stale misses.
+- **F58 regression-backed cross-stack detectors (`f58_detectors.blood`):** Added `MULTI_TAB_IDENTITY_RACE`, `CANCELLED_STATE_COMMIT`, `NON_TERMINAL_SQL_UPDATE` (including `.sql` files and embedded SQL), `FLAKY_TIMER_TEST`, and `VACUOUS_ASSERTION` with zero false positives on clean controls and full comment/string-literal immunity.
+- **F60 Pure-Blood systems detectors (`f60_blood.blood`):** Added `BLOOD_PGID_CLEANUP`, `BLOOD_PIPE_DEADLOCK`, `BLOOD_SYMLINK_EXEC_ESCAPE`, `BLOOD_NON_ATOMIC_STATE_WRITE`, `BLOOD_LOOP_FSYNC`, and `BLOOD_STALE_INDEX_AFTER_DROP` for `.blood` files with `0` hazards on `bsynth` itself.
+- **Torture suites #25–#26 (`torture_v180.blood`):** `26/26` PASS across macOS `arm64` and Linux `x86_64` (`cloud-machine`), `0` lint findings, `0` self-scan hazards, `< 1.0 s` cold scan verified.
 
 ### 1.7.0
 

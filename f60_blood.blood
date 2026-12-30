@@ -1,0 +1,640 @@
+namespace bsynth
+
+// F60: 6 Pure-Blood systems hazard detectors for `.blood` files (zero false positives on clean code,
+// strict comment & string-literal immunity):
+//   1. BLOOD_PGID_CLEANUP
+//   2. BLOOD_PIPE_DEADLOCK
+//   3. BLOOD_SYMLINK_EXEC_ESCAPE
+//   4. BLOOD_NON_ATOMIC_STATE_WRITE
+//   5. BLOOD_LOOP_FSYNC
+//   6. BLOOD_STALE_INDEX_AFTER_DROP
+
+/// Fast zero-allocation pre-filter for F60 Pure-Blood detectors.
+priv fn f60_blood_might_have_hazard(text: str) -> bool {
+    text.contains("Process.spawn")
+        || text.contains("spawn_io(")
+        || text.contains("spawn_stdin")
+        || text.contains(".fork(")
+        || text.contains("fork()")
+        || text.contains("posix_spawn")
+        || text.contains(".wait(")
+        || text.contains("waitpid(")
+        || text.contains("stdout")
+        || text.contains("canonicalize(")
+        || text.contains("realpath(")
+        || text.contains("Fs.resolve(")
+        || text.contains("Fs.write(")
+        || text.contains("Fs.write_durable(")
+        || text.contains("fsync(")
+        || text.contains("fdatasync(")
+        || text.contains("sync_all(")
+        || text.contains("sync_data(")
+        || text.contains("Fs.sync(")
+        || text.contains("Fs.sync_dir")
+        || text.contains("write_text(")
+        || text.contains(".remove(")
+        || text.contains(".swap_remove(")
+        || text.contains(".shift_remove(")
+        || text.contains(".pop(")
+}
+
+priv fn f60_is_test_block(rel_file: str, blk: FnBlock, body_low: str) -> bool {
+    if is_fixture_path(rel_file) { return true }
+    let nm = to_ascii_lower(blk.name)
+    if nm == "test" || nm.starts_with("test ") || nm.starts_with("test_") || nm.starts_with("torture_") {
+        return true
+    }
+    if has_any_marker(body_low, ["tempdir.with_prefix", "bsafe.fixture", "write_fixture_"]) {
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// 1. BLOOD_PGID_CLEANUP
+// ============================================================================
+
+priv fn f60_line_spawns_os_child(stripped: str) -> bool {
+    has_any_marker(stripped, [
+        "Process.spawn(",
+        "Process.spawn_os(",
+        "spawn_io(",
+        "spawn_stdin(",
+        "spawn_stdin_raw(",
+        "os.fork(",
+        "Libc.fork(",
+        "libc.fork(",
+        "posix_spawn(",
+        "fork_exec(",
+    ]) || (stripped.contains("fork()") && !stripped.contains("fork {"))
+}
+
+priv fn check_blood_pgid_cleanup(
+    rel_file: str,
+    blk: FnBlock,
+    file_low: str,
+    mut out: Vec<RawFinding>,
+) {
+    let body_low = ""
+    let spawn_line: Option<(u64, str)> = .None
+    for li in 0..blk.lines.len() {
+        let ln = blk.lines[li]
+        let stripped = strip_string_literals(ln.code)
+        let low = to_ascii_lower(stripped)
+        if li > 0u64 || blk.lines.len() == 1u64 {
+            body_low.push(low)
+            body_low.push("\n")
+        }
+        if spawn_line.is_none() && f60_line_spawns_os_child(stripped) {
+            spawn_line = .Some((ln.line_no, ln.raw.clone()))
+        }
+    }
+    let .Some((sline, sraw)) = spawn_line else { return }
+
+    let has_timeout_or_cancel = has_any_marker(body_low, [
+        "timeout", "deadline", "elapsed", "cancel", "aborted", "timed_out",
+        ".kill(", "kill(", "terminate", "sigterm", "sigkill", "signal.term", "signal.kill",
+    ]) || has_any_marker(to_ascii_lower(blk.lines[0].code), ["timeout", "deadline", "cancel"])
+    if !has_timeout_or_cancel { return }
+
+    let has_pgid_reap = has_any_marker(body_low, [
+        "killpg", "kill(-", "kill( -", "kill_pg", "kill_group", "kill_process_group",
+        "reap_group", "reap_pgid", "setpgid", "setsid", "process_group",
+        "child.kill_group",
+    ]) || has_any_marker(file_low, ["killpg(", "kill_process_group(", "reap_pgid(", "setpgid("])
+    if has_pgid_reap { return }
+
+    out.push(RawFinding {
+        kind: .BloodPgidCleanup,
+        severity: "HIGH",
+        confidence: "high",
+        file: rel_file.clone(),
+        line: sline,
+        function: blk.name.clone(),
+        detail: "Spawns OS child process in `${blk.name}` with timeout/cancellation handling without process-group reaping (`setpgid` + `killpg` / negative PID kill) — grandchildren can survive and leak",
+        snippet: redact_secret_snippet(sraw),
+        evidence_target: blk.name.clone(),
+        evidence_exception: "child spawn + timeout/cancel without setpgid/killpg process-group reaping",
+    })
+}
+
+// ============================================================================
+// 2. BLOOD_PIPE_DEADLOCK
+// ============================================================================
+
+priv fn f60_line_reads_stdout(stripped_low: str) -> bool {
+    if !stripped_low.contains("stdout") { return false }
+    has_any_marker(stripped_low, [
+        "read_all(", "read_to_end(", "read_to_string(", "read_some(",
+        "read_stdout(", "stdout.read", "read_pipe(", "read_fd(", "fs.read(",
+    ])
+}
+
+priv fn f60_line_reads_stderr(stripped_low: str) -> bool {
+    if !stripped_low.contains("stderr") { return false }
+    has_any_marker(stripped_low, [
+        "read_all(", "read_to_end(", "read_to_string(", "read_some(",
+        "read_stderr(", "stderr.read", "read_pipe(", "read_fd(", "fs.read(",
+    ])
+}
+
+priv fn f60_line_reads_any_child_pipe(stripped_low: str) -> bool {
+    f60_line_reads_stdout(stripped_low)
+        || f60_line_reads_stderr(stripped_low)
+        || (stripped_low.contains("pipe") && has_any_marker(stripped_low, ["read_all(", "read_to_end(", "read_to_string(", "read_some("]))
+}
+
+priv fn f60_line_waits_child(stripped_low: str) -> bool {
+    has_any_marker(stripped_low, [
+        "child.wait(", "proc.wait(", "process.wait(", "waitpid(", ".wait_status(",
+    ])
+}
+
+priv fn check_blood_pipe_deadlock(
+    rel_file: str,
+    blk: FnBlock,
+    mut out: Vec<RawFinding>,
+) {
+    let body_low = ""
+    for ln in blk.lines {
+        body_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+        body_low.push("\n")
+    }
+    let has_concurrent_drain = has_any_marker(body_low, [
+        "scope {", "fork {", "poll(", "select(", "epoll", "kqueue",
+        "nonblock", "spawn_io(", "tempfile", "merge_stderr", "redirect",
+    ])
+
+    // Case A: Reading stdout/stderr pipe synchronously AFTER `child.wait()` / `waitpid()`.
+    let saw_wait_line: u64 = 0u64
+    let saw_stdout_read_line: u64 = 0u64
+
+    for ln in blk.lines {
+        let stripped = strip_string_literals(ln.code)
+        let low = to_ascii_lower(stripped)
+        if f60_line_waits_child(low) {
+            saw_wait_line = ln.line_no
+            continue
+        }
+        if saw_wait_line > 0u64 && f60_line_reads_any_child_pipe(low) {
+            out.push(RawFinding {
+                kind: .BloodPipeDeadlock,
+                severity: "HIGH",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: blk.name.clone(),
+                detail: "Reads child stdout/stderr pipe synchronously AFTER `wait()` (line ${saw_wait_line}) in `${blk.name}` — child deadlocks once its 64 KiB OS pipe buffer fills",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: "pipe read after wait()",
+                evidence_exception: "child blocks writing >64 KiB while parent blocks in wait()",
+            })
+            return
+        }
+        if !has_concurrent_drain {
+            if f60_line_reads_stdout(low) && saw_stdout_read_line == 0u64 {
+                saw_stdout_read_line = ln.line_no
+            } else if saw_stdout_read_line > 0u64 && f60_line_reads_stderr(low) {
+                out.push(RawFinding {
+                    kind: .BloodPipeDeadlock,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: "Drains child stdout (line ${saw_stdout_read_line}) and stderr sequentially in `${blk.name}` without concurrent drain (`scope { fork { ... } }`, `poll`, or temp file) — deadlocks if stderr fills 64 KiB first",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: "sequential stdout -> stderr drain",
+                    evidence_exception: "unbounded stderr fills 64 KiB pipe buffer while parent blocks draining stdout",
+                })
+                return
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. BLOOD_SYMLINK_EXEC_ESCAPE
+// ============================================================================
+
+priv fn f60_is_python_venv_expr(ctx_low: str) -> bool {
+    has_any_marker(ctx_low, [
+        "python", "venv", "virtualenv", "interp", "py_bin", "py_exe", "py_path",
+        "pytest", "btest_python", "sys_executable", "venv_bin", "bin/py",
+    ])
+}
+
+priv fn check_blood_symlink_exec_escape(
+    rel_file: str,
+    blk: FnBlock,
+    mut out: Vec<RawFinding>,
+) {
+    let fn_low = to_ascii_lower(blk.name)
+    let fn_is_py_ctx = f60_is_python_venv_expr(fn_low)
+
+    for ln in blk.lines {
+        let stripped = strip_string_literals(ln.code)
+        for call in ["canonicalize(", "realpath(", "Fs.resolve(", "resolve_path("] {
+            if find_substr(stripped, call) is .Some(_) {
+                if find_substr(ln.code, call) is .Some(pos) {
+                    let arg = extract_first_arg_expr(ln.code, pos + call.len() - 1u64)
+                    let arg_low = to_ascii_lower(arg)
+                    let line_low = to_ascii_lower(ln.code)
+                    if f60_is_python_venv_expr(arg_low)
+                        || (fn_is_py_ctx && has_any_marker(line_low, ["bin", "exe", "path", "cmd", "python", "venv", "interp"]))
+                    {
+                        let target = if arg.is_empty() { call.clone() } else { redact_secret_snippet(arg) }
+                        out.push(RawFinding {
+                            kind: .BloodSymlinkExecEscape,
+                            severity: "HIGH",
+                            confidence: "high",
+                            file: rel_file.clone(),
+                            line: ln.line_no,
+                            function: blk.name.clone(),
+                            detail: "Calls `${call}...)` on Python/venv interpreter path '${target}' in `${blk.name}` — resolving `.venv/bin/python` symlink escapes the virtualenv into the system Python",
+                            snippet: redact_secret_snippet(ln.raw),
+                            evidence_target: target,
+                            evidence_exception: "canonicalize/realpath follows .venv/bin/python symlink out of the virtualenv",
+                        })
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. BLOOD_NON_ATOMIC_STATE_WRITE
+// ============================================================================
+
+priv fn f60_is_persistent_state_target(ctx_low: str) -> bool {
+    let cleaned = ctx_low.replace("clock", "").replace("block", "")
+    has_any_marker(cleaned, [
+        "state", "lock", "lease", "index", "config", "cfg_", "_cfg", "registry",
+        "ledger", "checkpoint", "manifest", "receipt", "session", "store",
+        "snapshot", "overlay", "settings", "policy", "journal", "queue",
+        "cursor", "meta", ".json", ".toml", ".bidx", ".lock", ".state",
+        ".cfg", ".ini", ".yaml", ".yml", ".db",
+    ])
+}
+
+priv fn check_blood_non_atomic_state_write(
+    rel_file: str,
+    blk: FnBlock,
+    mut out: Vec<RawFinding>,
+) {
+    let body_low = ""
+    for ln in blk.lines {
+        body_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+        body_low.push("\n")
+    }
+    if f60_is_test_block(rel_file, blk, body_low) { return }
+    // Safe atomic replacement patterns in the same function.
+    if has_any_marker(body_low, [
+        "fs.rename(", "rename_os(", "write_atomic(", "write_durable(", "save_atomic(", "atomicfile",
+    ]) {
+        return
+    }
+
+    let fn_low = to_ascii_lower(blk.name)
+    for ln in blk.lines {
+        let stripped = strip_string_literals(ln.code)
+        if find_substr(stripped, "Fs.write(") is .Some(_) {
+            if find_substr(ln.code, "Fs.write(") is .Some(pos) {
+                let arg = extract_first_arg_expr(ln.code, pos + 8u64)
+                let arg_low = to_ascii_lower(arg)
+                if arg_low.contains(".tmp") || arg_low.contains("tmp_") || arg_low.contains("temp_") {
+                    continue
+                }
+                if f60_is_persistent_state_target(arg_low) || f60_is_persistent_state_target(fn_low) {
+                    let target = if arg.is_empty() { "state_path" } else { redact_secret_snippet(arg) }
+                    out.push(RawFinding {
+                        kind: .BloodNonAtomicStateWrite,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: "Direct `Fs.write` to persistent state/lock/index/config target '${target}' in `${blk.name}` without explicit temp-file + `Fs.rename` or `Fs.write_atomic`/`Fs.write_durable`",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: target,
+                        evidence_temp: "explicit temp+rename or write_atomic/write_durable missing",
+                        evidence_exception: "direct Fs.write to persistent state file without explicit atomic temp-file + rename",
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. BLOOD_LOOP_FSYNC
+// ============================================================================
+
+priv fn f60_line_opens_loop(stripped: str) -> bool {
+    let trimmed = stripped.trim()
+    if trimmed.starts_with("for ") || trimmed.starts_with("while ") { return true }
+    if trimmed.contains(" for ") && trimmed.contains(" in ") && trimmed.contains("{") { return true }
+    if trimmed.contains(" while ") && trimmed.contains("{") { return true }
+    false
+}
+
+priv fn f60_has_call_boundary(stripped: str, call: str) -> bool {
+    let clen = call.len()
+    let slen = stripped.len()
+    if clen == 0u64 || clen > slen { return false }
+    let pos: u64 = 0u64
+    while pos + clen <= slen {
+        let .Some(off) = find_substr(stripped[pos..slen], call) else { return false }
+        let at = pos + off
+        if at == 0u64 || !is_ident_byte(stripped.byte(at - 1u64)) {
+            return true
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn f60_line_fsyncs(stripped: str, is_fixture_fn: bool) -> Option<str> {
+    for call in ["fsync(", "fdatasync(", "sync_all(", "sync_data(", "Fs.sync(", "Fs.sync_dir(", "Fs.sync_dir_os(", "Fs.write(", "Fs.write_durable("] {
+        if f60_has_call_boundary(stripped, call) {
+            return .Some(call[0..(call.len() - 1u64)].clone())
+        }
+    }
+    if !is_fixture_fn && f60_has_call_boundary(stripped, "std.sys.write_text(") {
+        return .Some("std.sys.write_text")
+    }
+    .None
+}
+
+priv fn check_blood_loop_fsync(
+    rel_file: str,
+    blk: FnBlock,
+    mut out: Vec<RawFinding>,
+) {
+    let body_low = ""
+    for ln in blk.lines {
+        body_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+        body_low.push("\n")
+    }
+    // Skip pure in-memory CrashFs simulation models (`CrashFs.fsync(...)`).
+    if body_low.contains("crashfs") { return }
+    let is_fixture_fn = f60_is_test_block(rel_file, blk, body_low)
+
+    let brace_depth: i64 = 0i64
+    let loop_stack = Vec.new<i64>()
+    let n = blk.lines.len()
+
+    for idx in 0..n {
+        let ln = blk.lines[idx]
+        let stripped = strip_string_literals(ln.code)
+        let (delta, saw_open) = count_braces_outside_strings(ln.code)
+        let opens_loop = f60_line_opens_loop(stripped)
+
+        if opens_loop && saw_open {
+            loop_stack.push(brace_depth)
+        }
+        let in_loop = !loop_stack.is_empty()
+
+        if in_loop {
+            if f60_line_fsyncs(stripped, is_fixture_fn) is .Some(call_name) {
+                // Allow single-shot retry loops where the write immediately breaks/returns on success.
+                let is_retry_break = (idx + 1u64 < n && (blk.lines[idx + 1u64].code.trim() == "break" || blk.lines[idx + 1u64].code.trim().starts_with("return")))
+                    || stripped.contains("; break") || stripped.contains("; return")
+                if !is_retry_break {
+                    out.push(RawFinding {
+                        kind: .BloodLoopFsync,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: "Calls fsync-bearing `${call_name}()` inside a loop in `${blk.name}` — causes O(N) disk flushes instead of batching or using non-fsync buffered/atomic writes",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: call_name,
+                        evidence_exception: "per-item fsync inside loop degrades throughput by orders of magnitude",
+                    })
+                    return
+                }
+            }
+        }
+
+        brace_depth = brace_depth + delta
+        while !loop_stack.is_empty() && brace_depth <= loop_stack[loop_stack.len() - 1u64] {
+            loop_stack.truncate(loop_stack.len() - 1u64)
+        }
+    }
+}
+
+// ============================================================================
+// 6. BLOOD_STALE_INDEX_AFTER_DROP
+// ============================================================================
+
+priv fn f60_extract_loop_index_var(stripped: str) -> Option<(str, str)> {
+    let trimmed = stripped.trim()
+    // `for i in 0..items.len()` or `for idx in 0u64..n`
+    if trimmed.starts_with("for ") {
+        let rest = trimmed[4..trimmed.len()].trim()
+        if find_substr(rest, " in ") is .Some(in_pos) {
+            let ivar = rest[0..in_pos].trim()
+            let after_in = rest[(in_pos + 4u64)..rest.len()]
+            if !ivar.is_empty() && ivar != "_" && after_in.contains("..") {
+                let col = if find_substr(after_in, ".len()") is .Some(lp) {
+                    extract_ident_before(after_in, lp)
+                } else {
+                    ""
+                }
+                return .Some((ivar, col))
+            }
+        }
+    }
+    // `while i < items.len()`
+    if trimmed.starts_with("while ") {
+        let rest = trimmed[6..trimmed.len()].trim()
+        if find_substr(rest, "<") is .Some(lt) && !rest.contains("> 0") {
+            let ivar = rest[0..lt].trim()
+            let rhs = rest[(lt + 1u64)..rest.len()]
+            if !ivar.is_empty() && !ivar.contains(" ") {
+                let col = if find_substr(rhs, ".len()") is .Some(lp) {
+                    extract_ident_before(rhs, lp)
+                } else {
+                    ""
+                }
+                return .Some((ivar, col))
+            }
+        }
+    }
+    .None
+}
+
+priv fn f60_find_collection_drop(stripped: str) -> Option<(str, str)> {
+    for meth in [".swap_remove(", ".shift_remove(", ".remove(", ".pop("] {
+        if find_substr(stripped, meth) is .Some(pos) {
+            let recv = extract_ident_before(stripped, pos)
+            if !recv.is_empty() && !recv.ends_with("Fs") && recv != "std.sys.Fs" && recv != "os" {
+                let mname = meth[1..(meth.len() - 1u64)].clone()
+                return .Some((recv, mname))
+            }
+        }
+    }
+    .None
+}
+
+priv fn f60_extract_let_binding(stripped: str) -> Option<str> {
+    let trimmed = stripped.trim()
+    if !trimmed.starts_with("let ") { return .None }
+    let rest = trimmed[4..trimmed.len()].trim()
+    let end: u64 = 0u64
+    while end < rest.len() && is_ident_byte(rest.byte(end)) { end += 1u64 }
+    if end == 0u64 { return .None }
+    let name = rest[0..end].clone()
+    if name == "_" { return .None }
+    .Some(name)
+}
+
+priv fn check_blood_stale_index_after_drop(
+    rel_file: str,
+    blk: FnBlock,
+    mut out: Vec<RawFinding>,
+) {
+    let n = blk.lines.len()
+    let brace_depth: i64 = 0i64
+    // Active forward-index loops: `(depth_before, idx_var, col_hint, start_line_idx)`
+    let fwd_loops = Vec.new<(i64, str, str, u64)>()
+
+    // Case A: Mutating/removing elements from a collection during forward-index iteration.
+    for idx in 0..n {
+        let ln = blk.lines[idx]
+        let stripped = strip_string_literals(ln.code)
+        let (delta, saw_open) = count_braces_outside_strings(ln.code)
+
+        if saw_open {
+            if f60_extract_loop_index_var(stripped) is .Some((ivar, col_hint)) {
+                fwd_loops.push((brace_depth, ivar, col_hint, idx))
+            }
+        }
+
+        if !fwd_loops.is_empty() {
+            let (_, ivar, col_hint, loop_start) = fwd_loops[fwd_loops.len() - 1u64]
+            if f60_find_collection_drop(stripped) is .Some((recv, meth)) {
+                if meth != "pop" {
+                    let loop_body = ""
+                    let j = loop_start
+                    while j < n && j < loop_start + 60u64 {
+                        loop_body.push(strip_string_literals(blk.lines[j].code))
+                        loop_body.push("\n")
+                        j += 1u64
+                    }
+                    let indexed_in_loop = (!col_hint.is_empty() && recv == col_hint)
+                        || loop_body.contains("${recv}[")
+                        || meth == "swap_remove"
+                    let adjusts_idx = loop_body.contains("${ivar} -= 1")
+                        || loop_body.contains("${ivar} = ${ivar} - 1")
+                        || (loop_body.contains("else {") && loop_body.contains("${ivar} += 1"))
+                        || loop_body.contains("break")
+                    if indexed_in_loop && !adjusts_idx {
+                        out.push(RawFinding {
+                            kind: .BloodStaleIndexAfterDrop,
+                            severity: "HIGH",
+                            confidence: "high",
+                            file: rel_file.clone(),
+                            line: ln.line_no,
+                            function: blk.name.clone(),
+                            detail: "Mutates collection `${recv}.${meth}(...)` during forward-index loop over `${ivar}` in `${blk.name}` — shifts indices, skips elements, or traps out-of-bounds",
+                            snippet: redact_secret_snippet(ln.raw),
+                            evidence_target: "${recv}.${meth}",
+                            evidence_exception: "collection drop shifts remaining indices during forward-index iteration",
+                        })
+                        return
+                    }
+                }
+            }
+        }
+
+        brace_depth = brace_depth + delta
+        while !fwd_loops.is_empty() && brace_depth <= fwd_loops[fwd_loops.len() - 1u64].0 {
+            fwd_loops.truncate(fwd_loops.len() - 1u64)
+        }
+    }
+
+    // Case B: Holding a cached index variable across `remove`/`swap_remove`/`pop`, then indexing `col[cached_idx]`.
+    let cached_indices = Vec.new<str>()
+    let dropped_cols = Vec.new<(str, u64)>()
+    for idx in 0..n {
+        let ln = blk.lines[idx]
+        let stripped = strip_string_literals(ln.code)
+
+        if f60_find_collection_drop(stripped) is .Some((recv, _)) {
+            if !cached_indices.is_empty() {
+                dropped_cols.push((recv, ln.line_no))
+            }
+            continue
+        }
+
+        if f60_extract_let_binding(stripped) is .Some(var_name) {
+            let vlow = to_ascii_lower(var_name)
+            if vlow == "idx" || vlow == "pos" || vlow == "slot" || vlow.ends_with("_idx")
+                || vlow.ends_with("_index") || vlow.ends_with("_pos") || vlow.starts_with("saved_")
+                || vlow.starts_with("cached_") || vlow.starts_with("target_idx")
+            {
+                if !cached_indices.contains(var_name) {
+                    cached_indices.push(var_name)
+                }
+            }
+        }
+
+        // After a drop on `col`, check if `col[cached_idx]` is indexed without a bounds check.
+        if !dropped_cols.is_empty() {
+            for (col, drop_line) in dropped_cols {
+                for cname in cached_indices {
+                    if stripped.contains("${col}[${cname}]") {
+                        let guarded = stripped.contains("${cname} < ${col}.len()")
+                            || (idx > 0u64 && strip_string_literals(blk.lines[idx - 1u64].code).contains("${cname} < ${col}.len()"))
+                        if !guarded {
+                            out.push(RawFinding {
+                                kind: .BloodStaleIndexAfterDrop,
+                                severity: "HIGH",
+                                confidence: "high",
+                                file: rel_file.clone(),
+                                line: ln.line_no,
+                                function: blk.name.clone(),
+                                detail: "Uses cached index `${cname}` into `${col}` after drop on line ${drop_line} in `${blk.name}` — index may refer to a shifted element or trap out-of-bounds",
+                                snippet: redact_secret_snippet(ln.raw),
+                                evidence_target: "${col}[${cname}]",
+                                evidence_exception: "cached index reused after remove/swap_remove/pop without re-lookup or bounds check",
+                            })
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Entrypoint running all 6 F60 Pure-Blood systems detectors on a `.blood` file.
+priv fn analyze_blood_systems_hazards(
+    rel_file: str,
+    raw_text: str,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    if !f60_blood_might_have_hazard(raw_text) { return }
+    let file_low = to_ascii_lower(raw_text)
+    for blk in blocks {
+        let before = out.len()
+        check_blood_pgid_cleanup(rel_file, blk, file_low, mut out)
+        check_blood_pipe_deadlock(rel_file, blk, mut out)
+        check_blood_symlink_exec_escape(rel_file, blk, mut out)
+        check_blood_non_atomic_state_write(rel_file, blk, mut out)
+        check_blood_loop_fsync(rel_file, blk, mut out)
+        check_blood_stale_index_after_drop(rel_file, blk, mut out)
+        if out.len() > before {
+            let fn_hash = compute_fn_context_hash(blk)
+            for ri in before..out.len() {
+                out[ri].fn_body_hash = fn_hash.clone()
+            }
+        }
+    }
+}

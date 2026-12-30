@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bsynth" height="56">
 </picture>
 
-bsynth finds crash, race, macOS/POSIX lock-file TOCTOU, SQLite durability, deploy-workflow, async UI / stale-response, and Bicep state-loss bugs in locks, handoffs, queues, infrastructure, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`/`.mts`/`.cts`/`.vue`/`.bicep`/`.github/workflows/*.yml`/`.go`/`.rs`/`.blood`/`.sh` plus extensionless Python & shell shebang scripts like `config/bin/*`) in sub-second time with SARIF 2.1.0 + shrunk proofs + V01 `ScopeCoverage`, checks PR diffs from the Git root against a selected Git base, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
+bsynth finds crash, race, macOS/POSIX lock-file TOCTOU, SQLite durability, deploy-workflow, async UI / stale-response, cross-stack multi-tab/cancelled-commit/non-terminal-SQL/test-hygiene, Pure-Blood systems, and Bicep state-loss bugs in locks, handoffs, queues, infrastructure, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`/`.mts`/`.cts`/`.vue`/`.sql`/`.bicep`/`.github/workflows/*.yml`/`.go`/`.rs`/`.blood`/`.sh` plus extensionless Python & shell shebang scripts like `config/bin/*`) in sub-second time with SARIF 2.1.0 + shrunk proofs + V01 `ScopeCoverage` + V04 `--handle` redacted `bsafe.handle.HandleEnvelope` receipts + V06 `bsafe.index` context awareness, checks PR diffs from the Git root against a selected Git base, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
 
 ## From failing run to proof
 
@@ -31,7 +31,7 @@ Worker 2's lease runs out, worker 0 takes the lock, and worker 2 writes anyway.
 
 ## Mega-OSS stress benchmark (`bsynth scan --prove --json`)
 
-Read-only parallel scanning (`PoolTasks`) across 11 hazard classes (`LEASE_WITHOUT_FENCING`, `LOCK_FILE_RACE`, `NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `TOCTOU_CHECK_THEN_ACT`, `SQLITE_UNSAFE_TX`, `WORKFLOW_CONCURRENCY_RACE`, `VUE_ASYNC_RACE`, `STALE_ASYNC_RESPONSE`, `BICEP_STATE_HAZARD`) and 9 ecosystems (Python, TypeScript/JS/JSX, Vue SFC, GitHub Actions, Azure Bicep, Go, Rust, Blood, POSIX Shell + extensionless shebangs) with shrunk `<= 4`-step `CrashFs`/`DetClock` proofs attached (plus GitHub Code Scanning `--sarif` 2.1.0 output):
+Read-only parallel scanning (`PoolTasks`) across 22 hazard classes (11 core polyglot classes: `LEASE_WITHOUT_FENCING`, `LOCK_FILE_RACE`, `NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `TOCTOU_CHECK_THEN_ACT`, `SQLITE_UNSAFE_TX`, `WORKFLOW_CONCURRENCY_RACE`, `VUE_ASYNC_RACE`, `STALE_ASYNC_RESPONSE`, `BICEP_STATE_HAZARD`; 5 F58 cross-stack detectors: `MULTI_TAB_IDENTITY_RACE`, `CANCELLED_STATE_COMMIT`, `NON_TERMINAL_SQL_UPDATE`, `FLAKY_TIMER_TEST`, `VACUOUS_ASSERTION`; and 6 F60 Pure-Blood systems detectors: `BLOOD_PGID_CLEANUP`, `BLOOD_PIPE_DEADLOCK`, `BLOOD_SYMLINK_EXEC_ESCAPE`, `BLOOD_NON_ATOMIC_STATE_WRITE`, `BLOOD_LOOP_FSYNC`, `BLOOD_STALE_INDEX_AFTER_DROP`) and 10 ecosystems (Python, TypeScript/JS/JSX, Vue SFC, SQL, GitHub Actions, Azure Bicep, Go, Rust, Blood, POSIX Shell + extensionless shebangs) with shrunk `<= 4`-step `CrashFs`/`DetClock` proofs attached (plus GitHub Code Scanning `--sarif` 2.1.0 and V04 `--handle` `HandleEnvelope` receipts):
 
 | Repository | Prod Files | LOC Scanned | Wall Time | Peak RSS | Verified Findings |
 |---|---:|---:|---:|---:|---|
@@ -44,7 +44,7 @@ Read-only parallel scanning (`PoolTasks`) across 11 hazard classes (`LEASE_WITHO
 - **Offline stdio MCP (`bsynth mcp`):** zero-network JSON-RPC 2.0 server supporting both NDJSON and `Content-Length` framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `BSYNTH_OFF=1` fail-open kill switch, `-32700` malformed-JSON recovery, secret-file fencing, and 4 surgical tools (`bsynth_check_file` at **`0.35 ms`** live stdio p50, `bsynth_pr_check`, `bsynth_scan`, `bsynth_replay`).
 - **Overnight multi-fix `bsynth nightwatch --max-fixes N`:** clones each target into a disposable isolated worktree, dispatches a minimal proof packet (`gpt-6.3-astra (high)`), enforces a 3-part anti-BS proof gate + syntax check before emitting per-fix `fix-1/`, `fix-2/`, ... (`draft_pr.md` + `fix.patch`, never auto-pushed) plus morning `summary.md` and `summary.json` (`VERIFIED_PR_READY`, `REJECTED_FAKE_FIX`, `SKIPPED`).
 - **Verified live E2E (`VERIFIED_PR_READY`):** real Python `RENAME_WITHOUT_FSYNC` module hardened with `flush()` + `os.fsync(fd)` before `os.replace` + parent-dir `os.fsync`, passing **`50,000/50,000`** fresh chaos timelines in **413 ms** (`0` violations) and `37/37` real unit tests.
-- **Adversarial torture suite (`bsynth torture-check --all`):** **`24/24 PASS`** across 800k hardened chaos timelines, 9-ecosystem / 11-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, fixture/eval + ephemeral CI temp redirect noise filtering, audited triage, answers an agent can act on, web stale-async-response detection, branch selection, bounded skip output, committed versus working files, Git arguments, Git-root resolution & `--subdir-only`, repeatable `--files`, extensionless shebang sniffing, V01 `ScopeCoverage`, content-based baseline classification (`new` / `changed_function` / `pre_existing`), `--strict`, `severity` vs `confidence`, strict `# bsynth-ok` auditing, nested receiver parsing, concrete `evidence`, and `T1741` macOS/POSIX lock-file race detection.
+- **Adversarial torture suite (`bsynth torture-check --all`):** **`26/26 PASS`** across 800k hardened chaos timelines, polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, fixture/eval + ephemeral CI temp redirect noise filtering, audited triage, answers an agent can act on, web stale-async-response detection, branch selection, bounded skip output, committed versus working files, Git arguments, Git-root resolution & `--subdir-only`, repeatable `--files`, extensionless shebang sniffing, V01 `ScopeCoverage`, content-based baseline classification (`new` / `changed_function` / `pre_existing`), `--strict`, `severity` vs `confidence`, strict `# bsynth-ok` auditing, nested receiver parsing, concrete `evidence`, `T1741` macOS/POSIX lock-file race detection, all 5 F58 cross-stack detectors, all 6 F60 Pure-Blood systems detectors, V06 `bsafe.index` context awareness (zero stale misses), V04 `--handle` redacted `HandleEnvelope` receipts, and `< 1.0 s` cold scan verification.
 
 ## Build
 
@@ -64,6 +64,7 @@ blood build --release -o bsynth    # needs Blood 0.0.28
 ./bsynth scan     --repo src                                          # explicit subdirectory: stays scoped to `src/`, reports excluded sibling files
 ./bsynth scan     --files backend/store.py --files config/bin/sync    # scan explicit paths (repeatable; sniffs Python/shell shebangs)
 ./bsynth scan     --repo /path/to/repo --prove --sarif                # read-only polyglot scan + shrunk proofs (SARIF 2.1.0)
+./bsynth scan     --repo . --json --handle                            # emit redacted V04 bsafe.handle.HandleEnvelope JSON receipt for bprep pipelines
 ./bsynth pr-check --repo . --changed-lines-only --json                # opt-in hunk triage with V01 ScopeCoverage
 ./bsynth pr-check --repo . --baseline .bsynth-baseline.json           # fail on new & changed_function; add --strict to fail on pre_existing too
 ./bsynth pr-check --repo . --quiet --nonzero-only                     # crisp CI/agent output (silent on exit 0)
@@ -72,14 +73,31 @@ blood build --release -o bsynth    # needs Blood 0.0.28
 ./bsynth mcp                                                          # offline stdio JSON-RPC 2.0 MCP server (<1 ms check_file)
 ./bsynth target   --demo py-lock-buggy --runs 15 --fail-fast          # real subprocess chaos testing in TempDir
 ./bsynth nightwatch --repo /path/to/repo --max-fixes 3 --dry-run --out-dir /tmp/nw
-./bsynth torture-check --all                                          # run the 24 adversarial checks
+./bsynth torture-check --all                                          # run the 26 adversarial checks
 ```
 
 `--json` works across every subcommand except `mcp`. `bsynth COMMAND --help` lists the flags, an example and the exit codes. `scan` and `pr-check` use the current directory when `--repo` is missing.
 
 ## PR triage and audited exceptions
 
-**Version 1.7.0**
+**Version 1.8.0**
+
+### F58 cross-stack detectors, F60 Pure-Blood systems detectors, V04 `--handle` & V06 `bsafe.index`
+
+- **F58 regression-backed cross-stack detectors** (zero false positives on clean controls, strict comment & string-literal immunity):
+  - `MULTI_TAB_IDENTITY_RACE` — writes identity keys (`user`, `session`, `auth`, `tenant`, `token`, etc.) to `localStorage` or reads cached identity across `await` boundaries without a `storage` event listener, `BroadcastChannel`, or version/tab-token guard in JS/TS/Vue.
+  - `CANCELLED_STATE_COMMIT` — commits state (`state = ...`, `setState(...)`, `.value = ...`) after `await` inside a cancellable/effect block (`AbortController`, `onUnmounted`, `useEffect` cleanup, Python `cancel_event`) without checking `signal.aborted` / `cancelled` after the `await`.
+  - `NON_TERMINAL_SQL_UPDATE` — SQL `UPDATE ... SET status/state = ...` (in `.sql` files or embedded SQL queries in Python/TS/JS/Go/Rust/Blood) without constraining the prior state (`WHERE ... status IN (...)` / `status = ...` / `status != ...`) or optimistic `version = ...`, risking overwriting terminal states (`completed`, `cancelled`, `failed`, `refunded`).
+  - `FLAKY_TIMER_TEST` — real wall-clock `time.sleep(...)` / `asyncio.sleep(...)` / `setTimeout(...)` inside test files (`--include-tests` or single-file check) paired with assertions or polling loops without fake timers (`vi.useFakeTimers`, `monkeypatch`, `freezegun`) or a bounded `deadline`.
+  - `VACUOUS_ASSERTION` — tautological test assertions (`assert True`, `assert x == x`, `expect(true).toBe(true)`, `expect(1).toBe(1)`) or empty/pass-only test functions (`def test_...(): pass`, `it('...', () => {})`).
+- **F60 Pure-Blood systems detectors** (`.blood` files; `0` hazards on `bsynth` itself):
+  - `BLOOD_PGID_CLEANUP` — OS child process spawn (`Process.spawn` / `fork()`) with timeout/cancellation without process-group reaping (`setpgid` + `killpg` / negative PID kill).
+  - `BLOOD_PIPE_DEADLOCK` — reading child stdout/stderr pipes after `child.wait()` or draining stdout then stderr sequentially without concurrent drain (`scope { fork { ... } }`, `poll`, or temp file).
+  - `BLOOD_SYMLINK_EXEC_ESCAPE` — calling `canonicalize` / `realpath` / `Fs.resolve` on a Python/venv interpreter path (escaping `.venv/bin/python` into the system binary).
+  - `BLOOD_NON_ATOMIC_STATE_WRITE` — direct `Fs.write` to persistent state/lock/index/config files without atomic temp-file + `rename` / `Fs.write_atomic` / `Fs.write_durable` (ignoring disposable test fixtures).
+  - `BLOOD_LOOP_FSYNC` — calling `fsync` / `sync_all` / `Fs.write` inside a `for`/`while` loop instead of batching or using non-fsync buffered/atomic writes.
+  - `BLOOD_STALE_INDEX_AFTER_DROP` — mutating/removing collection elements (`remove` / `swap_remove` / `pop`) during forward-index iteration or reusing a cached index after drop.
+- **V04 `--handle` & V06 `bsafe.index`:** Passing `--handle` to `scan` or `pr-check` emits a single-line, integrity-tagged, secret-redacted, home-path-stripped `bsafe.handle.HandleEnvelope` JSON receipt verified by `bsafe.handle.decode_envelope` for `bprep` pipelines. When a `bsafe.index` snapshot/overlay is present under `.bsafe-index`, `.bsafe/index`, or `.git/bsafe-index`, `bsynth` uses it for read-only symbol enrichment and handle `tree_hash` anchoring while always scanning live dirty/staged/committed content with zero stale misses.
 
 ### Git root, explicit `--repo <subdir>`, `--files`, shebangs & V01 coverage
 

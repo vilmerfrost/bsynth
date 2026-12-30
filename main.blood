@@ -144,12 +144,14 @@ priv fn repo_problem(args: Args, repo: str) -> Option<str> needs { std.sys.Fs } 
     .Some("${args.sub}: --repo path not found: $repo")
 }
 
-priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let as_sarif = has_flag(args, "--sarif")
     let as_json = has_flag(args, "--json")
+    let as_handle = has_flag(args, "--handle")
     let quiet = has_flag(args, "--quiet")
     let nonzero_only = has_flag(args, "--nonzero-only")
     if as_json && as_sarif { return refuse("scan: use --json or --sarif, not both") }
+    if as_handle && as_sarif { return refuse("scan: use --handle or --sarif, not both") }
     let repo_path = flag_value(args, "--repo", ".")
     if repo_problem(args, repo_path) is .Some(why) { return refuse(why) }
     let subdir_only = has_flag(args, "--subdir-only")
@@ -175,7 +177,7 @@ priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
             baseline: baseline_options(args),
             subdir_only,
             files: explicit_files,
-            repo_path,
+            repo_path: repo_path.clone(),
             prove: has_flag(args, "--prove") || as_sarif,
             max_findings: flag_number(args, "--max-findings", 50),
             include_tests: has_flag(args, "--include-tests"),
@@ -183,7 +185,13 @@ priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
     } catch {
         std.sys.IoError { path, kind } => { return refuse("scan: cannot read (${kind.message()}): $path") },
     }
-    let out = if as_sarif {
+    let out = if as_handle {
+        let idx_tree = match try_load_repo_index(report.repo) {
+            .Some(v) => v.tree_hash().to_owned(),
+            .None => "",
+        }
+        format_scan_handle_json(report, idx_tree, current_handle_trace_id())
+    } else if as_sarif {
         format_scan_sarif(report)
     } else if as_json {
         format_scan_json(report)
@@ -200,9 +208,11 @@ priv fn cmd_pr_check(args: Args) -> u8
 {
     let as_sarif = has_flag(args, "--sarif")
     let as_json = has_flag(args, "--json")
+    let as_handle = has_flag(args, "--handle")
     let quiet = has_flag(args, "--quiet")
     let nonzero_only = has_flag(args, "--nonzero-only")
     if as_json && as_sarif { return refuse("pr-check: use --json or --sarif, not both") }
+    if as_handle && as_sarif { return refuse("pr-check: use --handle or --sarif, not both") }
     let repo_path = flag_value(args, "--repo", ".")
     let base_ref = flag_value(args, "--base", "")
     let head_ref = flag_value(args, "--head", "HEAD")
@@ -243,7 +253,13 @@ priv fn cmd_pr_check(args: Args) -> u8
     if as_sarif {
         for warning in report.warnings { std.sys.Stdio.eprintln("WARNING: $warning") }
     }
-    let out = if as_sarif {
+    let out = if as_handle {
+        let idx_tree = match try_load_repo_index(report.repo) {
+            .Some(v) => v.tree_hash().to_owned(),
+            .None => "",
+        }
+        format_pr_check_handle_json(report, idx_tree, current_handle_trace_id())
+    } else if as_sarif {
         format_pr_check_sarif(report)
     } else if as_json {
         format_pr_check_json(report)

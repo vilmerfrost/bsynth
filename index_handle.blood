@@ -1,0 +1,265 @@
+namespace bsynth
+
+// V06 (`bsafe.index`) repository context loader & V04 (`bsafe.handle.HandleEnvelope`) JSON receipt formatter.
+//
+// `bsafe.index` is strictly advisory context: bsynth ALWAYS scans live working-tree / staged /
+// committed bytes directly so dirty edits never suffer stale misses. When an index snapshot
+// (plus optional worktree overlay) exists on disk, bsynth uses it to enrich module-level finding
+// symbol names and anchor handle `tree_hash` fingerprints.
+
+/// Candidate index directories probed read-only under a repository root.
+priv fn index_candidate_dirs(root: str) -> Vec<str> {
+    [
+        std.path.join(root, ".bsafe-index"),
+        std.path.join(root, ".bsafe/index"),
+        std.path.join(root, ".git/bsafe-index"),
+    ]
+}
+
+/// Attempts to load a merged `bsafe.index.MergedIndexView` (snapshot + optional worktree overlay)
+/// from standard repository index directories. Returns `.None` cleanly when absent, corrupt, or stale.
+pub fn try_load_repo_index(root: str) -> Option<bsafe.index.MergedIndexView> needs { std.sys.Fs } {
+    let wt = bsafe.index.worktree_hash(root)
+    for dir in index_candidate_dirs(root) {
+        let snap_path = bsafe.index.snapshot_path(dir)
+        if !(std.sys.Fs.exists(snap_path) ?? false) { continue }
+        let snap_opt: Option<bsafe.index.CodeSnapshot> = try {
+            .Some(bsafe.index.read_snapshot(dir)?)
+        } catch {
+            bsafe.index.IndexErr.Missing
+            | bsafe.index.IndexErr.Corrupt
+            | bsafe.index.IndexErr.UnsupportedVersion { .. }
+            | bsafe.index.IndexErr.StaleOverlay
+            | bsafe.index.IndexErr.BadWorktreeHash
+            | bsafe.index.IndexErr.Invalid { .. }
+            | bsafe.index.IndexErr.Io { .. } => .None,
+        }
+        let .Some(snap) = snap_opt else { continue }
+        let commit_sha = snap.commit_sha.clone()
+        let overlay = try {
+            bsafe.index.read_overlay(dir, wt)?
+        } catch {
+            bsafe.index.IndexErr.Missing
+            | bsafe.index.IndexErr.Corrupt
+            | bsafe.index.IndexErr.UnsupportedVersion { .. }
+            | bsafe.index.IndexErr.StaleOverlay
+            | bsafe.index.IndexErr.BadWorktreeHash
+            | bsafe.index.IndexErr.Invalid { .. }
+            | bsafe.index.IndexErr.Io { .. } => bsafe.index.WorktreeOverlay.empty(wt, commit_sha),
+        }
+        let view_opt: Option<bsafe.index.MergedIndexView> = try {
+            .Some(bsafe.index.merge_snapshot_and_overlay(move snap, move overlay)?)
+        } catch {
+            bsafe.index.IndexErr.Missing
+            | bsafe.index.IndexErr.Corrupt
+            | bsafe.index.IndexErr.UnsupportedVersion { .. }
+            | bsafe.index.IndexErr.StaleOverlay
+            | bsafe.index.IndexErr.BadWorktreeHash
+            | bsafe.index.IndexErr.Invalid { .. }
+            | bsafe.index.IndexErr.Io { .. } => .None,
+        }
+        if view_opt is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Resolves the tightest enclosing indexed symbol name for `(rel_file, line_no)`, if present.
+priv fn index_enclosing_symbol(view: bsafe.index.MergedIndexView, rel_file: str, line_no: u64) -> Option<str> {
+    let syms = view.file_symbols(rel_file)
+    let best_name = ""
+    let best_span: u64 = std.u64.MAX
+    for s in syms {
+        if line_no >= s.start_line && line_no <= s.end_line {
+            let span = s.end_line - s.start_line
+            if span < best_span {
+                best_span = span
+                best_name = if !s.qualified_name.is_empty() {
+                    s.qualified_name.clone()
+                } else {
+                    s.name.clone()
+                }
+            }
+        }
+    }
+    if best_name.is_empty() { .None } else { .Some(best_name) }
+}
+
+/// Enriches generic `<module>` / `<shell>` / `<sql>` finding function names from `bsafe.index`
+/// without ever skipping or overriding live scan findings.
+priv fn enrich_findings_from_index(view: bsafe.index.MergedIndexView, mut raw_findings: Vec<RawFinding>) {
+    for i in 0..raw_findings.len() {
+        let fn_name = raw_findings[i].function
+        if fn_name.is_empty() || fn_name == "<module>" || fn_name == "<shell>" || fn_name == "<sql>" {
+            if index_enclosing_symbol(view, raw_findings[i].file, raw_findings[i].line) is .Some(sym) {
+                raw_findings[i].function = sym
+            }
+        }
+    }
+}
+
+/// True when `s` satisfies `bsafe.handle` safe-name rules (letters, digits, `.`, `_`, `-`, `:`, <= 128 bytes).
+priv fn is_safe_handle_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    let bytes: [u8] = s
+    for b in bytes {
+        let ok = std.text.is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 58u8
+        if !ok { return false }
+    }
+    bsafe.redact.redact(s) == s && bsafe.handle.strip_home_paths(s) == s
+}
+
+/// Reads optional `BLOODTOOLS_TRACE_ID` from environment, returning `""` if absent or unsafe.
+priv fn current_handle_trace_id() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("BLOODTOOLS_TRACE_ID") ?? "").trim()
+    if is_safe_handle_name(raw) { raw } else { "" }
+}
+
+priv fn now_epoch_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0i64 { ns.to_u64() / 1000000u64 } else { 0u64 }
+}
+
+priv fn sanitize_coverage_for_handle(cov: bsafe.coverage.ScopeCoverage) -> bsafe.coverage.ScopeCoverage {
+    let partial: Option<str> = match cov.partial_reason {
+        .Some(r) => .Some(bsafe.handle.strip_home_paths(r)),
+        .None => .None,
+    }
+    bsafe.coverage.ScopeCoverage {
+        requested_scope: bsafe.handle.strip_home_paths(cov.requested_scope),
+        effective_scope: bsafe.handle.strip_home_paths(cov.effective_scope),
+        scanned: cov.scanned,
+        excluded: cov.excluded,
+        omitted: cov.omitted,
+        partial_reason: partial,
+    }
+}
+
+priv fn encode_handle_or_fallback(
+    env: bsafe.handle.HandleEnvelope,
+    fallback_payload: str,
+) -> str {
+    try {
+        bsafe.handle.encode_envelope(env)?
+    } catch {
+        bsafe.handle.EnvelopeErr.TooLarge => {
+            let compact = bsafe.handle.HandleEnvelope {
+                kind: env.kind.clone(),
+                handle_id: env.handle_id.clone(),
+                repo_hash: env.repo_hash.clone(),
+                tree_hash: env.tree_hash.clone(),
+                trace_id: env.trace_id.clone(),
+                created_epoch_ms: env.created_epoch_ms,
+                ok: env.ok,
+                summary: env.summary.clone(),
+                payload_json: fallback_payload.clone(),
+            }
+            try {
+                bsafe.handle.encode_envelope(compact)?
+            } catch {
+                bsafe.handle.EnvelopeErr.Malformed
+                | bsafe.handle.EnvelopeErr.UnsupportedVersion { .. }
+                | bsafe.handle.EnvelopeErr.BadField { .. }
+                | bsafe.handle.EnvelopeErr.BadPayload
+                | bsafe.handle.EnvelopeErr.BadTag
+                | bsafe.handle.EnvelopeErr.TooLarge => bsafe.handle.audit_export_envelope(compact),
+            }
+        },
+        bsafe.handle.EnvelopeErr.Malformed
+        | bsafe.handle.EnvelopeErr.UnsupportedVersion { .. }
+        | bsafe.handle.EnvelopeErr.BadField { .. }
+        | bsafe.handle.EnvelopeErr.BadPayload
+        | bsafe.handle.EnvelopeErr.BadTag => bsafe.handle.audit_export_envelope(env),
+    }
+}
+
+/// Formats a `ScanReport` as a canonical, secret-redacted `bsafe.handle.HandleEnvelope` (V04)
+/// one-line JSON receipt verified by `bsafe.handle.decode_envelope`.
+pub fn format_scan_handle_json(r: ScanReport, index_tree: str, trace_id: str) -> str needs { std.sys.Clock } {
+    let repo_hash = bsafe.handle.scope_hash([r.repo.clone()])
+    let fp_parts: Vec<str> = [
+        repo_hash.clone(),
+        "${r.files_scanned}",
+        "${r.lines_scanned}",
+        "${r.total_hazards}",
+    ]
+    for f in r.findings {
+        fp_parts.push(if !f.fingerprint.is_empty() { f.fingerprint.clone() } else { "${f.file}:${f.line}:${f.hazard}" })
+    }
+    let tree_hash = if is_safe_handle_name(index_tree) {
+        index_tree.clone()
+    } else {
+        bsafe.handle.tree_fingerprint(fp_parts)
+    }
+    let id_hash = bsafe.handle.scope_hash(["bsynth:scan", repo_hash.clone(), tree_hash.clone()])
+    let short_id = if id_hash.len() > 16u64 { id_hash[0..16].clone() } else { id_hash }
+    let handle_id = "bsynth:scan:${short_id}"
+    let safe_trace = if is_safe_handle_name(trace_id) { trace_id.clone() } else { "" }
+
+    let sanitized = r.clone()
+    sanitized.repo = bsafe.handle.strip_home_paths(sanitized.repo)
+    sanitized.coverage = sanitize_coverage_for_handle(sanitized.coverage)
+    let payload_json = scan_json_payload(sanitized)
+    let summary = bsafe.handle.strip_home_paths(
+        "bsynth scan: ${r.total_hazards} hazard(s) (${r.critical_hazards} critical, ${r.high_hazards} high, ${r.medium_hazards} medium, ${r.low_hazards} low) across ${r.files_scanned} file(s)"
+    )
+    let env = bsafe.handle.HandleEnvelope {
+        kind: bsafe.handle.HandleKind.Check,
+        handle_id,
+        repo_hash,
+        tree_hash,
+        trace_id: safe_trace,
+        created_epoch_ms: now_epoch_ms(),
+        ok: r.total_hazards == 0u64,
+        summary,
+        payload_json,
+    }
+    let fallback = "{\"schema_version\":\"bsynth.scan.v1\",\"files_scanned\":${r.files_scanned},\"total_hazards\":${r.total_hazards},\"truncated\":true}"
+    encode_handle_or_fallback(env, fallback)
+}
+
+/// Formats a `PrCheckReport` as a canonical, secret-redacted `bsafe.handle.HandleEnvelope` (V04)
+/// one-line JSON receipt verified by `bsafe.handle.decode_envelope`.
+pub fn format_pr_check_handle_json(r: PrCheckReport, index_tree: str, trace_id: str) -> str needs { std.sys.Clock } {
+    let repo_hash = bsafe.handle.scope_hash([r.repo.clone(), r.base_ref.clone(), r.head_ref.clone()])
+    let fp_parts: Vec<str> = [
+        repo_hash.clone(),
+        "${r.files_scanned}",
+        "${r.total_hazards}",
+        r.status.clone(),
+    ]
+    for f in r.findings {
+        fp_parts.push(if !f.fingerprint.is_empty() { f.fingerprint.clone() } else { "${f.file}:${f.line}:${f.hazard}" })
+    }
+    let tree_hash = if is_safe_handle_name(index_tree) {
+        index_tree.clone()
+    } else {
+        bsafe.handle.tree_fingerprint(fp_parts)
+    }
+    let id_hash = bsafe.handle.scope_hash(["bsynth:pr-check", repo_hash.clone(), tree_hash.clone()])
+    let short_id = if id_hash.len() > 16u64 { id_hash[0..16].clone() } else { id_hash }
+    let handle_id = "bsynth:pr-check:${short_id}"
+    let safe_trace = if is_safe_handle_name(trace_id) { trace_id.clone() } else { "" }
+
+    let sanitized = r.clone()
+    sanitized.repo = bsafe.handle.strip_home_paths(sanitized.repo)
+    sanitized.coverage = sanitize_coverage_for_handle(sanitized.coverage)
+    let payload_json = pr_json_payload(sanitized)
+    let summary = bsafe.handle.strip_home_paths(
+        "bsynth pr-check (${r.status}): ${r.total_hazards} hazard(s) across ${r.files_scanned} changed file(s)"
+    )
+    let env = bsafe.handle.HandleEnvelope {
+        kind: bsafe.handle.HandleKind.Check,
+        handle_id,
+        repo_hash,
+        tree_hash,
+        trace_id: safe_trace,
+        created_epoch_ms: now_epoch_ms(),
+        ok: !r.should_fail,
+        summary,
+        payload_json,
+    }
+    let fallback = "{\"schema_version\":\"bsynth.pr_check.v1\",\"status\":${std.json.encode(r.status)},\"files_scanned\":${r.files_scanned},\"total_hazards\":${r.total_hazards},\"truncated\":true}"
+    encode_handle_or_fallback(env, fallback)
+}

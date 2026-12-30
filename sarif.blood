@@ -15,6 +15,17 @@ priv fn sarif_rule_name(h: HazardKind) -> str {
         .VueAsyncRace => "VueAsyncRace",
         .StaleAsyncResponse => "StaleAsyncResponse",
         .BicepStateHazard => "BicepStateHazard",
+        .MultiTabIdentityRace => "MultiTabIdentityRace",
+        .CancelledStateCommit => "CancelledStateCommit",
+        .NonTerminalSqlUpdate => "NonTerminalSqlUpdate",
+        .FlakyTimerTest => "FlakyTimerTest",
+        .VacuousAssertion => "VacuousAssertion",
+        .BloodPgidCleanup => "BloodPgidCleanup",
+        .BloodPipeDeadlock => "BloodPipeDeadlock",
+        .BloodSymlinkExecEscape => "BloodSymlinkExecEscape",
+        .BloodNonAtomicStateWrite => "BloodNonAtomicStateWrite",
+        .BloodLoopFsync => "BloodLoopFsync",
+        .BloodStaleIndexAfterDrop => "BloodStaleIndexAfterDrop",
     }
 }
 

@@ -1,0 +1,1212 @@
+namespace bsynth
+
+// F58: 5 regression-backed cross-stack hazard detectors (zero false positives on clean code,
+// strict comment & string-literal immunity):
+//   1. MULTI_TAB_IDENTITY_RACE
+//   2. CANCELLED_STATE_COMMIT
+//   3. NON_TERMINAL_SQL_UPDATE
+//   4. FLAKY_TIMER_TEST
+//   5. VACUOUS_ASSERTION
+
+/// True when `rel_file` is a test file targeted by `FLAKY_TIMER_TEST` and `VACUOUS_ASSERTION`.
+priv fn is_test_file_for_f58(rel_file: str) -> bool {
+    let base = to_ascii_lower(path_basename(rel_file))
+    if base.starts_with("test_") || base.starts_with("test-")
+        || base.contains("_test.") || base.contains("_tests.")
+        || base.contains(".test.") || base.contains(".spec.")
+    {
+        return true
+    }
+    let low = to_ascii_lower(rel_file)
+    let parts = low.split("/")
+    let n = parts.len()
+    let start = if rel_file.starts_with("/") && n > 3u64 { n - 3u64 } else { 0u64 }
+    for i in start..(n - 1u64) {
+        let d = parts[i]
+        if d == "test" || d == "tests" || d == "__tests__" {
+            return true
+        }
+    }
+    false
+}
+
+/// Fast zero-allocation pre-filter for F58 detectors.
+priv fn f58_might_have_hazard(text: str, lang: SourceLang, rel_file: str) -> bool {
+    match lang {
+        .Sql => {
+            text.contains("UPDATE") || text.contains("update") || text.contains("Update")
+        },
+        .JsTs | .Vue => {
+            if text.contains("localStorage") { return true }
+            if text.contains("await ") && (text.contains("AbortController") || text.contains("onUnmounted")
+                || text.contains("onBeforeUnmount") || text.contains("onScopeDispose")
+                || text.contains("useEffect") || text.contains("useLayoutEffect") || text.contains("watch"))
+            {
+                return true
+            }
+            if (text.contains("UPDATE ") || text.contains("update ") || text.contains("UPDATE\n") || text.contains("update\n"))
+                && (text.contains("SET ") || text.contains("set ") || text.contains("SET\n") || text.contains("set\n"))
+            {
+                return true
+            }
+            if is_test_file_for_f58(rel_file)
+                && (text.contains("setTimeout") || text.contains("expect(") || text.contains("assert")
+                    || text.contains("test(") || text.contains("it("))
+            {
+                return true
+            }
+            false
+        },
+        .Python => {
+            if text.contains("async def ") && text.contains("await ") { return true }
+            if (text.contains("UPDATE ") || text.contains("update ") || text.contains("UPDATE\n") || text.contains("update\n"))
+                && (text.contains("SET ") || text.contains("set ") || text.contains("SET\n") || text.contains("set\n"))
+            {
+                return true
+            }
+            if is_test_file_for_f58(rel_file)
+                && (text.contains("sleep(") || text.contains("assert") || text.contains("def test_"))
+            {
+                return true
+            }
+            false
+        },
+        .Go | .Rust | .Blood => {
+            (text.contains("UPDATE ") || text.contains("update ") || text.contains("UPDATE\n") || text.contains("update\n"))
+                && (text.contains("SET ") || text.contains("set ") || text.contains("SET\n") || text.contains("set\n"))
+        },
+        .GhWorkflow | .Bicep | .Shell => false,
+    }
+}
+
+/// Strips single-line and multiline comments into clean `SourceLine` entries with original 1-based line numbers.
+priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
+    let eff_text = if lang == .Vue {
+        let (masked, _) = extract_vue_script_masked(raw_text)
+        masked
+    } else {
+        raw_text.clone()
+    }
+    let eff_lang = if lang == .Vue { SourceLang.JsTs } else { lang }
+    let out = Vec.new<SourceLine>()
+    let in_blk = false
+    let in_py_triple: u8 = 0u8
+    let line_no: u64 = 0u64
+
+    for raw_ln in eff_text.lines() {
+        line_no = line_no + 1u64
+        if eff_lang == .Python {
+            let trimmed = raw_ln.trim()
+            if in_py_triple != 0u8 {
+                let delim = if in_py_triple == 34u8 { "\"\"\"" } else { "'''" }
+                if trimmed.contains(delim) { in_py_triple = 0u8 }
+                continue
+            }
+            if trimmed.starts_with("\"\"\"") {
+                let rest = trimmed[3..trimmed.len()]
+                if !rest.contains("\"\"\"") { in_py_triple = 34u8 }
+                continue
+            }
+            if trimmed.starts_with("'''") {
+                let rest = trimmed[3..trimmed.len()]
+                if !rest.contains("'''") { in_py_triple = 39u8 }
+                continue
+            }
+            let code = strip_line_comment(raw_ln, .Python).trim()
+            if !code.is_empty() {
+                out.push(SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() })
+            }
+            continue
+        }
+        let no_blk = match eff_lang {
+            .JsTs | .Blood | .Go | .Rust | .Sql => strip_block_comments_line(raw_ln, mut in_blk),
+            _ => raw_ln.clone(),
+        }
+        let code = if eff_lang == .Sql {
+            f58_strip_sql_line_comment(no_blk).trim()
+        } else {
+            strip_line_comment(no_blk, eff_lang).trim()
+        }
+        if !code.is_empty() {
+            out.push(SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() })
+        }
+    }
+    out
+}
+
+priv fn f58_strip_sql_line_comment(line: str) -> str {
+    let n = line.len()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 39u8 && !in_dq { in_sq = !in_sq; i += 1u64; continue }
+        if b == 34u8 && !in_sq { in_dq = !in_dq; i += 1u64; continue }
+        if !in_sq && !in_dq && b == 45u8 && i + 1u64 < n && line.byte(i + 1u64) == 45u8 {
+            return line[0..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+// ============================================================================
+// 1. MULTI_TAB_IDENTITY_RACE (JS / TS / Vue)
+// ============================================================================
+
+priv fn f58_is_identity_storage_key(key_raw: str) -> bool {
+    let low = to_ascii_lower(key_raw)
+    if low.is_empty() { return false }
+    // Benign UI preference keys never represent cross-tab auth/tenant identity.
+    for benign in ["theme", "dark_mode", "darkmode", "sidebar", "collapsed", "locale", "language", "i18n", "sort", "filter", "columns", "draft", "zoom", "volume", "panel", "layout", "onboarding", "dismissed", "cookie_consent", "fontsize", "font_size"] {
+        if low.contains(benign) && !has_any_marker(low, ["user", "auth", "session", "tenant", "token", "account", "identity", "org"]) {
+            return false
+        }
+    }
+    has_any_marker(low, [
+        "user", "session", "auth", "tenant", "account", "identity", "profile",
+        "token", "jwt", "bearer", "org_id", "orgid", "organization", "workspace",
+        "actor", "principal", "role", "uid", "userid", "user_id", "tenant_id",
+        "tenantid", "session_id", "sessionid", "current_user", "currentuser",
+        "active_tenant", "activetenant", "logged_in", "loggedin", "login",
+    ])
+}
+
+priv fn f58_has_cross_tab_guard(slines: Vec<SourceLine>) -> bool {
+    let full = ""
+    for ln in slines {
+        full.push(to_ascii_lower(ln.code))
+        full.push("\n")
+    }
+    if has_any_marker(full, [
+        "addeventlistener('storage'",
+        "addeventlistener(\"storage\"",
+        "addeventlistener(`storage`",
+        "window.onstorage",
+        "onstorage =",
+        "onstorage=",
+        "broadcastchannel",
+        "navigator.locks",
+        "listentostoragechanges",
+    ]) {
+        return true
+    }
+    // Version / tab-token verification alongside localStorage.
+    if has_any_marker(full, [
+        "tabtoken", "tab_token", "tabid", "tab_id", "sessionversion", "session_version",
+        "authversion", "auth_version", "identityversion", "identity_version",
+        "storageversion", "storage_version", "synctabs", "sync_tabs",
+    ]) {
+        return true
+    }
+    false
+}
+
+priv fn f58_extract_bracket_key(code: str, start_after_ls: u64) -> str {
+    let n = code.len()
+    if start_after_ls >= n || code.byte(start_after_ls) != 91u8 { return "" }
+    let j = start_after_ls + 1u64
+    while j < n && code.byte(j) != 93u8 { j += 1u64 }
+    if j > start_after_ls + 1u64 && j < n {
+        code[(start_after_ls + 1u64)..j].trim()
+    } else {
+        ""
+    }
+}
+
+priv fn analyze_multi_tab_identity_race(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if lang != .JsTs && lang != .Vue { return }
+    if !raw_text.contains("localStorage") { return }
+    let slines = f58_clean_lines(raw_text, lang)
+    if slines.is_empty() || f58_has_cross_tab_guard(slines) { return }
+
+    let fn_name = "<module>"
+    let cached_read: Option<(u64, str, str)> = .None
+    let reported_lines = Vec.new<u64>()
+
+    for idx in 0..slines.len() {
+        let ln = slines[idx]
+        let stripped = web_strip_strings(ln.code)
+        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+            fn_name = nm
+            cached_read = .None
+        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+            fn_name = nm
+            cached_read = .None
+        }
+
+        // Pattern A: Direct localStorage.setItem(<identityKey>, ...) or localStorage[<identityKey>] = ...
+        if find_substr(stripped, "localStorage.setItem(") is .Some(pos) {
+            let key = extract_first_arg_expr(ln.code, pos + 20u64)
+            if f58_is_identity_storage_key(key) && !reported_lines.contains(ln.line_no) {
+                reported_lines.push(ln.line_no)
+                let clean_key = redact_secret_snippet(key)
+                out.push(RawFinding {
+                    kind: .MultiTabIdentityRace,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Writes identity key '${clean_key}' to localStorage without a 'storage' event listener, BroadcastChannel, or version/tab-token check (multi-tab identity overwrite race)",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: clean_key,
+                    evidence_exception: "localStorage identity write without storage listener, BroadcastChannel, or version/tab-token check",
+                })
+                continue
+            }
+        }
+        if find_substr(stripped, "localStorage[") is .Some(pos) {
+            let tail = stripped[pos..stripped.len()]
+            if find_substr(tail, "=") is .Some(eq_rel) && web_is_single_assign_at(stripped, pos + eq_rel) {
+                let key = f58_extract_bracket_key(ln.code, pos + 12u64)
+                if f58_is_identity_storage_key(key) && !reported_lines.contains(ln.line_no) {
+                    reported_lines.push(ln.line_no)
+                    let clean_key = redact_secret_snippet(key)
+                    out.push(RawFinding {
+                        kind: .MultiTabIdentityRace,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_name.clone(),
+                        detail: "Assigns identity key '${clean_key}' in localStorage without a 'storage' event listener, BroadcastChannel, or version/tab-token check",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: clean_key,
+                        evidence_exception: "localStorage identity write without storage listener, BroadcastChannel, or version/tab-token check",
+                    })
+                    continue
+                }
+            }
+        }
+
+        // Pattern B: Reading cached identity from localStorage and using it across an `await` boundary.
+        if find_substr(stripped, "localStorage.getItem(") is .Some(pos) {
+            let key = extract_first_arg_expr(ln.code, pos + 20u64)
+            if f58_is_identity_storage_key(key) {
+                cached_read = .Some((ln.line_no, redact_secret_snippet(key), ln.raw.clone()))
+            }
+        } else if stripped.contains("await ") {
+            if cached_read is .Some((read_line, key, _)) {
+                let key_owned = key.clone()
+                if ln.line_no >= read_line && (ln.line_no - read_line) <= 25u64 && !reported_lines.contains(read_line) {
+                    reported_lines.push(read_line)
+                    out.push(RawFinding {
+                        kind: .MultiTabIdentityRace,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: read_line,
+                        function: fn_name.clone(),
+                        detail: "Reads cached identity key '${key_owned}' from localStorage across an async await boundary without a 'storage' event listener, BroadcastChannel, or version/tab-token re-check",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: key_owned,
+                        evidence_exception: "cached localStorage identity read spans await without cross-tab invalidation or version/tab-token check",
+                    })
+                    cached_read = .None
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. CANCELLED_STATE_COMMIT (Vue / TS / JS / Python)
+// ============================================================================
+
+priv fn f58_js_line_has_cancel_check(stripped_low: str) -> bool {
+    if has_any_marker(stripped_low, [
+        ".aborted",
+        "isaborted",
+        "signal?.aborted",
+        "if (cancelled",
+        "if (!cancelled",
+        "if (canceled",
+        "if (!canceled",
+        "if (isunmounted",
+        "if (!isunmounted",
+        "if (unmounted",
+        "if (!unmounted",
+        "if (disposed",
+        "if (!disposed",
+        "if (isdisposed",
+        "if (!isdisposed",
+        "if (active",
+        "if (!active",
+        "if (isactive",
+        "if (!isactive",
+        "if (mounted",
+        "if (!mounted",
+        "if (ismounted",
+        "if (!ismounted",
+        "if (ignore",
+        "if (!ignore",
+        "if (ignored",
+        "if (!ignored",
+        "if (stale",
+        "if (!stale",
+        "if (isstale",
+        "if (!isstale",
+        "if (this.disposed",
+        "if (this.unmounted",
+        "cancelled ?",
+        "!cancelled &&",
+        "active &&",
+        "mounted &&",
+        "!ignore &&",
+        "!signal.aborted",
+    ]) {
+        return true
+    }
+    if has_any_marker(stripped_low, ["!== reqseq", "!== seq", "!== requestid", "!== reqid", "!== latestid", "!== currentid", "!== seqref"]) {
+        return true
+    }
+    false
+}
+
+priv fn f58_js_line_has_state_commit(stripped: str) -> bool {
+    if web_has_value_state_write(stripped) || web_has_react_setter_write(stripped) || web_has_this_state_write(stripped) {
+        return true
+    }
+    // Plain `state = ...` or `state.<prop> = ...` (excluding `let/const/var state = ...` declarations and loading flags)
+    let trimmed = stripped.trim()
+    if trimmed.starts_with("const ") || trimmed.starts_with("let ") || trimmed.starts_with("var ") {
+        return false
+    }
+    if find_substr(trimmed, "=") is .Some(eq) && web_is_single_assign_at(trimmed, eq) {
+        let lhs = to_ascii_lower(trimmed[0..eq].trim())
+        if lhs == "state" || lhs.starts_with("state.") || lhs.starts_with("state[")
+            || lhs == "data" || lhs.starts_with("data.")
+            || lhs == "result" || lhs.starts_with("store.")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn f58_js_await_passes_signal(stripped_low: str) -> bool {
+    has_any_marker(stripped_low, [
+        "{ signal", "{signal", ", signal", ",signal", "signal:", ".signal)", "canceltoken:",
+    ])
+}
+
+priv fn f58_check_js_cancellable_block(
+    rel_file: str,
+    fn_name: str,
+    blk_lines: Vec<SourceLine>,
+    has_file_unmount: bool,
+    mut reported_lines: Vec<u64>,
+    mut out: Vec<RawFinding>,
+) {
+    let blk_low = ""
+    for ln in blk_lines {
+        blk_low.push(to_ascii_lower(web_strip_strings(ln.code)))
+        blk_low.push("\n")
+    }
+    let has_cancellable_ctx = has_file_unmount
+        || has_any_marker(blk_low, [
+            "new abortcontroller",
+            "abortcontroller(",
+            "onunmounted(",
+            "onbeforeunmount(",
+            "onscopedispose(",
+            "oncleanup(",
+            "onwatchercleanup(",
+            "return () =>",
+            "return ()=>",
+            "return function",
+        ])
+    if !has_cancellable_ctx || !blk_low.contains("await ") { return }
+
+    let saw_unguarded_await = false
+    let saw_signal_fetch = false
+    let checked_after_await = false
+    let cleanup_brace_depth: i64 = 0i64
+
+    for ln in blk_lines {
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
+        if cleanup_brace_depth > 0i64 {
+            let (d, _) = count_braces_outside_strings(ln.code)
+            cleanup_brace_depth = cleanup_brace_depth + d
+            if cleanup_brace_depth < 0i64 { cleanup_brace_depth = 0i64 }
+            continue
+        }
+        if low.contains("return () =>") || low.contains("return ()=>") || low.contains("return function")
+            || low.contains("oncleanup(") || low.contains("onwatchercleanup(") || low.contains("onunmounted(")
+        {
+            let (d, _) = count_braces_outside_strings(ln.code)
+            if d > 0i64 { cleanup_brace_depth = d }
+            continue
+        }
+        if f58_js_line_has_cancel_check(low) {
+            checked_after_await = true
+        }
+        if low.contains("await ") {
+            if f58_js_await_passes_signal(low) {
+                saw_signal_fetch = true
+            } else if saw_signal_fetch && has_any_marker(low, [".json(", ".text(", ".blob(", ".arraybuffer("]) {
+                // `await r.json()` directly after an abort-signal `fetch(..., { signal })` rejects on abort.
+                ()
+            } else {
+                saw_unguarded_await = true
+                // A check on the same line as `if (!cancelled) setUser(await r.json())` guards that commit!
+                if !f58_js_line_has_cancel_check(low) {
+                    checked_after_await = false
+                }
+            }
+        }
+        if saw_unguarded_await && !checked_after_await && f58_js_line_has_state_commit(stripped) {
+            if !reported_lines.contains(ln.line_no) {
+                reported_lines.push(ln.line_no)
+                out.push(RawFinding {
+                    kind: .CancelledStateCommit,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Commits state after `await` inside a cancellable block (`${fn_name}`) without checking `signal.aborted` / `cancelled` after the `await`",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: redact_secret_snippet(ln.code),
+                    evidence_exception: "post-await state commit without checking signal.aborted or cancelled flag inside cancellable/effect lifecycle",
+                })
+                return
+            }
+        }
+    }
+}
+
+priv fn analyze_cancelled_state_commit_js(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    let slines = f58_clean_lines(raw_text, lang)
+    if slines.is_empty() { return }
+    let file_low = ""
+    for ln in slines {
+        file_low.push(to_ascii_lower(web_strip_strings(ln.code)))
+        file_low.push("\n")
+    }
+    let has_file_unmount = has_any_marker(file_low, ["onunmounted(", "onbeforeunmount(", "onscopedispose("])
+    let reported_lines = Vec.new<u64>()
+    let effect_spans = Vec.new<WebSpan>()
+    let n = slines.len()
+
+    let i: u64 = 0u64
+    while i < n {
+        let stripped = web_strip_strings(slines[i].code)
+        if web_detect_effect_call(stripped) is .Some(eff_name) {
+            let depth: i64 = 0i64
+            let blk = Vec.new<SourceLine>()
+            let j = i
+            while j < n && j < i + 120u64 {
+                blk.push(slines[j].clone())
+                depth = depth + count_parens_outside_strings(slines[j].code)
+                if depth <= 0i64 && j >= i { break }
+                j += 1u64
+            }
+            let end_idx = if j < n { j } else { n - 1u64 }
+            effect_spans.push(WebSpan { start_line: slines[i].line_no, end_line: slines[end_idx].line_no })
+            f58_check_js_cancellable_block(rel_file, eff_name, blk, has_file_unmount, mut reported_lines, mut out)
+            i = end_idx + 1u64
+            continue
+        }
+        i += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < n {
+        if web_line_in_spans(slines[fi].line_no, effect_spans) { fi += 1u64; continue }
+        if web_detect_async_fn_header(slines[fi].code) is .Some(fn_name) {
+            let depth: i64 = 0i64
+            let saw_open = false
+            let blk = Vec.new<SourceLine>()
+            let j = fi
+            while j < n && j < fi + 120u64 {
+                blk.push(slines[j].clone())
+                let (d, op) = count_braces_outside_strings(slines[j].code)
+                if op { saw_open = true }
+                depth = depth + d
+                if saw_open && depth <= 0i64 { break }
+                j += 1u64
+            }
+            f58_check_js_cancellable_block(rel_file, fn_name, blk, has_file_unmount, mut reported_lines, mut out)
+        }
+        fi += 1u64
+    }
+}
+
+priv fn analyze_cancelled_state_commit_py(
+    rel_file: str,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !raw_text.contains("async def ") || !raw_text.contains("await ") { return }
+    let blocks = extract_fn_blocks(raw_text, .Python)
+    for blk in blocks {
+        if blk.lines.is_empty() { continue }
+        let hdr_low = to_ascii_lower(blk.lines[0].code)
+        if !hdr_low.starts_with("async def ") { continue }
+        let body_low = ""
+        for ln in blk.lines {
+            body_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+            body_low.push("\n")
+        }
+        if !body_low.contains("await ") { continue }
+        let is_cancellable = has_any_marker(body_low, [
+            "cancel_event", "stop_event", "abort_event", "shutdown_event",
+            "cancel_token", "abort_signal", "abortcontroller", "cancelled", "canceled",
+            "is_cancelled", "task.cancelled(",
+        ])
+        if !is_cancellable { continue }
+
+        let saw_await = false
+        let checked_after = false
+        for li in 1..blk.lines.len() {
+            let ln = blk.lines[li]
+            let stripped = strip_string_literals(ln.code)
+            let low = to_ascii_lower(stripped)
+            if has_any_marker(low, [
+                ".is_set()", ".aborted", ".cancelled()", ".is_cancelled",
+                "if cancelled", "if not cancelled", "if canceled", "if not canceled",
+                "if cancel_event", "if stop_event", "if abort_event", "if cancel_token",
+            ]) {
+                checked_after = true
+            }
+            if low.contains("await ") {
+                saw_await = true
+                if !has_any_marker(low, [".is_set()", ".aborted", ".cancelled()"]) {
+                    checked_after = false
+                }
+                continue
+            }
+            if saw_await && !checked_after {
+                let commits = has_any_marker(low, ["set_state(", "setstate(", ".value =", ".value="])
+                    || (find_substr(stripped, "=") is .Some(eq)
+                        && web_is_single_assign_at(stripped, eq)
+                        && has_any_marker(to_ascii_lower(stripped[0..eq].trim()), ["state", "self."]))
+                if commits {
+                    out.push(RawFinding {
+                        kind: .CancelledStateCommit,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: "Python async handler `${blk.name}` commits state after `await` without checking cancellation (`cancel_event.is_set()` / `cancelled`) after the `await`",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: redact_secret_snippet(ln.code),
+                        evidence_exception: "post-await state commit without checking cancellation handle after await",
+                    })
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn analyze_cancelled_state_commit(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if lang == .JsTs || lang == .Vue {
+        analyze_cancelled_state_commit_js(rel_file, lang, raw_text, mut out)
+    } else if lang == .Python {
+        analyze_cancelled_state_commit_py(rel_file, raw_text, mut out)
+    }
+}
+
+// ============================================================================
+// 3. NON_TERMINAL_SQL_UPDATE (.sql and embedded SQL in Python/TS/JS/Go/Rust/Blood)
+// ============================================================================
+
+priv fn f58_sql_is_log_or_doc_line(low: str) -> bool {
+    has_any_marker(low, [
+        "console.log(", "console.warn(", "console.error(", "console.info(",
+        "logger.", "logging.", "log.info(", "log.warn(", "log.error(", "log.debug(",
+        "print(", "eprintln(", "println(", "raise ", "throw ", "fail ",
+        "detail:", "summary:", "message:", "description:", "help:", "suggested_fix",
+    ])
+}
+
+priv fn f58_sql_has_exec_context(ctx_low: str) -> bool {
+    has_any_marker(ctx_low, [
+        ".execute(", ".executemany(", ".query(", ".query_one(", ".query_all(",
+        ".exec(", ".run(", ".prepare(", ".raw(", "sql`",
+        "sql =", "sql=", "query =", "query=", "stmt =", "stmt=", "sql_query",
+        "let sql", "const sql", "let query", "const query", "let stmt", "const stmt",
+        "conn.", "cursor.", "cur.", "db.", "pool.", "tx.", "session.",
+    ]) || f60_has_call_boundary(ctx_low, "sql(") || f60_has_call_boundary(ctx_low, "text(")
+}
+
+priv fn f58_sql_extract_update_table(stmt_low: str) -> str {
+    let .Some(up) = find_substr(stmt_low, "update ") else { return "" }
+    let rest = stmt_low[(up + 7u64)..stmt_low.len()].trim()
+    // Skip optional `ONLY ` or `OR REPLACE `
+    if rest.starts_with("only ") { rest = rest[5..rest.len()].trim() }
+    let end: u64 = 0u64
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 40u8 || b == 59u8 { break }
+        end += 1u64
+    }
+    if end > 0u64 { rest[0..end].clone().replace("\"", "").replace("`", "") } else { "" }
+}
+
+priv fn f58_sql_set_updates_status(set_part: str) -> bool {
+    // Look for word-bounded `status =`, `state =`, `*_status =`, `*_state =` inside the SET clause.
+    let n = set_part.len()
+    let i: u64 = 0u64
+    while i < n {
+        if set_part.byte(i) == 61u8 {
+            let lhs_end = i
+            while lhs_end > 0u64 && (set_part.byte(lhs_end - 1u64) == 32u8 || set_part.byte(lhs_end - 1u64) == 9u8) {
+                lhs_end -= 1u64
+            }
+            let lhs_start = lhs_end
+            while lhs_start > 0u64 {
+                let b = set_part.byte(lhs_start - 1u64)
+                if is_ident_byte(b) || b == 46u8 || b == 34u8 || b == 96u8 {
+                    lhs_start -= 1u64
+                } else {
+                    break
+                }
+            }
+            if lhs_end > lhs_start {
+                let col = set_part[lhs_start..lhs_end].clone().replace("\"", "").replace("`", "")
+                let parts = col.split(".")
+                let leaf = parts[parts.len() - 1u64]
+                if leaf == "status" || leaf == "state" || leaf.ends_with("_status") || leaf.ends_with("_state") {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn f58_sql_where_guards_state(where_part: str) -> bool {
+    if where_part.is_empty() { return false }
+    // Optimistic concurrency / fencing guard.
+    if has_any_marker(where_part, [
+        "version =", "version=", "row_version", "lock_version",
+        "revision =", "revision=", "epoch =", "epoch=",
+        "etag =", "etag=", "fencing_token", "updated_at =", "updated_at=",
+    ]) {
+        return true
+    }
+    // Prior-state predicate on status/state column (`status =`, `status !=`, `status <>`, `status in`, `status not in`, `status is`).
+    for tok in ["status", "state"] {
+        let pos: u64 = 0u64
+        while pos + tok.len() <= where_part.len() {
+            let .Some(rel) = find_substr(where_part[pos..where_part.len()], tok) else { break }
+            let at = pos + rel
+            let after = at + tok.len()
+            let right_ok = after >= where_part.len() || !is_ident_byte(where_part.byte(after))
+            if right_ok {
+                let tail = where_part[after..where_part.len()].trim()
+                if tail.starts_with("=") || tail.starts_with("!=") || tail.starts_with("<>")
+                    || tail.starts_with("in ") || tail.starts_with("in(")
+                    || tail.starts_with("not in ") || tail.starts_with("not in(")
+                    || tail.starts_with("is ")
+                {
+                    return true
+                }
+            }
+            pos = at + 1u64
+        }
+    }
+    false
+}
+
+priv fn f58_check_sql_statement(
+    rel_file: str,
+    line_no: u64,
+    fn_name: str,
+    raw_snippet: str,
+    stmt_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    let low = to_ascii_lower(stmt_text).replace("\t", " ").replace("\n", " ")
+    let .Some(up_pos) = find_substr(low, "update ") else { return }
+    let after_up = low[up_pos..low.len()]
+    let .Some(set_pos) = find_substr(after_up, " set ") else { return }
+    let after_set = after_up[(set_pos + 5u64)..after_up.len()]
+    let (set_part, where_part): (str, str) = match find_substr(after_set, " where ") {
+        .Some(wp) => (after_set[0..wp].clone(), after_set[(wp + 7u64)..after_set.len()].clone()),
+        .None => (after_set.clone(), ""),
+    }
+    if !f58_sql_set_updates_status(set_part) { return }
+    if f58_sql_where_guards_state(where_part) { return }
+
+    let tbl = f58_sql_extract_update_table(after_up)
+    let target = if tbl.is_empty() { "table" } else { tbl }
+    out.push(RawFinding {
+        kind: .NonTerminalSqlUpdate,
+        severity: "HIGH",
+        confidence: "high",
+        file: rel_file.clone(),
+        line: line_no,
+        function: fn_name.clone(),
+        detail: "SQL UPDATE on '${target}' mutates status/state without constraining prior state or version in WHERE (risks overwriting terminal states like completed/cancelled/failed/refunded)",
+        snippet: redact_secret_snippet(raw_snippet),
+        evidence_target: target,
+        evidence_exception: "UPDATE SET status/state missing WHERE prior-state (status IN/=/!=) or version guard",
+    })
+}
+
+priv fn analyze_non_terminal_sql_update(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    let slines = f58_clean_lines(raw_text, lang)
+    if slines.is_empty() { return }
+    let fn_name = if lang == .Sql { "<sql>" } else { "<module>" }
+    let n = slines.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let ln = slines[i]
+        if lang != .Sql {
+            if detect_fn_header(ln.code, lang) is .Some(nm) {
+                fn_name = nm
+            } else if (lang == .JsTs || lang == .Vue) {
+                if web_detect_async_fn_header(ln.code) is .Some(nm) { fn_name = nm }
+            }
+        }
+        let low = to_ascii_lower(ln.code)
+        if lang != .Sql && f58_sql_is_log_or_doc_line(low) {
+            i += 1u64
+            continue
+        }
+        let has_update = low.contains("update ")
+            && (lang == .Sql || low.contains("\"") || low.contains("'") || low.contains("`"))
+        if !has_update {
+            i += 1u64
+            continue
+        }
+
+        // Gather SQL statement lines (up to 15 lines until `;` or closing call/block).
+        let buf = ln.code.clone()
+        let prev_ctx = if i > 0u64 { to_ascii_lower(slines[i - 1u64].code) } else { "" }
+        let single_line_done = lang != .Sql
+            && (ln.code.ends_with(";") || ln.code.ends_with(")") || ln.code.ends_with(");")
+                || (ln.code.ends_with("\"") && !ln.code.ends_with("\"\"\""))
+                || (ln.code.ends_with("'") && !ln.code.ends_with("'''")))
+        let j = i + 1u64
+        while !single_line_done && j < n && j < i + 15u64 {
+            let cur = slines[j].code
+            let cur_low = to_ascii_lower(cur)
+            if cur_low.starts_with("def ") || cur_low.starts_with("async def ")
+                || cur_low.starts_with("function ") || cur_low.starts_with("pub fn ")
+                || cur_low.starts_with("fn ") || cur_low.starts_with("update ")
+            {
+                break
+            }
+            buf.push(" ")
+            buf.push(cur)
+            j += 1u64
+            if cur.contains(";") { break }
+            if lang != .Sql && (cur.ends_with(")") || cur.ends_with(");") || cur.ends_with("`") || cur.ends_with("\"\"\"") || cur.ends_with("'''")) {
+                break
+            }
+        }
+        let stripped_ctx = if lang == .Sql {
+            ""
+        } else if lang == .JsTs || lang == .Vue {
+            "${to_ascii_lower(web_strip_strings(prev_ctx))} ${to_ascii_lower(web_strip_strings(buf))}"
+        } else {
+            "${to_ascii_lower(strip_string_literals(prev_ctx))} ${to_ascii_lower(strip_string_literals(buf))}"
+        }
+        if lang == .Sql || f58_sql_has_exec_context(stripped_ctx) {
+            f58_check_sql_statement(rel_file, ln.line_no, fn_name, ln.raw, buf, mut out)
+        }
+        i = j
+    }
+}
+
+// ============================================================================
+// 4. FLAKY_TIMER_TEST (test_*.py, *.test.ts, *.spec.ts, etc.)
+// ============================================================================
+
+priv fn f58_is_zero_sleep_call(code: str, call_pos: u64, call_len: u64) -> bool {
+    let arg = extract_first_arg_expr(code, call_pos + call_len - 1u64).trim()
+    arg == "0" || arg == "0.0" || arg == "0u64"
+}
+
+priv fn f58_block_has_fake_clock_or_deadline(low: str) -> bool {
+    has_any_marker(low, [
+        "usefaketimers", "advancetimersbytime", "runalltimers",
+        "monkeypatch", "freezegun", "freeze_time", "time_machine",
+        "mock.patch", "@patch(", "mocker.patch", "fakeclock", "fake_clock",
+        "detclock", "clock.test", "deadline", "monotonic(", "perf_counter(",
+        "wait_for(", "waitfor(", "asyncio.event", "threading.event", ".wait(",
+    ])
+}
+
+priv fn analyze_flaky_timer_test(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !is_test_file_for_f58(rel_file) { return }
+    if lang != .Python && lang != .JsTs { return }
+    let slines = f58_clean_lines(raw_text, lang)
+    if slines.is_empty() { return }
+
+    let file_low = ""
+    for ln in slines {
+        file_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+        file_low.push("\n")
+    }
+    if f58_block_has_fake_clock_or_deadline(file_low) { return }
+
+    let has_assert_or_poll = has_any_marker(file_low, [
+        "assert ", "assertequal", "asserttrue", "assertfalse", "assertin",
+        "expect(", ".tobe(", ".toequal(", "tohavebeencalled", "while ", "for ",
+    ])
+    if !has_assert_or_poll { return }
+
+    let fn_name = "<test>"
+    for ln in slines {
+        if detect_fn_header(ln.code, lang) is .Some(nm) {
+            fn_name = nm
+        }
+        let stripped = if lang == .JsTs { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
+        let matched_call = ""
+        if lang == .Python {
+            if find_substr(stripped, "time.sleep(") is .Some(pos) && !f58_is_zero_sleep_call(ln.code, pos, 11u64) {
+                matched_call = "time.sleep"
+            } else if find_substr(stripped, "asyncio.sleep(") is .Some(pos) && !f58_is_zero_sleep_call(ln.code, pos, 14u64) {
+                matched_call = "asyncio.sleep"
+            }
+        } else {
+            if find_substr(stripped, "setTimeout(") is .Some(_) {
+                matched_call = "setTimeout"
+            }
+        }
+        if !matched_call.is_empty() {
+            out.push(RawFinding {
+                kind: .FlakyTimerTest,
+                severity: "MEDIUM",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: fn_name.clone(),
+                detail: "Test uses real wall-clock `${matched_call}(...)` paired with assertions/polling without fake-clock mocking (`vi.useFakeTimers`, `monkeypatch`, `freezegun`) or a bounded `deadline`",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: matched_call,
+                evidence_exception: "wall-clock sleep/timer in test causes CI flakiness under CPU load",
+            })
+        }
+    }
+}
+
+// ============================================================================
+// 5. VACUOUS_ASSERTION (test_*.py, *.test.ts, *.spec.ts, etc.)
+// ============================================================================
+
+priv fn f58_is_simple_comparable_expr(expr: str) -> bool {
+    let t = expr.trim()
+    if t.is_empty() || t.len() > 64u64 { return false }
+    // Side-effecting calls like `next(it) == next(it)` are NOT tautologies.
+    if t.contains("(") || t.contains(")") { return false }
+    true
+}
+
+priv fn f58_is_py_tautological_assert(code: str) -> Option<str> {
+    let stripped = strip_string_literals(code).trim()
+    let trimmed = code.trim()
+    if stripped.starts_with("assert ") {
+        let rest = trimmed[7..trimmed.len()].trim()
+        // Strip optional assertion message after top-level `,`
+        let expr = match find_substr(rest, ",") {
+            .Some(cp) => rest[0..cp].trim(),
+            .None => rest.clone(),
+        }
+        if expr == "True" || expr == "(True)" {
+            return .Some("assert True")
+        }
+        for op in [" == ", " is "] {
+            if find_substr(expr, op) is .Some(op_pos) {
+                let lhs = expr[0..op_pos].trim()
+                let rhs = expr[(op_pos + op.len())..expr.len()].trim()
+                if f58_is_simple_comparable_expr(lhs) && lhs == rhs && !rhs.contains(" and ") && !rhs.contains(" or ") {
+                    return .Some("assert ${lhs}${op}${rhs}")
+                }
+            }
+        }
+    }
+    if find_substr(stripped, "assertTrue(True)") is .Some(_) {
+        return .Some("assertTrue(True)")
+    }
+    if find_substr(stripped, "assertEqual(") is .Some(_) {
+        if find_substr(trimmed, "assertEqual(") is .Some(pos) {
+            let start = pos + 12u64
+            if find_substr(trimmed[start..trimmed.len()], ")") is .Some(rp) {
+                let inner = trimmed[start..(start + rp)].clone()
+                let parts = inner.split(",")
+                if parts.len() == 2u64 {
+                    let a = parts[0].trim()
+                    let b = parts[1].trim()
+                    if f58_is_simple_comparable_expr(a) && a == b {
+                        return .Some("assertEqual(${a}, ${b})")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn f58_is_js_tautological_assert(code: str) -> Option<str> {
+    let stripped = web_strip_strings(code).trim()
+    let trimmed = code.trim()
+    if find_substr(stripped, "expect(") is .Some(pos) {
+        let arg1 = extract_first_arg_expr(trimmed, pos + 6u64).trim()
+        let tail = trimmed[(pos + 7u64)..trimmed.len()]
+        let stail = stripped[(pos + 7u64)..stripped.len()]
+        if arg1 == "true" && stail.contains(").toBeTruthy()") {
+            return .Some("expect(true).toBeTruthy()")
+        }
+        if arg1 == "false" && stail.contains(").toBeFalsy()") {
+            return .Some("expect(false).toBeFalsy()")
+        }
+        for matcher in ["toBe(", "toEqual(", "toStrictEqual("] {
+            if find_substr(stail, matcher) is .Some(_) {
+                if find_substr(tail, matcher) is .Some(mp) {
+                    let arg2 = extract_first_arg_expr(tail, mp + matcher.len() - 1u64).trim()
+                    if f58_is_simple_comparable_expr(arg1) && arg1 == arg2 {
+                        return .Some("expect(${arg1}).${matcher}${arg2})")
+                    }
+                }
+            }
+        }
+    }
+    if stripped == "assert(true)" || stripped == "assert(true);" || stripped.starts_with("assert.ok(true)") {
+        return .Some("assert(true)")
+    }
+    .None
+}
+
+priv fn analyze_vacuous_assertion_py(
+    rel_file: str,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    let slines = f58_clean_lines(raw_text, .Python)
+    if slines.is_empty() { return }
+    let n = slines.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let ln = slines[i]
+        let is_test_def = ln.code.starts_with("def test_") || ln.code.starts_with("async def test_")
+        if !is_test_def {
+            // Still catch tautological asserts anywhere in a test file.
+            if f58_is_py_tautological_assert(ln.code) is .Some(expr) {
+                out.push(RawFinding {
+                    kind: .VacuousAssertion,
+                    severity: "MEDIUM",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: "<test>",
+                    detail: "Tautological assertion `${expr}` always passes regardless of behavior",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: expr,
+                    evidence_exception: "vacuous assertion provides zero regression protection",
+                })
+            }
+            i += 1u64
+            continue
+        }
+
+        let fn_name = detect_fn_header(ln.code, .Python) ?? "test"
+        let prev_skipped = i > 0u64 && has_any_marker(to_ascii_lower(slines[i - 1u64].code), ["@pytest.mark.skip", "@unittest.skip", "@skip", "@pytest.mark.xfail"])
+        let def_indent = ln.indent
+
+        // Single-line `def test_foo(): pass` or `def test_foo(): ...`
+        if find_substr(ln.code, ":") is .Some(cp) {
+            let after_colon = ln.code[(cp + 1u64)..ln.code.len()].trim()
+            if !after_colon.is_empty() {
+                if !prev_skipped && (after_colon == "pass" || after_colon == "...") {
+                    out.push(RawFinding {
+                        kind: .VacuousAssertion,
+                        severity: "MEDIUM",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_name.clone(),
+                        detail: "Test function `${fn_name}` only executes `${after_colon}` with zero assertions",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: fn_name.clone(),
+                        evidence_exception: "empty/pass-only test body verifies nothing",
+                    })
+                } else if f58_is_py_tautological_assert(after_colon) is .Some(expr) {
+                    out.push(RawFinding {
+                        kind: .VacuousAssertion,
+                        severity: "MEDIUM",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_name,
+                        detail: "Test function `${fn_name}` contains tautological assertion `${expr}`",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: expr,
+                        evidence_exception: "vacuous assertion provides zero regression protection",
+                    })
+                }
+                i += 1u64
+                continue
+            }
+        }
+
+        // Multi-line Python test function body.
+        let body_stmts: u64 = 0u64
+        let only_pass = true
+        let j = i + 1u64
+        while j < n && slines[j].indent > def_indent {
+            let bln = slines[j]
+            body_stmts += 1u64
+            if bln.code != "pass" && bln.code != "..." {
+                only_pass = false
+            }
+            if f58_is_py_tautological_assert(bln.code) is .Some(expr) {
+                out.push(RawFinding {
+                    kind: .VacuousAssertion,
+                    severity: "MEDIUM",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: bln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Test function `${fn_name}` contains tautological assertion `${expr}`",
+                    snippet: redact_secret_snippet(bln.raw),
+                    evidence_target: expr,
+                    evidence_exception: "vacuous assertion provides zero regression protection",
+                })
+            }
+            j += 1u64
+        }
+        if !prev_skipped && body_stmts > 0u64 && only_pass {
+            out.push(RawFinding {
+                kind: .VacuousAssertion,
+                severity: "MEDIUM",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: fn_name.clone(),
+                detail: "Test function `${fn_name}` only executes `pass` with zero meaningful assertions",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: fn_name.clone(),
+                evidence_exception: "empty/pass-only test body verifies nothing",
+            })
+        }
+        i = j
+    }
+}
+
+priv fn analyze_vacuous_assertion_js(
+    rel_file: str,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    let slines = f58_clean_lines(raw_text, .JsTs)
+    if slines.is_empty() { return }
+    let fn_name = "<test>"
+    let n = slines.len()
+    for i in 0..n {
+        let ln = slines[i]
+        let stripped = web_strip_strings(ln.code)
+        if detect_fn_header(ln.code, .JsTs) is .Some(nm) { fn_name = nm }
+
+        // Empty `test("...", () => {})` / `it("...", () => {})` (excluding `.skip` / `.todo`)
+        let is_test_call = (stripped.starts_with("test(") || stripped.starts_with("it("))
+            && !stripped.contains(".skip(") && !stripped.contains(".todo(")
+        if is_test_call {
+            let compact = stripped.replace(" ", "")
+            if compact.contains("()=>{}") || compact.contains("function(){}") {
+                out.push(RawFinding {
+                    kind: .VacuousAssertion,
+                    severity: "MEDIUM",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Empty test case with zero assertions",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: "empty test body",
+                    evidence_exception: "empty test callback verifies nothing",
+                })
+                continue
+            }
+        }
+        if f58_is_js_tautological_assert(ln.code) is .Some(expr) {
+            out.push(RawFinding {
+                kind: .VacuousAssertion,
+                severity: "MEDIUM",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: fn_name.clone(),
+                detail: "Tautological assertion `${expr}` always passes regardless of behavior",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: expr,
+                evidence_exception: "vacuous assertion provides zero regression protection",
+            })
+        }
+    }
+}
+
+priv fn analyze_vacuous_assertion(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !is_test_file_for_f58(rel_file) { return }
+    if lang == .Python {
+        analyze_vacuous_assertion_py(rel_file, raw_text, mut out)
+    } else if lang == .JsTs {
+        analyze_vacuous_assertion_js(rel_file, raw_text, mut out)
+    }
+}
+
+/// Entrypoint running all applicable F58 detectors on one source file.
+priv fn analyze_f58_file(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !f58_might_have_hazard(raw_text, lang, rel_file) { return }
+    if lang == .JsTs || lang == .Vue {
+        analyze_multi_tab_identity_race(rel_file, lang, raw_text, mut out)
+    }
+    if lang == .JsTs || lang == .Vue || lang == .Python {
+        analyze_cancelled_state_commit(rel_file, lang, raw_text, mut out)
+    }
+    if lang == .Sql || lang == .Python || lang == .JsTs || lang == .Vue || lang == .Go || lang == .Rust || lang == .Blood {
+        analyze_non_terminal_sql_update(rel_file, lang, raw_text, mut out)
+    }
+    if (lang == .Python || lang == .JsTs) && is_test_file_for_f58(rel_file) {
+        analyze_flaky_timer_test(rel_file, lang, raw_text, mut out)
+        analyze_vacuous_assertion(rel_file, lang, raw_text, mut out)
+    }
+}

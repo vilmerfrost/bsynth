@@ -14,6 +14,17 @@ pub enum HazardKind {
     VueAsyncRace,
     BicepStateHazard,
     StaleAsyncResponse,
+    MultiTabIdentityRace,
+    CancelledStateCommit,
+    NonTerminalSqlUpdate,
+    FlakyTimerTest,
+    VacuousAssertion,
+    BloodPgidCleanup,
+    BloodPipeDeadlock,
+    BloodSymlinkExecEscape,
+    BloodNonAtomicStateWrite,
+    BloodLoopFsync,
+    BloodStaleIndexAfterDrop,
 }
 
 pub fn HazardKind.all() -> Vec<HazardKind> {
@@ -29,6 +40,17 @@ pub fn HazardKind.all() -> Vec<HazardKind> {
         .BicepStateHazard,
         .StaleAsyncResponse,
         .LockFileRace,
+        .MultiTabIdentityRace,
+        .CancelledStateCommit,
+        .NonTerminalSqlUpdate,
+        .FlakyTimerTest,
+        .VacuousAssertion,
+        .BloodPgidCleanup,
+        .BloodPipeDeadlock,
+        .BloodSymlinkExecEscape,
+        .BloodNonAtomicStateWrite,
+        .BloodLoopFsync,
+        .BloodStaleIndexAfterDrop,
     ]
 }
 
@@ -45,6 +67,17 @@ pub fn HazardKind.code(h: HazardKind) -> str {
         .VueAsyncRace => "VUE_ASYNC_RACE",
         .BicepStateHazard => "BICEP_STATE_HAZARD",
         .StaleAsyncResponse => "STALE_ASYNC_RESPONSE",
+        .MultiTabIdentityRace => "MULTI_TAB_IDENTITY_RACE",
+        .CancelledStateCommit => "CANCELLED_STATE_COMMIT",
+        .NonTerminalSqlUpdate => "NON_TERMINAL_SQL_UPDATE",
+        .FlakyTimerTest => "FLAKY_TIMER_TEST",
+        .VacuousAssertion => "VACUOUS_ASSERTION",
+        .BloodPgidCleanup => "BLOOD_PGID_CLEANUP",
+        .BloodPipeDeadlock => "BLOOD_PIPE_DEADLOCK",
+        .BloodSymlinkExecEscape => "BLOOD_SYMLINK_EXEC_ESCAPE",
+        .BloodNonAtomicStateWrite => "BLOOD_NON_ATOMIC_STATE_WRITE",
+        .BloodLoopFsync => "BLOOD_LOOP_FSYNC",
+        .BloodStaleIndexAfterDrop => "BLOOD_STALE_INDEX_AFTER_DROP",
     }
 }
 
@@ -60,29 +93,41 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     if code == "VUE_ASYNC_RACE" { return .Some(.VueAsyncRace) }
     if code == "BICEP_STATE_HAZARD" { return .Some(.BicepStateHazard) }
     if code == "STALE_ASYNC_RESPONSE" { return .Some(.StaleAsyncResponse) }
+    if code == "MULTI_TAB_IDENTITY_RACE" { return .Some(.MultiTabIdentityRace) }
+    if code == "CANCELLED_STATE_COMMIT" { return .Some(.CancelledStateCommit) }
+    if code == "NON_TERMINAL_SQL_UPDATE" { return .Some(.NonTerminalSqlUpdate) }
+    if code == "FLAKY_TIMER_TEST" { return .Some(.FlakyTimerTest) }
+    if code == "VACUOUS_ASSERTION" { return .Some(.VacuousAssertion) }
+    if code == "BLOOD_PGID_CLEANUP" { return .Some(.BloodPgidCleanup) }
+    if code == "BLOOD_PIPE_DEADLOCK" { return .Some(.BloodPipeDeadlock) }
+    if code == "BLOOD_SYMLINK_EXEC_ESCAPE" { return .Some(.BloodSymlinkExecEscape) }
+    if code == "BLOOD_NON_ATOMIC_STATE_WRITE" { return .Some(.BloodNonAtomicStateWrite) }
+    if code == "BLOOD_LOOP_FSYNC" { return .Some(.BloodLoopFsync) }
+    if code == "BLOOD_STALE_INDEX_AFTER_DROP" { return .Some(.BloodStaleIndexAfterDrop) }
     .None
 }
 
 /// Canonical `(buggy_model, fixed_model, deterministic_proof_seed)` pair for each hazard class.
 pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
     match h {
-        .NonAtomicStateWrite => (.LockLeaseBuggy, .LockLeaseFixed, 0x51a7000000000001u64),
-        .UnlockedRmw => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64),
-        .RenameWithoutFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
+        .NonAtomicStateWrite | .BloodNonAtomicStateWrite => (.LockLeaseBuggy, .LockLeaseFixed, 0x51a7000000000001u64),
+        .UnlockedRmw | .BloodStaleIndexAfterDrop => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64),
+        .RenameWithoutFsync | .BloodLoopFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
         .LeaseWithoutFencing => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
-        .ToctouCheckThenAct => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
-        .LockFileRace => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
-        .SqliteUnsafeTx => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
+        .ToctouCheckThenAct | .LockFileRace | .FlakyTimerTest | .VacuousAssertion | .BloodSymlinkExecEscape => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
+        .SqliteUnsafeTx | .NonTerminalSqlUpdate => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
         .WorkflowConcurrencyRace => (.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x51a7000000000001u64),
         .VueAsyncRace => (.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64),
         .BicepStateHazard => (.BicepDeployBuggy, .BicepDeployFixed, 0x51a7000000000001u64),
-        .StaleAsyncResponse => (.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64),
+        .StaleAsyncResponse | .MultiTabIdentityRace | .CancelledStateCommit => (.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64),
+        .BloodPgidCleanup | .BloodPipeDeadlock => (.QueueWorkerBuggy, .QueueWorkerFixed, 0x51a7000000000001u64),
     }
 }
 
 pub fn HazardKind.severity(h: HazardKind) -> str {
     match h {
         .LeaseWithoutFencing => "CRITICAL",
+        .FlakyTimerTest | .VacuousAssertion => "MEDIUM",
         .NonAtomicStateWrite
         | .UnlockedRmw
         | .RenameWithoutFsync
@@ -92,7 +137,16 @@ pub fn HazardKind.severity(h: HazardKind) -> str {
         | .WorkflowConcurrencyRace
         | .VueAsyncRace
         | .BicepStateHazard
-        | .StaleAsyncResponse => "HIGH",
+        | .StaleAsyncResponse
+        | .MultiTabIdentityRace
+        | .CancelledStateCommit
+        | .NonTerminalSqlUpdate
+        | .BloodPgidCleanup
+        | .BloodPipeDeadlock
+        | .BloodSymlinkExecEscape
+        | .BloodNonAtomicStateWrite
+        | .BloodLoopFsync
+        | .BloodStaleIndexAfterDrop => "HIGH",
     }
 }
 
@@ -109,6 +163,17 @@ pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
         .VueAsyncRace => 8u64,
         .BicepStateHazard => 9u64,
         .StaleAsyncResponse => 10u64,
+        .MultiTabIdentityRace => 11u64,
+        .CancelledStateCommit => 12u64,
+        .NonTerminalSqlUpdate => 13u64,
+        .BloodPgidCleanup => 14u64,
+        .BloodPipeDeadlock => 15u64,
+        .BloodSymlinkExecEscape => 16u64,
+        .BloodNonAtomicStateWrite => 17u64,
+        .BloodLoopFsync => 18u64,
+        .BloodStaleIndexAfterDrop => 19u64,
+        .FlakyTimerTest => 20u64,
+        .VacuousAssertion => 21u64,
     }
 }
 
@@ -125,6 +190,17 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .VueAsyncRace => "Vue async watch/watchEffect fetch without AbortController/sequence fencing or unguarded double-submit async mutation",
         .BicepStateHazard => "Azure Bicep catastrophic state-loss or idempotency hazard (Complete mode wipe, disabled/missing soft-delete/purge-protection/backup, or non-idempotent deploymentScript)",
         .StaleAsyncResponse => "Async watch/watchEffect/useEffect or reactive loader awaits an async call and overwrites shared/reactive state without an AbortController, cleanup hook, request sequence ID, or cancelled/stale guard",
+        .MultiTabIdentityRace => "Writes identity keys to localStorage or reads cached identity across await without a 'storage' event listener, BroadcastChannel, or version/tab-token guard",
+        .CancelledStateCommit => "Commits state after await inside a cancellable/effect block without checking signal.aborted or cancelled after the await",
+        .NonTerminalSqlUpdate => "SQL UPDATE transitions status/state without constraining prior state or version in WHERE, risking overwriting terminal states",
+        .FlakyTimerTest => "Test uses real wall-clock sleep/setTimeout with assertions or polling without fake timers, mocking, or a bounded monotonic deadline",
+        .VacuousAssertion => "Test contains tautological assertion (assert True, x == x, expect(1).toBe(1)) or empty/pass-only test body",
+        .BloodPgidCleanup => "Blood code spawns child processes with timeout/cancellation without process-group reaping (setpgid + killpg / negative PID kill)",
+        .BloodPipeDeadlock => "Blood code reads child stdout/stderr pipes after wait() or drains stdout then stderr sequentially without concurrent drain/temp file",
+        .BloodSymlinkExecEscape => "Blood code calls canonicalize/realpath/Fs.resolve on a Python/venv interpreter path, escaping .venv/bin/python into system Python",
+        .BloodNonAtomicStateWrite => "Blood code calls direct Fs.write to persistent state/lock/index/config files without explicit atomic temp-file + rename",
+        .BloodLoopFsync => "Blood code calls fsync/sync_all/Fs.write inside a loop over items instead of batching or using non-fsync buffered/atomic writes",
+        .BloodStaleIndexAfterDrop => "Blood code removes/pops elements from a collection during forward-index iteration or reuses a cached index after drop",
     }
 }
 
@@ -141,6 +217,17 @@ pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: 
         .VueAsyncRace => "In ${file}:${line} (${func}), cancel stale fetches with `AbortController` + `onCleanup(() => controller.abort())` (or fence commits with a monotonic `requestId`), and guard async submit handlers with `if (isSubmitting.value) return`.",
         .BicepStateHazard => "In ${file}:${line} (${func}), use `mode: 'Incremental'`, enable soft-delete/purge-protection/backup durability policies on stateful Azure resources, and guard `deploymentScripts` with deterministic `forceUpdateTag`, `cleanupPreference: 'OnSuccess'`, and idempotent script logic.",
         .StaleAsyncResponse => "In ${file}:${line} (${func}), cancel stale requests with `AbortController` + cleanup (`onCleanup`/`onWatcherCleanup`/`return () => controller.abort()`), or fence state writes after `await` with a monotonic sequence counter (`const id = ++reqSeq; if (id !== reqSeq) return`) or a `cancelled` flag.",
+        .MultiTabIdentityRace => "In ${file}:${line} (${func}), coordinate identity updates across tabs with `window.addEventListener('storage', ...)` or `BroadcastChannel` and verify a tab/session version token across async boundaries.",
+        .CancelledStateCommit => "In ${file}:${line} (${func}), pass `{ signal: controller.signal }` to async requests and check `if (signal.aborted || cancelled) return` immediately after every `await` before committing state.",
+        .NonTerminalSqlUpdate => "In ${file}:${line} (${func}), constrain the SQL `WHERE` clause with the expected prior state (`AND status IN (...)` / `AND status = ...` / `AND status != 'completed'`) or optimistic `AND version = ...`.",
+        .FlakyTimerTest => "In ${file}:${line} (${func}), replace real wall-clock sleep/setTimeout with fake timers (`vi.useFakeTimers`, `monkeypatch`, `freezegun`), event synchronization, or a bounded monotonic `deadline`.",
+        .VacuousAssertion => "In ${file}:${line} (${func}), replace the tautological assertion or empty/pass-only body with a behavioral assertion checking actual outputs/state transitions.",
+        .BloodPgidCleanup => "In ${file}:${line} (${func}), put spawned child processes in their own process group (`setpgid` / `setsid`) and reap the whole group via `killpg(pgid, SIGKILL)` / `kill(-pid, SIGKILL)` on timeout or cancellation.",
+        .BloodPipeDeadlock => "In ${file}:${line} (${func}), drain child stdout and stderr concurrently (`scope { fork { ... } }`, non-blocking `poll`, or temp-file redirection) before calling `child.wait()`.",
+        .BloodSymlinkExecEscape => "In ${file}:${line} (${func}), preserve `.venv/bin/python` without calling `canonicalize`/`realpath`/`Fs.resolve`; use `std.sys.Fs.stat_follow_os` to probe existence without leaving the venv.",
+        .BloodNonAtomicStateWrite => "In ${file}:${line} (${func}), write persistent state/lock/index/config via a sibling temp file + `Fs.rename` or `std.sys.Fs.write_atomic` / `std.sys.Fs.write_durable`.",
+        .BloodLoopFsync => "In ${file}:${line} (${func}), batch writes into memory or use non-fsync buffered/`Fs.write_atomic` writes inside the loop, calling `fsync` / `Fs.write` once after the loop.",
+        .BloodStaleIndexAfterDrop => "In ${file}:${line} (${func}), use `.retain { ... }`, iterate in reverse (`while i > 0 { i -= 1; ... }`), or re-lookup indices after `remove`/`swap_remove`/`pop`.",
     }
 }
 
@@ -254,6 +341,7 @@ priv enum SourceLang {
     Vue,
     Bicep,
     Shell,
+    Sql,
 }
 
 priv struct RawFinding {
@@ -539,6 +627,7 @@ priv fn detect_lang(name: str) -> Option<SourceLang> {
     if name.ends_with(".vue") { return .Some(.Vue) }
     if name.ends_with(".bicep") { return .Some(.Bicep) }
     if name.ends_with(".sh") || name.ends_with(".bash") { return .Some(.Shell) }
+    if name.ends_with(".sql") { return .Some(.Sql) }
     .None
 }
 
@@ -811,7 +900,7 @@ priv fn strip_line_comment(line: str, lang: SourceLang) -> str {
             quote = b
             continue
         }
-        if b == 35 || b == 47 {
+        if b == 35 || b == 47 || b == 45 {
             match lang {
                 .Python | .GhWorkflow | .Shell => {
                     if b == 35u8 {
@@ -820,6 +909,11 @@ priv fn strip_line_comment(line: str, lang: SourceLang) -> str {
                 },
                 .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep => {
                     if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                        return line[0..i].clone()
+                    }
+                },
+                .Sql => {
+                    if b == 45u8 && i + 1u64 < n && line.byte(i + 1u64) == 45u8 {
                         return line[0..i].clone()
                     }
                 },
@@ -1015,7 +1109,7 @@ priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
             }
             .None
         },
-        .GhWorkflow | .Bicep | .Shell => .None,
+        .GhWorkflow | .Bicep | .Shell | .Sql => .None,
         .JsTs | .Vue => {
             if find_substr(trimmed, "function ") is .Some(pos) {
                 let nm = extract_ident_after(trimmed, pos + 9u64)
@@ -1201,7 +1295,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
 
         let no_block = match lang {
             .Rust => strip_block_comments_line(mask_rust_lifetimes(raw_ln), mut in_block_comment),
-            .JsTs | .Blood | .Go | .Vue | .Bicep => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .JsTs | .Blood | .Go | .Vue | .Bicep | .Sql => strip_block_comments_line(raw_ln, mut in_block_comment),
             .Python => python_code_line(raw_ln, mut py_triple),
             .GhWorkflow | .Shell => raw_ln.clone(),
         }
@@ -1845,7 +1939,7 @@ priv fn is_direct_write_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("std::fs::write(")
                 || stripped.contains("tokio::fs::write(")
         },
-        .GhWorkflow | .Bicep | .Shell => false,
+        .GhWorkflow | .Bicep | .Shell | .Sql => false,
     }
 }
 
@@ -1941,7 +2035,7 @@ priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
         .Go => code.contains("os.Rename("),
         .Blood => code.contains("Fs.rename("),
         .Rust => code.contains("fs::rename("),
-        .GhWorkflow | .Bicep | .Shell => false,
+        .GhWorkflow | .Bicep | .Shell | .Sql => false,
     }
     if !candidate { return false }
     match lang {
@@ -1967,7 +2061,7 @@ priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("std::fs::rename(")
                 || stripped.contains("tokio::fs::rename(")
         },
-        .GhWorkflow | .Bicep | .Shell => false,
+        .GhWorkflow | .Bicep | .Shell | .Sql => false,
     }
 }
 
@@ -2038,7 +2132,7 @@ priv fn extract_read_target(code: str, lang: SourceLang) -> Option<str> {
             }
             .None
         },
-        .GhWorkflow | .Bicep | .Shell => .None,
+        .GhWorkflow | .Bicep | .Shell | .Sql => .None,
     }
 }
 
@@ -2332,7 +2426,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
         .Blood => code.contains("Fs.exists("),
         .Go => code.contains("os.Stat("),
         .Rust => code.contains(".exists()") || code.contains(".is_file()"),
-        .GhWorkflow | .Bicep | .Shell => false,
+        .GhWorkflow | .Bicep | .Shell | .Sql => false,
     }
     if !candidate { return .None }
     let stripped = strip_string_literals(code)
@@ -2445,7 +2539,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             .None
         },
-        .GhWorkflow | .Bicep | .Shell => .None,
+        .GhWorkflow | .Bicep | .Shell | .Sql => .None,
     }
 }
 
@@ -2561,7 +2655,7 @@ priv fn act_is_wrapped_in_try_catch(lines: Vec<SourceLine>, act_idx: u64, lang: 
             }
             false
         },
-        .GhWorkflow | .Bicep | .Shell => false,
+        .GhWorkflow | .Bicep | .Shell | .Sql => false,
     }
 }
 
@@ -2738,7 +2832,7 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
                     || stripped.contains("fs::set_permissions(")
             }
         },
-        .GhWorkflow | .Bicep | .Shell => false,
+        .GhWorkflow | .Bicep | .Shell | .Sql => false,
     }
 }
 
@@ -4129,9 +4223,13 @@ priv fn analyze_source_file(
     let before = raw_findings.len()
     match lang {
         .GhWorkflow => analyze_gh_workflow(rel_file, raw_text, mut raw_findings),
-        .Vue => analyze_vue_file(rel_file, raw_text, mut raw_findings),
+        .Vue => {
+            analyze_vue_file(rel_file, raw_text, mut raw_findings)
+            analyze_f58_file(rel_file, lang, raw_text, mut raw_findings)
+        },
         .Bicep => analyze_bicep_file(rel_file, raw_text, mut raw_findings),
         .Shell => analyze_shell_file(rel_file, raw_text, mut raw_findings),
+        .Sql => analyze_f58_file(rel_file, .Sql, raw_text, mut raw_findings),
         .JsTs => {
             if jsts_might_have_fs_hazard(raw_text) || text_might_have_sqlite(raw_text) {
                 let blocks = extract_fn_blocks(raw_text, lang)
@@ -4140,10 +4238,18 @@ priv fn analyze_source_file(
             if web_might_have_async_race(raw_text) {
                 analyze_web_async_races(rel_file, .JsTs, raw_text, mut raw_findings)
             }
+            analyze_f58_file(rel_file, .JsTs, raw_text, mut raw_findings)
         },
-        .Python | .Blood | .Go | .Rust => {
+        .Blood => {
+            let blocks = extract_fn_blocks(raw_text, .Blood)
+            analyze_file_blocks(rel_file, .Blood, raw_text, blocks, mut raw_findings)
+            analyze_blood_systems_hazards(rel_file, raw_text, blocks, mut raw_findings)
+            analyze_f58_file(rel_file, .Blood, raw_text, mut raw_findings)
+        },
+        .Python | .Go | .Rust => {
             let blocks = extract_fn_blocks(raw_text, lang)
             analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
+            analyze_f58_file(rel_file, lang, raw_text, mut raw_findings)
         },
     }
     for i in before..raw_findings.len() {
@@ -4282,33 +4388,13 @@ priv fn finalize_scan_report(
     raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
     let bsum = apply_baseline(baseline, scope, mut raw_findings, mut suppressed)?
     // Count totals across every class before applying --max-findings cap.
-    let c_non_atomic: u64 = 0u64
-    let c_rmw: u64 = 0u64
-    let c_rename: u64 = 0u64
-    let c_lease: u64 = 0u64
-    let c_toctou: u64 = 0u64
-    let c_lock_race: u64 = 0u64
-    let c_sqlite: u64 = 0u64
-    let c_workflow: u64 = 0u64
-    let c_vue: u64 = 0u64
-    let c_bicep: u64 = 0u64
-    let c_stale_async: u64 = 0u64
+    let class_counts = Map.new<str, u64>()
     let by_severity: Vec<u64> = [0, 0, 0, 0]
     for rf in raw_findings {
         by_severity[severity_level_rank(raw_finding_severity(rf))] += 1
-        match rf.kind {
-            .NonAtomicStateWrite => { c_non_atomic = c_non_atomic + 1u64 },
-            .UnlockedRmw => { c_rmw = c_rmw + 1u64 },
-            .RenameWithoutFsync => { c_rename = c_rename + 1u64 },
-            .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
-            .ToctouCheckThenAct => { c_toctou = c_toctou + 1u64 },
-            .LockFileRace => { c_lock_race = c_lock_race + 1u64 },
-            .SqliteUnsafeTx => { c_sqlite = c_sqlite + 1u64 },
-            .WorkflowConcurrencyRace => { c_workflow = c_workflow + 1u64 },
-            .VueAsyncRace => { c_vue = c_vue + 1u64 },
-            .BicepStateHazard => { c_bicep = c_bicep + 1u64 },
-            .StaleAsyncResponse => { c_stale_async = c_stale_async + 1u64 },
-        }
+        let code = rf.kind.code()
+        let prev = class_counts.lookup(code) ?? 0u64
+        class_counts.insert(code, prev + 1u64)
     }
 
     let total_hazards = raw_findings.len()
@@ -4318,100 +4404,20 @@ priv fn finalize_scan_report(
         max_findings
     }
 
-    // Cache at most one shrunk proof template per HazardKind (11 total) to keep `--prove` <1 ms even on mega-repos.
-    let cache_lease: Option<HazardProof> = .None
-    let cache_non_atomic: Option<HazardProof> = .None
-    let cache_rmw: Option<HazardProof> = .None
-    let cache_rename: Option<HazardProof> = .None
-    let cache_toctou: Option<HazardProof> = .None
-    let cache_lock_race: Option<HazardProof> = .None
-    let cache_sqlite: Option<HazardProof> = .None
-    let cache_workflow: Option<HazardProof> = .None
-    let cache_vue: Option<HazardProof> = .None
-    let cache_bicep: Option<HazardProof> = .None
-    let cache_stale_async: Option<HazardProof> = .None
+    // Cache at most one shrunk proof template per HazardKind to keep `--prove` <1 ms even on mega-repos.
+    let proof_cache = Map.new<str, HazardProof>()
 
     let findings = Vec.with_capacity<ScanFinding>(cap)
     for idx in 0..cap {
         let rf = raw_findings[idx]
         let proof_opt: Option<HazardProof> = if prove {
-            let tpl = match rf.kind {
-                .LeaseWithoutFencing => {
-                    if cache_lease is .Some(p) { p } else {
-                        let p = prove_hazard_template(.LeaseWithoutFencing)
-                        cache_lease = .Some(p.clone())
-                        p
-                    }
-                },
-                .NonAtomicStateWrite => {
-                    if cache_non_atomic is .Some(p) { p } else {
-                        let p = prove_hazard_template(.NonAtomicStateWrite)
-                        cache_non_atomic = .Some(p.clone())
-                        p
-                    }
-                },
-                .UnlockedRmw => {
-                    if cache_rmw is .Some(p) { p } else {
-                        let p = prove_hazard_template(.UnlockedRmw)
-                        cache_rmw = .Some(p.clone())
-                        p
-                    }
-                },
-                .RenameWithoutFsync => {
-                    if cache_rename is .Some(p) { p } else {
-                        let p = prove_hazard_template(.RenameWithoutFsync)
-                        cache_rename = .Some(p.clone())
-                        p
-                    }
-                },
-                .ToctouCheckThenAct => {
-                    if cache_toctou is .Some(p) { p } else {
-                        let p = prove_hazard_template(.ToctouCheckThenAct)
-                        cache_toctou = .Some(p.clone())
-                        p
-                    }
-                },
-                .LockFileRace => {
-                    if cache_lock_race is .Some(p) { p } else {
-                        let p = prove_hazard_template(.LockFileRace)
-                        cache_lock_race = .Some(p.clone())
-                        p
-                    }
-                },
-                .SqliteUnsafeTx => {
-                    if cache_sqlite is .Some(p) { p } else {
-                        let p = prove_hazard_template(.SqliteUnsafeTx)
-                        cache_sqlite = .Some(p.clone())
-                        p
-                    }
-                },
-                .WorkflowConcurrencyRace => {
-                    if cache_workflow is .Some(p) { p } else {
-                        let p = prove_hazard_template(.WorkflowConcurrencyRace)
-                        cache_workflow = .Some(p.clone())
-                        p
-                    }
-                },
-                .VueAsyncRace => {
-                    if cache_vue is .Some(p) { p } else {
-                        let p = prove_hazard_template(.VueAsyncRace)
-                        cache_vue = .Some(p.clone())
-                        p
-                    }
-                },
-                .BicepStateHazard => {
-                    if cache_bicep is .Some(p) { p } else {
-                        let p = prove_hazard_template(.BicepStateHazard)
-                        cache_bicep = .Some(p.clone())
-                        p
-                    }
-                },
-                .StaleAsyncResponse => {
-                    if cache_stale_async is .Some(p) { p } else {
-                        let p = prove_hazard_template(.StaleAsyncResponse)
-                        cache_stale_async = .Some(p.clone())
-                        p
-                    }
+            let code = rf.kind.code()
+            let tpl = match proof_cache.lookup(code) {
+                .Some(p) => p,
+                .None => {
+                    let p = prove_hazard_template(rf.kind)
+                    proof_cache.insert(code, p.clone())
+                    p
                 },
             }
             .Some(instantiate_hazard_proof(tpl, rf))
@@ -4435,19 +4441,46 @@ priv fn finalize_scan_report(
         })
     }
 
-    let counts: Vec<HazardClassCount> = [
-        HazardClassCount { hazard: HazardKind.LeaseWithoutFencing.code(), count: c_lease },
-        HazardClassCount { hazard: HazardKind.LockFileRace.code(), count: c_lock_race },
-        HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: c_non_atomic },
-        HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: c_rmw },
-        HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
-        HazardClassCount { hazard: HazardKind.ToctouCheckThenAct.code(), count: c_toctou },
-        HazardClassCount { hazard: HazardKind.SqliteUnsafeTx.code(), count: c_sqlite },
-        HazardClassCount { hazard: HazardKind.WorkflowConcurrencyRace.code(), count: c_workflow },
-        HazardClassCount { hazard: HazardKind.VueAsyncRace.code(), count: c_vue },
-        HazardClassCount { hazard: HazardKind.BicepStateHazard.code(), count: c_bicep },
-        HazardClassCount { hazard: HazardKind.StaleAsyncResponse.code(), count: c_stale_async },
+    // Keep the 11 core polyglot classes always present in `counts_by_class` and append any
+    // triggered F58/F60 classes so existing consumers and Torture #2 remain 100% compatible.
+    let core_kinds: Vec<HazardKind> = [
+        .LeaseWithoutFencing,
+        .LockFileRace,
+        .NonAtomicStateWrite,
+        .UnlockedRmw,
+        .RenameWithoutFsync,
+        .ToctouCheckThenAct,
+        .SqliteUnsafeTx,
+        .WorkflowConcurrencyRace,
+        .VueAsyncRace,
+        .BicepStateHazard,
+        .StaleAsyncResponse,
     ]
+    let counts = Vec.new<HazardClassCount>()
+    for hk in core_kinds {
+        let code = hk.code()
+        counts.push(HazardClassCount { hazard: code.clone(), count: class_counts.lookup(code) ?? 0u64 })
+    }
+    let extra_kinds: Vec<HazardKind> = [
+        .MultiTabIdentityRace,
+        .CancelledStateCommit,
+        .NonTerminalSqlUpdate,
+        .FlakyTimerTest,
+        .VacuousAssertion,
+        .BloodPgidCleanup,
+        .BloodPipeDeadlock,
+        .BloodSymlinkExecEscape,
+        .BloodNonAtomicStateWrite,
+        .BloodLoopFsync,
+        .BloodStaleIndexAfterDrop,
+    ]
+    for hk in extra_kinds {
+        let code = hk.code()
+        let cnt = class_counts.lookup(code) ?? 0u64
+        if cnt > 0u64 {
+            counts.push(HazardClassCount { hazard: code, count: cnt })
+        }
+    }
 
     ScanReport {
         baselined_count: bsum.baselined_count,
@@ -4535,7 +4568,7 @@ priv fn scan_scoped_files(
         }
         files_scanned = files_scanned + 1u64
         lines_scanned = lines_scanned + line_count
-        if !file_might_have_hazard(text, lang) {
+        if !file_might_have_hazard(text, lang) && !f58_might_have_hazard(text, lang, rel) && !(lang == .Blood && f60_blood_might_have_hazard(text)) {
             continue
         }
         let rows = Vec.new<RawFinding>()
@@ -4544,6 +4577,10 @@ priv fn scan_scoped_files(
         for row in rows {
             raw_findings.push(row.clone())
         }
+    }
+
+    if try_load_repo_index(cfg.repo_path) is .Some(idx_view) {
+        enrich_findings_from_index(idx_view, mut raw_findings)
     }
 
     let files_skipped: u64 = 0
@@ -4626,7 +4663,7 @@ priv fn scan_file_with_baseline(file_path: str, prove: bool, max_findings: u64, 
                         } else {
                             files_scanned = 1u64
                             lines_scanned = line_count
-                            if file_might_have_hazard(text, lang) {
+                            if file_might_have_hazard(text, lang) || f58_might_have_hazard(text, lang, file_path) || (lang == .Blood && f60_blood_might_have_hazard(text)) {
                                 analyze_source_file(file_path, lang, text, mut raw_findings)
                                 annotate_pragmas_with_audit(text, lang, today, mut raw_findings, mut invalid_suppressions)
                             }
@@ -4769,7 +4806,7 @@ priv fn verify_balanced_delimiters(text: str, lang: SourceLang) -> (bool, str) {
 
     for raw_ln in text.lines() {
         let no_block = match lang {
-            .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep | .Sql => strip_block_comments_line(raw_ln, mut in_block_comment),
             .Python | .GhWorkflow | .Shell => raw_ln.clone(),
         }
         let code = strip_line_comment(no_block, lang)
@@ -4835,7 +4872,7 @@ pub fn verify_hardened_file_contract(
         return (false, "unsupported file language for '${rel_file}'")
     }
     // Nightwatch checks Python with ast.parse, including multiline literals.
-    if lang != .Python && lang != .GhWorkflow && lang != .Vue && lang != .Shell {
+    if lang != .Python && lang != .GhWorkflow && lang != .Vue && lang != .Shell && lang != .Sql {
         let (bal_ok, bal_msg) = verify_balanced_delimiters(text, lang)
         if !bal_ok {
             return (false, "post-fix '${rel_file}' failed syntax check: ${bal_msg}")
@@ -4855,7 +4892,7 @@ pub fn verify_hardened_file_contract(
         return (false, "post-fix scan still found ${raw_findings.len()} hazard(s): ${first.kind.code()} at ${first.file}:${first.line} (${first.function})")
     }
 
-    if lang == .GhWorkflow || lang == .Bicep || lang == .Shell {
+    if lang == .GhWorkflow || lang == .Bicep || lang == .Shell || lang == .Sql {
         let low_all = to_ascii_lower(text)
         return match kind {
             .WorkflowConcurrencyRace => {
@@ -5000,7 +5037,18 @@ pub fn verify_hardened_file_contract(
             }
             (true, "verified stale-async-response guard with 0 remaining hazards")
         },
-        .BicepStateHazard => (true, "verified Bicep state/durability hardening with 0 remaining hazards"),
+        .BicepStateHazard
+        | .MultiTabIdentityRace
+        | .CancelledStateCommit
+        | .NonTerminalSqlUpdate
+        | .FlakyTimerTest
+        | .VacuousAssertion
+        | .BloodPgidCleanup
+        | .BloodPipeDeadlock
+        | .BloodSymlinkExecEscape
+        | .BloodNonAtomicStateWrite
+        | .BloodLoopFsync
+        | .BloodStaleIndexAfterDrop => (true, "verified hardening with 0 remaining hazards"),
     }
 }
 
@@ -5124,6 +5172,9 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
         .Bicep => {
             text.contains("resource ") || text.contains("mode:")
         },
+        .Sql => {
+            text.contains("UPDATE") || text.contains("update") || text.contains("Update")
+        },
     }
 }
 
@@ -5187,7 +5238,7 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64, 
         files_scanned = files_scanned + 1u64
         lines_scanned = lines_scanned + line_count
 
-        if !file_might_have_hazard(text, lang) {
+        if !file_might_have_hazard(text, lang) && !f58_might_have_hazard(text, lang, rel) && !(lang == .Blood && f60_blood_might_have_hazard(text)) {
             continue
         }
         let rows = Vec.new<RawFinding>()
@@ -5369,6 +5420,9 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     let total_skipped = 0u64
     for reason in skips { total_skipped += reason.count }
     let raw_findings = chunk.findings
+    if try_load_repo_index(git_root) is .Some(idx_view) {
+        enrich_findings_from_index(idx_view, mut raw_findings)
+    }
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
     let (req_scope, eff_scope, partial_opt): (str, str, Option<str>) = if cfg.subdir_only && !subdir_prefix.is_empty() {
         (git_root.clone(), resolved.clone(), .Some("restricted to subdirectory (--subdir-only): ${subdir_prefix}"))

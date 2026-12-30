@@ -202,7 +202,7 @@ priv fn fix_atomic_write(lang: SourceLang, t: str) -> str {
         .Blood => "std.sys.Fs.write($t, data)?  // atomic O_NOFOLLOW temp file, fsync and rename in one call",
         .Go => "f, err := os.CreateTemp(filepath.Dir($t), \".tmp-*\"); f.Write(data); f.Sync(); f.Close(); os.Rename(f.Name(), $t)  // O_EXCL temp + Sync + atomic Rename",
         .Rust => "let tmp = Path::new($t).with_extension(\"tmp\"); let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?; f.write_all(data)?; f.sync_all()?; fs::rename(&tmp, $t)?;",
-        .Shell | .GhWorkflow | .Bicep => "tmp=$$(mktemp \"$${t}.tmp.XXXXXX\") && command > \"$$tmp\" && sync \"$$tmp\" && mv \"$$tmp\" \"$t\"",
+        .Shell | .GhWorkflow | .Bicep | .Sql => "tmp=$$(mktemp \"$${t}.tmp.XXXXXX\") && command > \"$$tmp\" && sync \"$$tmp\" && mv \"$$tmp\" \"$t\"",
     }
 }
 
@@ -213,7 +213,7 @@ priv fn fix_locked_update(lang: SourceLang) -> str {
         .Blood => "std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?  // O_NOFOLLOW lock fd held across read + atomic Fs.write; never unlink lock",
         .Go => "lk, _ := os.OpenFile(path+\".lock\", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600); syscall.Flock(int(lk.Fd()), syscall.LOCK_EX); defer lk.Close()",
         .Rust => "let lk = OpenOptions::new().read(true).write(true).create(true).open(path.with_extension(\"lock\"))?; lk.lock_exclusive()?;  // hold across read + atomic rename",
-        .Shell | .GhWorkflow | .Bicep => "( flock 9; tmp=$$(mktemp FILE.tmp.XXXXXX) && read-change-write > \"$$tmp\" && mv \"$$tmp\" FILE ) 9> FILE.lock",
+        .Shell | .GhWorkflow | .Bicep | .Sql => "( flock 9; tmp=$$(mktemp FILE.tmp.XXXXXX) && read-change-write > \"$$tmp\" && mv \"$$tmp\" FILE ) 9> FILE.lock",
     }
 }
 
@@ -224,7 +224,7 @@ priv fn fix_flush_first(lang: SourceLang) -> str {
         .Blood => "std.sys.Fs.write(path, data)?  // replaces the write and the rename, and flushes",
         .Go => "if err := f.Sync(); err != nil { return err }  // on the temp file, before os.Rename",
         .Rust => "f.sync_all()?;  // on the temp file, before fs::rename",
-        .Shell | .GhWorkflow | .Bicep => "sync FILE.tmp && mv FILE.tmp FILE",
+        .Shell | .GhWorkflow | .Bicep | .Sql => "sync FILE.tmp && mv FILE.tmp FILE",
     }
 }
 
@@ -234,7 +234,7 @@ priv fn fix_fenced_takeover(lang: SourceLang) -> str {
         .Go => "if readLease(path).Token != myToken { return errors.New(\"lease lost\") }  // takeover atomically renames Token + 1; check before each write",
         .Rust => "if read_lease(&path)?.token != my_token { return Err(LeaseLost.into()); }  // takeover atomically renames token + 1; check before each write",
         .Blood => "if read_lease(path)?.token != my_token { return false }  // takeover atomically writes token + 1; check before each write",
-        .Shell | .JsTs | .Vue | .GhWorkflow | .Bicep => "if (readLease(path).token !== myToken) throw new Error(\"lease lost\")  // takeover stores token + 1; check before each write",
+        .Shell | .JsTs | .Vue | .GhWorkflow | .Bicep | .Sql => "if (readLease(path).token !== myToken) throw new Error(\"lease lost\")  // takeover stores token + 1; check before each write",
     }
 }
 
@@ -273,7 +273,7 @@ priv fn fix_lock_file_race(lang: SourceLang, snippet: str) -> str {
             }
             "let fd = std.sys.Fs.open($t, std.sys.OpenHow.CreateNew)?  // atomic O_CREAT|O_EXCL|O_NOFOLLOW without exists()"
         },
-        .Shell | .GhWorkflow | .Bicep => "( set -o noclobber; : > \"$t\" ) 2>/dev/null || exit 1  # or flock 9 on persistent lock fd without rm",
+        .Shell | .GhWorkflow | .Bicep | .Sql => "( set -o noclobber; : > \"$t\" ) 2>/dev/null || exit 1  # or flock 9 on persistent lock fd without rm",
     }
 }
 
@@ -308,7 +308,7 @@ priv fn fix_no_precheck(lang: SourceLang, snippet: str) -> str {
             if removes { return "let _ = try std.sys.Fs.remove($t)  // without exists; prefer atomic Fs.write over remove+create" }
             "let fd = std.sys.Fs.open($t, std.sys.OpenHow.CreateNew)?  // atomic O_CREAT|O_EXCL|O_NOFOLLOW without exists"
         },
-        .Shell | .GhWorkflow | .Bicep => "( set -o noclobber; command > \"$t\" )",
+        .Shell | .GhWorkflow | .Bicep | .Sql => "( set -o noclobber; command > \"$t\" )",
     }
 }
 
@@ -365,6 +365,32 @@ fn suggest_fix(f: RawFinding) -> str {
             "const id = ++requestSeq; const res = await fetchData(); if (id !== requestSeq) return; state.value = res"
         },
         .BicepStateHazard => fix_bicep(f.detail),
+        .MultiTabIdentityRace => "window.addEventListener('storage', syncIdentity) // or use BroadcastChannel + tab/session version token",
+        .CancelledStateCommit => {
+            if lang == .Python {
+                return "if cancel_event.is_set(): return  # check cancellation immediately after await before committing state"
+            }
+            "if (controller.signal.aborted || cancelled) return; // check immediately after await and pass { signal: controller.signal } to fetch"
+        },
+        .NonTerminalSqlUpdate => "UPDATE table SET status = $1 WHERE id = $2 AND status IN ('pending', 'running') -- or AND version = $3",
+        .FlakyTimerTest => {
+            if lang == .Python {
+                return "monkeypatch.setattr(time, 'sleep', lambda _: None)  # or use freezegun / asyncio.Event / monotonic deadline"
+            }
+            "vi.useFakeTimers(); vi.advanceTimersByTime(ms)  // or event-driven waitFor(...) instead of wall-clock setTimeout"
+        },
+        .VacuousAssertion => {
+            if lang == .Python {
+                return "assert actual == expected  # assert real behavioral output instead of tautology/pass"
+            }
+            "expect(actual).toBe(expected)  // assert real behavioral output instead of tautology/empty test"
+        },
+        .BloodPgidCleanup => "setpgid(pid, pid); killpg(pgid, SIGKILL)  // isolate child in its own process group and reap group on timeout/cancel",
+        .BloodPipeDeadlock => "scope { let a = fork { read_all(stdout) }; let b = fork { read_all(stderr) } }; child.wait()  // drain pipes concurrently before wait()",
+        .BloodSymlinkExecEscape => "std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(py_path))?  // preserve .venv/bin/python symlink; never canonicalize/realpath it",
+        .BloodNonAtomicStateWrite => "std.sys.Fs.write_atomic(path, bytes)?  // or write sibling temp file + Fs.rename / Fs.write_durable",
+        .BloodLoopFsync => "let buf = std.bytes.Bytes.new(); for item in items { buf.push_str(item) }; std.sys.Fs.write(path, buf)?  // batch writes or use non-fsync Fs.write_atomic inside loop",
+        .BloodStaleIndexAfterDrop => "items.retain { x => keep(x) }  // or iterate in reverse (`while i > 0 { i -= 1; ... }`) instead of mutating during forward-index iteration",
     }
 }
 

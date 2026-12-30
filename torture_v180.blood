@@ -1,0 +1,403 @@
+namespace bsynth
+
+// v1.8.0 Adversarial Torture Suite (#25-#26):
+//   25. F58 regression-backed cross-stack detectors (MULTI_TAB_IDENTITY_RACE, CANCELLED_STATE_COMMIT,
+//       NON_TERMINAL_SQL_UPDATE, FLAKY_TIMER_TEST, VACUOUS_ASSERTION) with clean controls & comment/string immunity.
+//   26. F60 Pure-Blood systems detectors (BLOOD_PGID_CLEANUP, BLOOD_PIPE_DEADLOCK, BLOOD_SYMLINK_EXEC_ESCAPE,
+//       BLOOD_NON_ATOMIC_STATE_WRITE, BLOOD_LOOP_FSYNC, BLOOD_STALE_INDEX_AFTER_DROP) + V06 bsafe.index
+//       context awareness (zero stale misses) + V04 --handle HandleEnvelope receipt + < 1.0 s cold scan check.
+
+// ============================================================================
+// Torture 25: F58 Cross-Stack Hazard Detectors (Positive + Clean Controls + Comment/String Immunity)
+// ============================================================================
+
+priv fn t25_f58_fixtures() -> Vec<(str, str)> {
+    let bad_tab_ts = "export function saveIdentity(user: any) {\n  localStorage.setItem('currentUser', JSON.stringify(user))\n}\n"
+    let bad_tab_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nexport async function syncTenant() {\n  const raw = localStorage.getItem('active_tenant')\n  const resp = await fetch('/api/me')\n  return { raw, resp }\n}\n</script>\n"
+    let clean_tab_ts = "window.addEventListener('storage', (e) => { if (e.key === 'currentUser') reload() })\nexport function saveIdentity(user: any) {\n  localStorage.setItem('currentUser', JSON.stringify(user))\n}\nexport function saveTheme() {\n  localStorage.setItem('theme', 'dark')\n}\n"
+    let clean_tab_bc = "const bc = new BroadcastChannel('auth-sync')\nexport function saveSession(tok: string) {\n  localStorage.setItem('session_token', tok)\n  bc.postMessage({ type: 'sync' })\n}\n"
+    let clean_tab_comments = "// localStorage.setItem('currentUser', 'x')\n/* localStorage.setItem('auth_token', 'y') */\nexport const doc = 'localStorage.setItem(\"session_id\", \"z\")'\nexport function setPrefs() {\n  localStorage.setItem('sidebar_collapsed', 'true')\n}\n"
+
+    let bad_cancel_tsx = "import { useEffect, useState } from 'react'\nexport function Orders({ id }: { id: string }) {\n  const [items, setItems] = useState([])\n  useEffect(() => {\n    let cancelled = false\n    async function run() {\n      const r = await fetch('/api/orders/' + id)\n      const d = await r.json()\n      setItems(d)\n    }\n    run()\n    return () => { cancelled = true }\n  }, [id])\n  return null\n}\n"
+    let bad_cancel_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, onUnmounted } from 'vue'\nconst profile = ref(null)\nlet unmounted = false\nonUnmounted(() => { unmounted = true })\nasync function loadProfile() {\n  const r = await fetch('/api/profile')\n  profile.value = await r.json()\n}\n</script>\n"
+    let bad_cancel_py = "async def sync_remote(cancel_event, state):\n    payload = await fetch_remote()\n    state['items'] = payload\n"
+    let clean_cancel_tsx = "import { useEffect, useState } from 'react'\nexport function SafeOrders({ id }: { id: string }) {\n  const [items, setItems] = useState([])\n  useEffect(() => {\n    let cancelled = false\n    async function run() {\n      const r = await fetch('/api/orders/' + id)\n      const d = await r.json()\n      if (!cancelled) setItems(d)\n    }\n    run()\n    return () => { cancelled = true }\n  }, [id])\n  return null\n}\n"
+    let clean_cancel_py = "async def sync_remote_safe(cancel_event, state):\n    payload = await fetch_remote()\n    if cancel_event.is_set():\n        return\n    state['items'] = payload\n"
+
+    let bad_sql_file = "UPDATE orders SET status = 'completed' WHERE id = $1;\n"
+    let bad_sql_py = "def mark_refunded(cursor, pid):\n    cursor.execute(\"UPDATE payments SET status = 'refunded' WHERE id = %s\", (pid,))\n"
+    let bad_sql_ts = "export async function failJob(db: any, jobId: string) {\n  await db.query(`UPDATE jobs SET state = 'failed' WHERE id = $1`, [jobId])\n}\n"
+    let clean_sql_file = "-- UPDATE orders SET status = 'completed' WHERE id = $1;\nUPDATE orders SET status = 'completed' WHERE id = $1 AND status IN ('pending', 'processing');\nUPDATE jobs SET state = 'failed' WHERE id = $1 AND state = 'running';\nUPDATE payments SET status = 'refunded' WHERE id = $1 AND status != 'cancelled' AND version = $2;\nUPDATE users SET display_name = $1 WHERE id = $2;\n"
+    let clean_sql_py = "def safe_mark(cursor, logger, oid):\n    # cursor.execute(\"UPDATE orders SET status = 'completed' WHERE id = %s\", (oid,))\n    logger.info(\"Never run UPDATE orders SET status = 'completed' WHERE id = 1\")\n    cursor.execute(\"UPDATE orders SET status = 'completed' WHERE id = %s AND status = 'running'\", (oid,))\n"
+
+    let bad_flaky_py = "import time, asyncio\ndef test_slow_worker():\n    time.sleep(0.5)\n    assert True == False or worker_ready()\nasync def test_async_poll():\n    await asyncio.sleep(0.2)\n    assert job_done()\n"
+    let bad_flaky_ts = "test('waits for queue', async () => {\n  await new Promise((r) => setTimeout(r, 250))\n  expect(queueReady()).toBe(true)\n})\n"
+    let clean_flaky_py = "import time, asyncio\ndef test_fast_mocked(monkeypatch):\n    monkeypatch.setattr(time, 'sleep', lambda _: None)\n    time.sleep(0.5)\n    assert worker_ready() == expected\nasync def test_yield_only():\n    await asyncio.sleep(0)\n    # time.sleep(1)\n    doc = 'time.sleep(1)'\n    assert len(doc) > 0\n"
+    let clean_flaky_ts = "vi.useFakeTimers()\ntest('deterministic', () => {\n  setTimeout(() => markReady(), 100)\n  vi.advanceTimersByTime(100)\n  // setTimeout(() => {}, 50)\n  const msg = 'setTimeout(fn, 100)'\n  expect(msg.length).toBeGreaterThan(0)\n})\n"
+
+    let bad_vac_py = "def test_always_true():\n    assert True\ndef test_self_eq(val):\n    assert val == val\ndef test_empty_body():\n    pass\n"
+    let bad_vac_ts = "test('tautology', () => {\n  expect(true).toBe(true)\n  expect(1).toBe(1)\n})\nit('empty', () => {})\n"
+    let clean_vac_py = "import pytest\ndef test_real_behavior():\n    # assert True\n    note = 'assert True'\n    actual = compute(note)\n    assert actual == expected\n@pytest.mark.skip\ndef test_wip():\n    pass\n"
+    let clean_vac_ts = "test('real check', () => {\n  // expect(true).toBe(true)\n  const s = 'expect(1).toBe(1)'\n  expect(compute(s)).toBe(expected)\n})\ntest.todo('future test')\n"
+
+    [
+        ("bad_tab.ts", bad_tab_ts),
+        ("bad_tab.vue", bad_tab_vue),
+        ("clean_tab_sync.ts", clean_tab_ts),
+        ("clean_tab_bc.ts", clean_tab_bc),
+        ("clean_tab_comments.ts", clean_tab_comments),
+        ("bad_cancel.tsx", bad_cancel_tsx),
+        ("bad_cancel.vue", bad_cancel_vue),
+        ("bad_cancel.py", bad_cancel_py),
+        ("clean_cancel.tsx", clean_cancel_tsx),
+        ("clean_cancel.py", clean_cancel_py),
+        ("bad_transition.sql", bad_sql_file),
+        ("bad_transition.py", bad_sql_py),
+        ("bad_transition.ts", bad_sql_ts),
+        ("clean_transition.sql", clean_sql_file),
+        ("clean_transition.py", clean_sql_py),
+        ("tests/test_flaky.py", bad_flaky_py),
+        ("tests/worker.test.ts", bad_flaky_ts),
+        ("tests/test_clean_clock.py", clean_flaky_py),
+        ("tests/clean_clock.spec.ts", clean_flaky_ts),
+        ("tests/test_vacuous.py", bad_vac_py),
+        ("tests/vacuous.spec.ts", bad_vac_ts),
+        ("tests/test_real.py", clean_vac_py),
+        ("tests/real.test.ts", clean_vac_ts),
+    ]
+}
+
+priv fn torture_25_f58_cross_stack_detectors() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t25-f58-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        bsafe.fixture.write_fixture_tree(dir.path(), t25_f58_fixtures())?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 200u64,
+            include_tests: true,
+        })?
+
+        let c_tab: u64 = 0u64
+        let c_cancel: u64 = 0u64
+        let c_sql: u64 = 0u64
+        let c_flaky: u64 = 0u64
+        let c_vac: u64 = 0u64
+
+        for f in rep.findings {
+            let base = path_basename(f.file)
+            if base.starts_with("clean_") || base.starts_with("test_clean_") || base.starts_with("test_real") || base.starts_with("real.") {
+                return .Err("FALSE POSITIVE on clean F58 control ${f.file}:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.severity.is_empty() || f.confidence.is_empty() || f.evidence.detail.is_empty() || f.suggested_fix.is_empty() {
+                return .Err("incomplete F58 finding metadata on ${f.file}:${f.line} (${f.hazard})")
+            }
+            if f.hazard == "MULTI_TAB_IDENTITY_RACE" { c_tab += 1u64 }
+            else if f.hazard == "CANCELLED_STATE_COMMIT" { c_cancel += 1u64 }
+            else if f.hazard == "NON_TERMINAL_SQL_UPDATE" { c_sql += 1u64 }
+            else if f.hazard == "FLAKY_TIMER_TEST" { c_flaky += 1u64 }
+            else if f.hazard == "VACUOUS_ASSERTION" { c_vac += 1u64 }
+        }
+
+        if c_tab < 2u64 || c_cancel < 3u64 || c_sql < 3u64 || c_flaky < 3u64 || c_vac < 5u64 {
+            return .Err("F58 positive coverage shortfall (tab=${c_tab}, cancel=${c_cancel}, sql=${c_sql}, flaky=${c_flaky}, vac=${c_vac}): ${format_scan_text(rep)}")
+        }
+        .Ok("All 5 F58 detectors caught positive matrices (tab=${c_tab}, cancel=${c_cancel}, sql=${c_sql}, flaky=${c_flaky}, vac=${c_vac}) with 0 FPs across clean controls & comments/strings")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+// ============================================================================
+// Torture 26: F60 Pure-Blood Systems Detectors + V06 Index + V04 --handle + < 1s Cold Scan
+// ============================================================================
+
+priv fn t26_f60_fixtures() -> Vec<(str, str)> {
+    let bad_blood = "namespace bad_sys\n"
+    bad_blood.push("pub fn bad_pgid(cmd: str, timeout_ms: u64) {\n")
+    bad_blood.push("    let child = std.sys.Process.spawn(cmd)\n")
+    bad_blood.push("    if elapsed > timeout_ms { child.kill() }\n")
+    bad_blood.push("}\n\n")
+    bad_blood.push("pub fn bad_pipe_after_wait(child: Child) {\n")
+    bad_blood.push("    let _ = child.wait()\n")
+    bad_blood.push("    let out = read_all(child.stdout)\n")
+    bad_blood.push("}\n\n")
+    bad_blood.push("pub fn bad_pipe_seq(stdout: Fd, stderr: Fd) {\n")
+    bad_blood.push("    let o = read_all(stdout)\n")
+    bad_blood.push("    let e = read_all(stderr)\n")
+    bad_blood.push("}\n\n")
+    bad_blood.push("pub fn bad_venv_resolve(venv_python: str) -> str {\n")
+    bad_blood.push("    let p = canonicalize(venv_python)\n")
+    bad_blood.push("    p\n")
+    bad_blood.push("}\n\n")
+    bad_blood.push("pub fn bad_state_write(state_path: str, data: Vec<u8>) {\n")
+    bad_blood.push("    std.sys.Fs.write(state_path, data)\n")
+    bad_blood.push("}\n\n")
+    bad_blood.push("pub fn bad_loop_fsync(items: Vec<str>, fd: Fd) {\n")
+    bad_blood.push("    for item in items {\n")
+    bad_blood.push("        fsync(fd)\n")
+    bad_blood.push("    }\n")
+    bad_blood.push("}\n\n")
+    bad_blood.push("pub fn bad_stale_loop(mut items: Vec<i64>) {\n")
+    bad_blood.push("    for i in 0..items.len() {\n")
+    bad_blood.push("        if items[i] < 0 { items.swap_remove(i) }\n")
+    bad_blood.push("    }\n")
+    bad_blood.push("}\n\n")
+    bad_blood.push("pub fn bad_cached_idx(mut items: Vec<i64>) -> i64 {\n")
+    bad_blood.push("    let saved_idx = 2u64\n")
+    bad_blood.push("    items.remove(0u64)\n")
+    bad_blood.push("    items[saved_idx]\n")
+    bad_blood.push("}\n")
+
+    let clean_blood = "namespace clean_sys\n"
+    clean_blood.push("// Process.spawn(cmd) timeout child.wait() read_all(stdout) canonicalize(venv_python) Fs.write(state_path, d) fsync(fd) items.swap_remove(i)\n")
+    clean_blood.push("pub fn clean_strings() -> str {\n")
+    clean_blood.push("    \"Process.spawn canonicalize(venv_python) Fs.write(state_path, d) fsync(fd) items.swap_remove(i)\"\n")
+    clean_blood.push("}\n\n")
+    clean_blood.push("pub fn clean_pgid(cmd: str, timeout_ms: u64) {\n")
+    clean_blood.push("    let child = std.sys.Process.spawn(cmd)\n")
+    clean_blood.push("    setpgid(child.pid, child.pid)\n")
+    clean_blood.push("    if elapsed > timeout_ms { killpg(child.pid, SIGKILL) }\n")
+    clean_blood.push("}\n\n")
+    clean_blood.push("pub fn clean_pipes(child: Child) {\n")
+    clean_blood.push("    scope {\n")
+    clean_blood.push("        let a = fork { read_all(child.stdout) }\n")
+    clean_blood.push("        let b = fork { read_all(child.stderr) }\n")
+    clean_blood.push("    }\n")
+    clean_blood.push("    let _ = child.wait()\n")
+    clean_blood.push("}\n\n")
+    clean_blood.push("pub fn clean_resolve_repo(repo_path: str, venv_python: str) {\n")
+    clean_blood.push("    let _r = std.sys.Fs.resolve(repo_path)\n")
+    clean_blood.push("    let _st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(venv_python))\n")
+    clean_blood.push("}\n\n")
+    clean_blood.push("pub fn clean_atomic_state(state_path: str, data: Vec<u8>) {\n")
+    clean_blood.push("    std.sys.Fs.write_atomic(state_path, data)\n")
+    clean_blood.push("}\n\n")
+    clean_blood.push("pub fn clean_batch_write(items: Vec<str>, out_path: str) {\n")
+    clean_blood.push("    let buf = std.bytes.Bytes.new()\n")
+    clean_blood.push("    for item in items {\n")
+    clean_blood.push("        buf.push_str(item)\n")
+    clean_blood.push("    }\n")
+    clean_blood.push("    std.sys.Fs.write_atomic(out_path, buf)\n")
+    clean_blood.push("}\n\n")
+    clean_blood.push("pub fn clean_retain_and_reverse(mut items: Vec<i64>, mut map: Map<str, i64>) {\n")
+    clean_blood.push("    items.retain { x => x >= 0 }\n")
+    clean_blood.push("    let i = items.len()\n")
+    clean_blood.push("    while i > 0u64 {\n")
+    clean_blood.push("        i = i - 1u64\n")
+    clean_blood.push("        if items[i] == 0 { items.remove(i) }\n")
+    clean_blood.push("    }\n")
+    clean_blood.push("    let _ = map.remove(\"k\")\n")
+    clean_blood.push("}\n")
+
+    [
+        ("bad_sys.blood", bad_blood),
+        ("clean_sys.blood", clean_blood),
+    ]
+}
+
+priv fn t26_verify_index_and_handle(dir_path: str) -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    // 1. Build a real V06 bsafe.index snapshot + overlay in `<repo>/.bsafe-index`, then mutate a live dirty
+    //    file on disk (not in snapshot) and verify live scan still catches the dirty hazard (zero stale misses!).
+    let snap_src = "pub fn indexed_clean() -> i64 { 42 }\n"
+    let snap_bytes: [u8] = snap_src
+    let facts = Vec.new<bsafe.index.FileFacts>()
+    if bsafe.index.extract_file_facts("clean_sys.blood", snap_bytes, snap_bytes.len(), 0i64) is .Some(ff) {
+        facts.push(ff)
+    }
+    let idx_dir = std.path.join(dir_path, ".bsafe-index")
+    let snap = bsafe.index.CodeSnapshot.from_facts("deadbeef1234", "treehash12345678", 1750000000000u64, move facts)
+    let write_idx_ok = try {
+        bsafe.index.write_snapshot(idx_dir, snap)?
+        true
+    } catch {
+        bsafe.index.IndexErr.Missing
+        | bsafe.index.IndexErr.Corrupt
+        | bsafe.index.IndexErr.UnsupportedVersion { .. }
+        | bsafe.index.IndexErr.StaleOverlay
+        | bsafe.index.IndexErr.BadWorktreeHash
+        | bsafe.index.IndexErr.Invalid { .. }
+        | bsafe.index.IndexErr.Io { .. } => false,
+    }
+    if !write_idx_ok {
+        return .Err("failed to write V06 bsafe.index snapshot")
+    }
+    let .Some(view) = try_load_repo_index(dir_path) else {
+        return .Err("try_load_repo_index returned None after writing snapshot")
+    }
+    if view.tree_hash() != "treehash12345678" {
+        return .Err("unexpected index tree_hash: ${view.tree_hash()}")
+    }
+
+    // Add a live dirty file not present in the snapshot and verify zero stale misses!
+    let dirty_py = "def live_dirty(cursor, oid):\n    cursor.execute(\"UPDATE orders SET status = 'completed' WHERE id = %s\", (oid,))\n"
+    let write_dirty_ok = try {
+        bsafe.fixture.write_fixture_text(std.path.join(dir_path, "dirty_live.py"), dirty_py)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_dirty_ok {
+        return .Err("failed writing dirty_live.py")
+    }
+
+    let rep = try {
+        scan_repo(ScanConfig {
+            repo_path: dir_path.clone(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => { return .Err("scan failed (${kind.message()}): ${path}") },
+    }
+    let saw_dirty = false
+    for f in rep.findings {
+        if f.file == "dirty_live.py" && f.hazard == "NON_TERMINAL_SQL_UPDATE" {
+            saw_dirty = true
+        }
+    }
+    if !saw_dirty {
+        return .Err("V06 bsafe.index caused stale miss on dirty_live.py!")
+    }
+
+    // 2. Verify V04 HandleEnvelope (`--handle`): round-trip decode, secret redaction, home-path stripping.
+    let fake_tok = "sk-ant-api03-test0000000000000000000000000000000000"
+    let handle_rep = rep.clone()
+    handle_rep.repo = "/Users/exampleuser/private-workspace"
+    if !handle_rep.findings.is_empty() {
+        handle_rep.findings[0].snippet = "api_key=${fake_tok}"
+    }
+    let env_line = format_scan_handle_json(handle_rep, view.tree_hash().to_owned(), "trace-v180-ok")
+    let decoded = try {
+        bsafe.handle.decode_envelope(env_line)?
+    } catch {
+        bsafe.handle.EnvelopeErr.Malformed
+        | bsafe.handle.EnvelopeErr.UnsupportedVersion { .. }
+        | bsafe.handle.EnvelopeErr.BadField { .. }
+        | bsafe.handle.EnvelopeErr.BadPayload
+        | bsafe.handle.EnvelopeErr.BadTag
+        | bsafe.handle.EnvelopeErr.TooLarge => {
+            return .Err("V04 HandleEnvelope failed decode_envelope: ${env_line}")
+        },
+    }
+    if decoded.kind != bsafe.handle.HandleKind.Check || decoded.ok || decoded.tree_hash != "treehash12345678" || decoded.trace_id != "trace-v180-ok" {
+        return .Err("V04 HandleEnvelope field mismatch")
+    }
+    if env_line.contains(fake_tok) || decoded.payload_json.contains(fake_tok) {
+        return .Err("V04 HandleEnvelope leaked secret token!")
+    }
+    if env_line.contains("/Users/exampleuser") || decoded.summary.contains("/Users/exampleuser") {
+        return .Err("V04 HandleEnvelope leaked home path!")
+    }
+
+    .Ok("V06 index loaded (tree=treehash12345678, 0 stale misses) + V04 HandleEnvelope decoded & redacted")
+}
+
+priv fn torture_26_f60_blood_detectors_handle_and_perf() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t26-f60-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        bsafe.fixture.write_fixture_tree(dir.path(), t26_f60_fixtures())?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let c_pgid: u64 = 0u64
+        let c_pipe: u64 = 0u64
+        let c_sym: u64 = 0u64
+        let c_write: u64 = 0u64
+        let c_fsync: u64 = 0u64
+        let c_idx: u64 = 0u64
+
+        for f in rep.findings {
+            if f.file == "clean_sys.blood" {
+                return .Err("FALSE POSITIVE on clean_sys.blood:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.severity.is_empty() || f.confidence.is_empty() || f.evidence.detail.is_empty() || f.suggested_fix.is_empty() {
+                return .Err("incomplete F60 finding metadata on ${f.file}:${f.line} (${f.hazard})")
+            }
+            if f.hazard == "BLOOD_PGID_CLEANUP" { c_pgid += 1u64 }
+            else if f.hazard == "BLOOD_PIPE_DEADLOCK" { c_pipe += 1u64 }
+            else if f.hazard == "BLOOD_SYMLINK_EXEC_ESCAPE" { c_sym += 1u64 }
+            else if f.hazard == "BLOOD_NON_ATOMIC_STATE_WRITE" { c_write += 1u64 }
+            else if f.hazard == "BLOOD_LOOP_FSYNC" { c_fsync += 1u64 }
+            else if f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { c_idx += 1u64 }
+        }
+        if c_pgid < 1u64 || c_pipe < 2u64 || c_sym < 1u64 || c_write < 1u64 || c_fsync < 1u64 || c_idx < 2u64 {
+            return .Err("F60 coverage shortfall (pgid=${c_pgid}, pipe=${c_pipe}, sym=${c_sym}, write=${c_write}, fsync=${c_fsync}, idx=${c_idx}): ${format_scan_text(rep)}")
+        }
+
+        let v04_v06_note = t26_verify_index_and_handle(dir.path())?
+
+        // Verify CLI `--handle` subprocess when running inside compiled `bsynth torture-check`.
+        if current_bsynth_exe() is .Some(exe) {
+            let cli_out = tt_run_self_cli(exe, ["scan", "--repo", dir.path(), "--json", "--handle"], dir.path(), 1u8)?
+            let _ = try {
+                bsafe.handle.decode_envelope(cli_out.trim())?
+            } catch {
+                bsafe.handle.EnvelopeErr.Malformed
+                | bsafe.handle.EnvelopeErr.UnsupportedVersion { .. }
+                | bsafe.handle.EnvelopeErr.BadField { .. }
+                | bsafe.handle.EnvelopeErr.BadPayload
+                | bsafe.handle.EnvelopeErr.BadTag
+                | bsafe.handle.EnvelopeErr.TooLarge => {
+                    return .Err("CLI --handle output failed decode_envelope: ${cli_out}")
+                },
+            }
+        }
+
+        // Cold scan performance check (< 1.0 s on a 100-file polyglot repo).
+        let perf_dir = std.r#test.TempDir.with_prefix("bsynth-t26-perf-")?
+        defer std.r#test.TempDir.close_quiet(move perf_dir)
+        let entries = Vec.with_capacity<(str, str)>(100u64)
+        for i in 0..100u64 {
+            entries.push(("pkg/mod_${i}.blood", "namespace p${i}\npub fn add_${i}(a: i64, b: i64) -> i64 { a + b }\n"))
+        }
+        bsafe.fixture.write_fixture_tree(perf_dir.path(), entries)?
+        let cold_rep = scan_repo(ScanConfig {
+            repo_path: perf_dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        if cold_rep.files_scanned != 100u64 || cold_rep.total_hazards != 0u64 {
+            return .Err("perf repo unexpected result: scanned=${cold_rep.files_scanned}, hazards=${cold_rep.total_hazards}")
+        }
+        if cold_rep.elapsed_ms >= 1000.0 {
+            return .Err("cold scan of 100 files exceeded 1.0 s budget: ${tt_format_ms(cold_rep.elapsed_ms)} ms")
+        }
+
+        .Ok("All 6 F60 Blood detectors passed (0 FPs), ${v04_v06_note}, cold 100-file scan=${tt_format_ms(cold_rep.elapsed_ms)} ms (<1000 ms)")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+test "torture_25_f58_cross_stack_detectors_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_25_f58_cross_stack_detectors()
+        if r is .Err(why) { dbg(why.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_26_f60_blood_detectors_handle_and_perf_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_26_f60_blood_detectors_handle_and_perf()
+        if r is .Err(why) { dbg(why.clone()) }
+        assert r is .Ok(_)
+    }
+}

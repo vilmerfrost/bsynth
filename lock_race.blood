@@ -340,7 +340,7 @@ priv fn is_non_exclusive_lock_open(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("write_direct(")
                 || stripped.contains("Fs.write(")
         },
-        .GhWorkflow | .Bicep | .Shell => false,
+        .GhWorkflow | .Bicep | .Shell | .Sql => false,
     }
 }
 
@@ -583,6 +583,17 @@ priv fn raw_finding_confidence(rf: RawFinding) -> str {
             }
         },
         .UnlockedRmw | .ToctouCheckThenAct => "medium",
+        .MultiTabIdentityRace
+        | .CancelledStateCommit
+        | .NonTerminalSqlUpdate
+        | .FlakyTimerTest
+        | .VacuousAssertion
+        | .BloodPgidCleanup
+        | .BloodPipeDeadlock
+        | .BloodSymlinkExecEscape
+        | .BloodNonAtomicStateWrite
+        | .BloodLoopFsync
+        | .BloodStaleIndexAfterDrop => "high",
     }
 }
 
@@ -626,6 +637,17 @@ priv fn build_finding_evidence(rf: RawFinding) -> FindingEvidence {
             .VueAsyncRace => "concurrent async UI mutation without in-flight guard or cancellation",
             .StaleAsyncResponse => "older async response overwrites newer state without AbortController/seq check",
             .BicepStateHazard => "destructive or non-idempotent Azure ARM deployment configuration",
+            .MultiTabIdentityRace => "localStorage identity mutation/read across tabs without storage event listener, BroadcastChannel, or version/tab-token check",
+            .CancelledStateCommit => "post-await state commit without checking signal.aborted/cancelled inside cancellable block",
+            .NonTerminalSqlUpdate => "SQL UPDATE mutates status/state without WHERE prior-state or version guard",
+            .FlakyTimerTest => "real wall-clock sleep/setTimeout in test without fake clock or bounded deadline",
+            .VacuousAssertion => "tautological assertion or empty/pass-only test provides zero regression coverage",
+            .BloodPgidCleanup => "child process spawned with timeout/cancel without setpgid/killpg process-group cleanup",
+            .BloodPipeDeadlock => "pipe read after wait() or sequential stdout/stderr drain risks 64 KiB pipe deadlock",
+            .BloodSymlinkExecEscape => "canonicalize/realpath on Python/venv path escapes .venv/bin/python symlink",
+            .BloodNonAtomicStateWrite => "direct Fs.write to persistent state/lock/index/config file without temp+rename",
+            .BloodLoopFsync => "fsync-bearing write inside tight loop causes O(N) disk flushes",
+            .BloodStaleIndexAfterDrop => "collection remove/swap_remove/pop invalidates forward loop index or cached index",
         }
     }
     let parts = Vec.new<str>()

@@ -3,7 +3,7 @@ namespace bsynth
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BSYNTH_VERSION: str = "1.7.0"
+pub const BSYNTH_VERSION: str = "1.8.0"
 
 const COMMANDS: str = "scan pr-check hunt replay brief target nightwatch mcp models torture-check"
 
@@ -20,6 +20,7 @@ const FINDING_LINES: str = """
 --max-findings N | most findings to print, 0 for all (default 50; the totals always count all)
 --include-tests | also check tests, docs, examples and scripts
 --json | JSON report including V01 coverage counts
+--handle | emit a redacted bsafe.handle.HandleEnvelope JSON receipt (V04) for bprep pipelines
 --sarif | SARIF 2.1.0 for code scanning, with proofs
 """
 const RUN_LINES: str = """
@@ -86,7 +87,7 @@ $REPO_LINE
 """
         "models" => "--json | JSON list\n"
         "torture-check" => """
---all | all 24 checks (default)
+--all | all 26 checks (default)
 --only NAME | checks whose name contains NAME
 --fixed-runs N | timelines per hardened model in check 1 (default 100000)
 --json | JSON report
@@ -107,7 +108,7 @@ fn command_intro(sub: str) -> (str, str) {
         "nightwatch" => ("Lets a coding agent fix findings in a separate worktree and keeps only fixes that pass the proofs. It never pushes.", "bsynth nightwatch --repo . --dry-run --out-dir /tmp/fixes"),
         "mcp" => ("MCP server on stdio with the tools bsynth_check_file, bsynth_pr_check, bsynth_scan and bsynth_replay (returns V01 coverage, confidence, evidence and baseline status).", "bsynth mcp"),
         "models" => ("Lists the built-in models for `hunt`, `replay` and `brief`.", "bsynth models"),
-        "torture-check" => ("Runs bsynth's own 24 adversarial checks in temporary directories.", "bsynth torture-check --all"),
+        "torture-check" => ("Runs bsynth's own 26 adversarial checks in temporary directories.", "bsynth torture-check --all"),
         _ => ("", ""),
     }
 }
@@ -416,7 +417,7 @@ test "unknown, repeated and incomplete flags are named" {
     assert flag_number(good, "--runs", 1) == 5
     assert flag_seed(good, 0) == 16
     assert flag_number(good, "--max-steps", 40) == 40
-    let multi = match parse_args(["scan", "--files", "a.py,b.py", "--files", "c.py", "--subdir-only", "--strict", "-q", "--nonzero-only"]) { .Ok(a) => a, .Err(_) => Args { sub: "", flags: [] } }
+    let multi = match parse_args(["scan", "--files", "a.py,b.py", "--files", "c.py", "--subdir-only", "--strict", "-q", "--nonzero-only", "--handle"]) { .Ok(a) => a, .Err(_) => Args { sub: "", flags: [] } }
     assert flag_values(multi, "--files") == ["a.py", "b.py", "c.py"]
-    assert has_flag(multi, "--subdir-only") && has_flag(multi, "--strict") && has_flag(multi, "--quiet") && has_flag(multi, "--nonzero-only")
+    assert has_flag(multi, "--subdir-only") && has_flag(multi, "--strict") && has_flag(multi, "--quiet") && has_flag(multi, "--nonzero-only") && has_flag(multi, "--handle")
 }
