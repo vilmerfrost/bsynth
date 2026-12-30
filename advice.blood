@@ -49,13 +49,12 @@ priv fn merge_skips(mut skips: Vec<SkipReason>, incoming: Vec<SkipReason>) {
     }
 }
 
-/// Why `rel` is not scanned, or nothing when it is. The type comes first: --include-tests cannot
-/// help a Markdown file.
+/// Why `rel` is not scanned, or nothing when it is (extensionless files defer to shebang sniffing).
 fn skip_reason_for_path(rel: str, rules: Vec<IgnoreRule>, include_tests: bool) -> Option<str> {
     let parts = rel.split("/")
     let base = parts[parts.len() - 1].clone()
     if is_secret_file_name(base) { return .Some("secret file") }
-    if detect_lang_for_rel(rel, base).is_none() {
+    if detect_lang_for_rel(rel, base).is_none() && !is_extensionless_name(base) {
         return .Some(unsupported_reason(base))
     }
     let prefix = ""
@@ -164,15 +163,17 @@ fn state_write_severity(rel_file: str, fn_lower: str, line_lower: str) -> str {
 priv fn fix_target(snippet: str) -> str {
     let found = ""
     for call in [".write_text(", ".write_bytes(", ".unlink(", ".mkdir(", ".touch("] {
-        if found.is_empty() && find_substr(snippet, call) is .Some(at) { found = extract_ident_before(snippet, at) }
+        if found.is_empty() && find_substr(snippet, call) is .Some(at) {
+            found = extract_receiver_before(snippet, at)
+        }
     }
-    for call in ["writeFileSync(", "writeFile(", "os.WriteFile(", "ioutil.WriteFile(", "fs::write(", "write_direct(", "open(", "mkdirSync(", "unlinkSync(", "os.makedirs(", "os.mkdir(", "os.unlink(", "os.remove(", "os.Remove(", "os.Mkdir(", "remove_file(", "create_dir("] {
+    for call in ["writeFileSync(", "writeFile(", "os.WriteFile(", "ioutil.WriteFile(", "fs::write(", "write_direct(", "os.open(", "open(", "mkdirSync(", "unlinkSync(", "os.makedirs(", "os.mkdir(", "os.unlink(", "os.remove(", "os.Remove(", "os.Mkdir(", "remove_file(", "create_dir("] {
         if !found.is_empty() { break }
         if find_substr(snippet, call) is .Some(at) {
             let open = at + call.len()
-            found = extract_first_arg_token(snippet, open - 1)
+            found = extract_first_arg_expr(snippet, open - 1)
             let quoted = open < snippet.len() && (snippet.byte(open) == '"' || snippet.byte(open) == '\'')
-            if quoted && !found.is_empty() { found = "\"$found\"" }
+            if quoted && !found.is_empty() && !found.starts_with("\"") { found = "\"$found\"" }
         }
     }
     if found.is_empty() || found.len() > 40 { return "path" }
@@ -186,44 +187,83 @@ priv fn fix_target(snippet: str) -> str {
 
 priv fn fix_atomic_write(lang: SourceLang, t: str) -> str {
     match lang {
-        .Python => "f = open(str($t) + \".tmp\", \"w\"); f.write(data); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(f.name, $t)",
-        .JsTs | .Vue => "const fd = fs.openSync($t + \".tmp\", \"w\"); fs.writeSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd); fs.renameSync($t + \".tmp\", $t)",
-        .Blood => "std.sys.Fs.write($t, data)?  // temporary file, flush and rename in one call",
-        .Go => "f, err := os.CreateTemp(filepath.Dir($t), \".tmp-*\"); f.Write(data); f.Sync(); f.Close(); os.Rename(f.Name(), $t)  // check every error",
-        .Rust => "let tmp = Path::new($t).with_extension(\"tmp\"); let mut f = File::create(&tmp)?; f.write_all(data)?; f.sync_all()?; fs::rename(&tmp, $t)?;",
-        .GhWorkflow | .Bicep => "command > FILE.tmp && sync FILE.tmp && mv FILE.tmp FILE",
+        .Python => "f = open(str($t) + \".tmp\", \"w\"); f.write(data); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(f.name, $t)  # symlink-safe: os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600) + fsync + os.replace",
+        .JsTs | .Vue => "const fd = fs.openSync($t + \".tmp\", fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); fs.writeSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd); fs.renameSync($t + \".tmp\", $t)",
+        .Blood => "std.sys.Fs.write($t, data)?  // atomic O_NOFOLLOW temp file, fsync and rename in one call",
+        .Go => "f, err := os.CreateTemp(filepath.Dir($t), \".tmp-*\"); f.Write(data); f.Sync(); f.Close(); os.Rename(f.Name(), $t)  // O_EXCL temp + Sync + atomic Rename",
+        .Rust => "let tmp = Path::new($t).with_extension(\"tmp\"); let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?; f.write_all(data)?; f.sync_all()?; fs::rename(&tmp, $t)?;",
+        .Shell | .GhWorkflow | .Bicep => "tmp=$$(mktemp \"$${t}.tmp.XXXXXX\") && command > \"$$tmp\" && sync \"$$tmp\" && mv \"$$tmp\" \"$t\"",
     }
 }
 
 priv fn fix_locked_update(lang: SourceLang) -> str {
     match lang {
-        .Python => "lk = open(str(path) + \".lock\", \"w\"); fcntl.flock(lk, fcntl.LOCK_EX)  # before the read; close lk after the write",
-        .JsTs | .Vue => "const lk = fs.openSync(path + \".lock\", \"wx\"); try { /* read, change, write */ } finally { fs.closeSync(lk); fs.unlinkSync(path + \".lock\") }",
-        .Blood => "std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?  // before the read; close fd after the write",
-        .Go => "syscall.Flock(int(lk.Fd()), syscall.LOCK_EX); defer lk.Close()  // open path+\".lock\" as lk, before the read",
-        .Rust => "let lk = File::create(path.with_extension(\"lock\"))?; lk.lock()?;  // before the read; drop lk after the write",
-        .GhWorkflow | .Bicep => "( flock 9; read-change-write ) 9> FILE.lock",
+        .Python => "fd = os.open(str(path) + \".lock\", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600); fcntl.flock(fd, fcntl.LOCK_EX)  # hold fd across read + atomic os.replace; never unlink lock",
+        .JsTs | .Vue => "const lk = fs.openSync(path + \".lock\", fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); try { /* read, change, atomic rename */ } finally { fs.closeSync(lk) }",
+        .Blood => "std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?  // O_NOFOLLOW lock fd held across read + atomic Fs.write; never unlink lock",
+        .Go => "lk, _ := os.OpenFile(path+\".lock\", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600); syscall.Flock(int(lk.Fd()), syscall.LOCK_EX); defer lk.Close()",
+        .Rust => "let lk = OpenOptions::new().read(true).write(true).create(true).open(path.with_extension(\"lock\"))?; lk.lock_exclusive()?;  // hold across read + atomic rename",
+        .Shell | .GhWorkflow | .Bicep => "( flock 9; tmp=$$(mktemp FILE.tmp.XXXXXX) && read-change-write > \"$$tmp\" && mv \"$$tmp\" FILE ) 9> FILE.lock",
     }
 }
 
 priv fn fix_flush_first(lang: SourceLang) -> str {
     match lang {
-        .Python => "f.flush(); os.fsync(f.fileno())  # on the temporary file, before the rename",
-        .JsTs | .Vue => "fs.fsyncSync(fd)  // on the temporary file, before the rename",
+        .Python => "f.flush(); os.fsync(f.fileno())  # on the O_NOFOLLOW temp file, before atomic os.replace",
+        .JsTs | .Vue => "fs.fsyncSync(fd)  // on the O_NOFOLLOW temp file, before atomic rename",
         .Blood => "std.sys.Fs.write(path, data)?  // replaces the write and the rename, and flushes",
-        .Go => "if err := f.Sync(); err != nil { return err }  // on the temporary file, before os.Rename",
-        .Rust => "f.sync_all()?;  // on the temporary file, before fs::rename",
-        .GhWorkflow | .Bicep => "sync FILE.tmp && mv FILE.tmp FILE",
+        .Go => "if err := f.Sync(); err != nil { return err }  // on the temp file, before os.Rename",
+        .Rust => "f.sync_all()?;  // on the temp file, before fs::rename",
+        .Shell | .GhWorkflow | .Bicep => "sync FILE.tmp && mv FILE.tmp FILE",
     }
 }
 
 priv fn fix_fenced_takeover(lang: SourceLang) -> str {
     match lang {
-        .Python => "if read_lease(path)[\"token\"] != my_token: raise RuntimeError(\"lease lost\")  # takeover stores token + 1; check before each write",
-        .Go => "if readLease(path).Token != myToken { return errors.New(\"lease lost\") }  // takeover stores Token + 1; check before each write",
-        .Rust => "if read_lease(&path)?.token != my_token { return Err(LeaseLost.into()); }  // takeover stores token + 1; check before each write",
-        .Blood => "if read_lease(path)?.token != my_token { return false }  // takeover stores token + 1; check before each write",
-        .JsTs | .Vue | .GhWorkflow | .Bicep => "if (readLease(path).token !== myToken) throw new Error(\"lease lost\")  // takeover stores token + 1; check before each write",
+        .Python => "if read_lease(path)[\"token\"] != my_token: raise RuntimeError(\"lease lost\")  # takeover atomically os.replace()s token + 1; never unlink-then-create",
+        .Go => "if readLease(path).Token != myToken { return errors.New(\"lease lost\") }  // takeover atomically renames Token + 1; check before each write",
+        .Rust => "if read_lease(&path)?.token != my_token { return Err(LeaseLost.into()); }  // takeover atomically renames token + 1; check before each write",
+        .Blood => "if read_lease(path)?.token != my_token { return false }  // takeover atomically writes token + 1; check before each write",
+        .Shell | .JsTs | .Vue | .GhWorkflow | .Bicep => "if (readLease(path).token !== myToken) throw new Error(\"lease lost\")  // takeover stores token + 1; check before each write",
+    }
+}
+
+priv fn fix_lock_file_race(lang: SourceLang, snippet: str) -> str {
+    let t = fix_target(snippet)
+    let low = to_ascii_lower(snippet)
+    let unlinks = has_any_marker(low, ["unlink", "remove", "rm "])
+    match lang {
+        .Python => {
+            if unlinks {
+                return "if os.fstat(fd).st_ino == os.lstat($t).st_ino: os.unlink($t)  # or keep flock file persistent; never unlink another owner's lock"
+            }
+            "fd = os.open($t, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)  # atomic exclusive create; handle FileExistsError"
+        },
+        .JsTs | .Vue => {
+            if unlinks {
+                return "if (fs.fstatSync(fd).ino === fs.lstatSync($t).ino) fs.unlinkSync($t)  // verify inode before unlink, or keep lock file persistent"
+            }
+            "const fd = fs.openSync($t, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600)  // handle EEXIST"
+        },
+        .Go => {
+            if unlinks {
+                return "if os.SameFile(fdStat, pathStat) { _ = os.Remove($t) }  // verify inode under flock, or keep lock file persistent"
+            }
+            "f, err := os.OpenFile($t, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)  // atomic exclusive create"
+        },
+        .Rust => {
+            if unlinks {
+                return "if fd_meta.ino() == fs::symlink_metadata($t)?.ino() { fs::remove_file($t)?; }  // verify inode under flock, or keep lock file persistent"
+            }
+            "let f = OpenOptions::new().write(true).create_new(true).open($t)?;  // atomic O_CREAT|O_EXCL without exists()"
+        },
+        .Blood => {
+            if unlinks {
+                return "std.sys.Fs.lock_path($t, .Exclusive)?  // keep lock inode persistent or compare stat_fd(fd).file_id == lstat($t).file_id"
+            }
+            "let fd = std.sys.Fs.open($t, std.sys.OpenHow.CreateNew)?  // atomic O_CREAT|O_EXCL|O_NOFOLLOW without exists()"
+        },
+        .Shell | .GhWorkflow | .Bicep => "( set -o noclobber; : > \"$t\" ) 2>/dev/null || exit 1  # or flock 9 on persistent lock fd without rm",
     }
 }
 
@@ -235,30 +275,30 @@ priv fn fix_no_precheck(lang: SourceLang, snippet: str) -> str {
     match lang {
         .Python => {
             if makes_dir { return "os.makedirs($t, exist_ok=True)  # without the exists() check" }
-            if removes { return "Path($t).unlink(missing_ok=True)  # without the exists() check" }
-            "f = open($t, \"x\")  # without the exists() check; FileExistsError means that somebody was first"
+            if removes { return "Path($t).unlink(missing_ok=True)  # without exists(); prefer atomic os.replace() over unlink-then-create" }
+            "fd = os.open($t, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)  # without exists(); FileExistsError means somebody was first"
         },
         .JsTs | .Vue => {
             if makes_dir { return "fs.mkdirSync($t, { recursive: true })  // without the exists check" }
-            if removes { return "fs.rmSync($t, { force: true })  // without the exists check" }
-            "fs.writeFileSync($t, data, { flag: \"wx\" })  // without the exists check; EEXIST means that somebody was first"
+            if removes { return "fs.rmSync($t, { force: true })  // without exists; prefer atomic temp+rename over unlink-then-create" }
+            "fs.openSync($t, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600)  // EEXIST means somebody was first"
         },
         .Go => {
             if makes_dir { return "err := os.MkdirAll($t, 0o755)  // without the Stat check" }
-            if removes { return "if err := os.Remove($t); err != nil && !errors.Is(err, fs.ErrNotExist) { return err }  // without the Stat check" }
-            "f, err := os.OpenFile($t, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)  // without the Stat check"
+            if removes { return "if err := os.Remove($t); err != nil && !errors.Is(err, fs.ErrNotExist) { return err }  // prefer atomic Rename over Remove+Create" }
+            "f, err := os.OpenFile($t, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)  // without the Stat check"
         },
         .Rust => {
             if makes_dir { return "fs::create_dir_all($t)?;  // without the exists() check" }
-            if removes { return "if let Err(e) = fs::remove_file($t) { if e.kind() != ErrorKind::NotFound { return Err(e.into()); } }  // without the exists() check" }
-            "let f = OpenOptions::new().write(true).create_new(true).open($t)?;  // without the exists() check"
+            if removes { return "if let Err(e) = fs::remove_file($t) { if e.kind() != ErrorKind::NotFound { return Err(e.into()); } }  // prefer atomic rename over remove+create" }
+            "let f = OpenOptions::new().write(true).create_new(true).open($t)?;  // atomic O_CREAT|O_EXCL without exists()"
         },
         .Blood => {
             if makes_dir { return "std.sys.Fs.make_dir_all($t)?  // without the exists check" }
-            if removes { return "let _ = try std.sys.Fs.remove($t)  // without the exists check" }
-            "let fd = std.sys.Fs.open($t, std.sys.OpenHow.CreateNew)?  // without the exists check"
+            if removes { return "let _ = try std.sys.Fs.remove($t)  // without exists; prefer atomic Fs.write over remove+create" }
+            "let fd = std.sys.Fs.open($t, std.sys.OpenHow.CreateNew)?  // atomic O_CREAT|O_EXCL|O_NOFOLLOW without exists"
         },
-        .GhWorkflow | .Bicep => "set -o noclobber; command > FILE",
+        .Shell | .GhWorkflow | .Bicep => "( set -o noclobber; command > \"$t\" )",
     }
 }
 
@@ -278,7 +318,7 @@ priv fn fix_bicep(detail: str) -> str {
 /// One line of code that removes the hazard, in the language of the file. Names such as `data` and
 /// `my_token` stand for the reader's own.
 fn suggest_fix(f: RawFinding) -> str {
-    let lang: SourceLang = detect_lang_for_rel(f.file, path_basename(f.file)) ?? .GhWorkflow
+    let lang: SourceLang = f.lang ?? (detect_lang_for_rel(f.file, path_basename(f.file)) ?? .GhWorkflow)
     match f.kind {
         .NonAtomicStateWrite => {
             let line = fix_atomic_write(lang, fix_target(f.snippet))
@@ -289,6 +329,7 @@ fn suggest_fix(f: RawFinding) -> str {
         .RenameWithoutFsync => fix_flush_first(lang),
         .LeaseWithoutFencing => fix_fenced_takeover(lang),
         .ToctouCheckThenAct => fix_no_precheck(lang, f.snippet),
+        .LockFileRace => fix_lock_file_race(lang, f.snippet),
         .SqliteUnsafeTx => {
             if f.detail.contains("synchronous=OFF") { return "PRAGMA synchronous=NORMAL;" }
             if f.detail.contains("busy_timeout") { return "PRAGMA busy_timeout=5000;  -- next to PRAGMA journal_mode=WAL" }
@@ -322,9 +363,17 @@ fn push_findings_text(mut out: str, findings: Vec<ScanFinding>) {
     let idx: u64 = 0
     for f in findings {
         idx += 1
-        out.push("$idx. [${f.severity}] ${f.hazard} at ${f.file}:${f.line} (fn `${f.function}`)\n")
+        let status_tag = if f.baseline_status == "changed_function" || f.baseline_status == "pre_existing" {
+            " (${f.baseline_status})"
+        } else {
+            ""
+        }
+        out.push("$idx. [${f.severity}/${f.confidence}] ${f.hazard}$status_tag at ${f.file}:${f.line} (fn `${f.function}`)\n")
         out.push("   code   : ${f.snippet}\n")
         out.push("   reason : ${f.detail}\n")
+        if !f.evidence.detail.is_empty() {
+            out.push("   evid   : ${f.evidence.detail}\n")
+        }
         out.push("   fix    : ${f.suggested_fix}\n")
         if f.proof is .Some(p) {
             out.push("   proof  : ${p.model} -> ${p.invariant} (${p.original_steps} -> ${p.shrunk_steps} steps, seed=${p.seed})\n")
@@ -335,5 +384,12 @@ fn push_findings_text(mut out: str, findings: Vec<ScanFinding>) {
             out.push("   plan   : [${p.recommended_worker}] ${p.fix_recommendation}\n")
         }
         out.push("\n")
+    }
+}
+
+/// Crisp one-line-per-finding output for `--quiet`.
+fn push_findings_quiet(mut out: str, findings: Vec<ScanFinding>) {
+    for f in findings {
+        out.push("${f.file}:${f.line} [${f.severity}/${f.confidence}] ${f.hazard} (${f.function}) — ${f.suggested_fix}\n")
     }
 }

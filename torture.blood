@@ -284,6 +284,7 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
     py_buggy.push("def py_unlocked_rmw(ledger_path: Path):\n    d = json.loads(ledger_path.read_text())\n    d['x'] = 1\n    atomic_write(ledger_path, json.dumps(d))\n\n")
     py_buggy.push("def py_lease_no_fence(lock_path: Path):\n    if time.time() - lock_path.stat().st_mtime > 30:\n        lock_path.unlink()\n\n")
     py_buggy.push("def py_toctou(cfg_path: Path):\n    if cfg_path.exists():\n        cfg_path.unlink()\n\n")
+    py_buggy.push("def py_lock_race(lock_path: Path):\n    if not os.path.exists(lock_path):\n        open(lock_path, 'w').write('1')\n\n")
     py_buggy.push("def py_sqlite_unsafe(db_path: str):\n    c = sqlite3.connect(db_path)\n    c.execute('PRAGMA synchronous = OFF')\n    return c\n")
 
     let py_clean = "import fcntl, json, os, sqlite3\nfrom pathlib import Path\n\n"
@@ -291,6 +292,7 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
     py_clean.push("def py_locked_rmw(ledger_path: Path, lock_path: Path):\n    with open(lock_path, 'a+') as lf:\n        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n        d = json.loads(ledger_path.read_text())\n        d['x'] = 1\n        py_save_atomic(ledger_path, d)\n\n")
     py_clean.push("def py_fenced_lease(lock_path: Path, guard_path: Path, now_ms: int):\n    with open(guard_path, 'a+') as lf:\n        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n        cur = json.loads(lock_path.read_text())\n        if now_ms >= cur['expires_ms']:\n            next_fence = cur['fence'] + 1\n            py_save_atomic(lock_path, {'fence': next_fence, 'expires_ms': now_ms + 100})\n\n")
     py_clean.push("def py_toctou_safe(cfg_path: Path):\n    cfg_path.unlink(missing_ok=True)\n\n")
+    py_clean.push("def py_lock_safe(lock_path: str):\n    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)\n    try:\n        os.write(fd, b'1')\n    finally:\n        if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:\n            os.unlink(lock_path)\n        os.close(fd)\n\n")
     py_clean.push("def py_sqlite_safe(db_path: str):\n    c = sqlite3.connect(db_path, isolation_level=None)\n    c.execute('PRAGMA journal_mode = WAL')\n    c.execute('PRAGMA synchronous = NORMAL')\n    c.execute('PRAGMA busy_timeout = 5000')\n    c.execute('BEGIN IMMEDIATE')\n    c.execute('INSERT INTO kv VALUES (1, 2)')\n    c.commit()\n    return c\n")
 
     // 2. TypeScript (buggy vs hardened)
@@ -440,7 +442,7 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         return .Err("expected >= 26 polyglot buggy hazards, got ${rep.total_hazards}")
     }
 
-    .Ok("18 polyglot files (Py/TS/TSX/Go/Rust/Blood+SQLite/GHA/Vue/Bicep): ${rep.total_hazards} real hazards caught across all 10 classes, 0 FPs on hardened files")
+    .Ok("18 polyglot files (Py/TS/TSX/Go/Rust/Blood+SQLite/GHA/Vue/Bicep): ${rep.total_hazards} real hazards caught across all 11 classes, 0 FPs on hardened files")
 }
 
 // ============================================================================
@@ -1567,19 +1569,26 @@ priv fn torture_13_subdir_and_second_write() -> Result<str, str>
         std.sys.write_text(std.path.join(repo, "services/api/new_state.py"), "def save(state_path, d):\n    state_path.write_text(d)\n")?
         let cfg = PrCheckConfig { repo_path: std.path.join(repo, "services/api"), base_ref: "main", head_ref: "HEAD",
             include_dirty: false, prove: false, max_findings: 0, fail_on: .High, include_tests: false }
+        // Default: invoking from a subdirectory resolves the Git root so sibling services are never dropped!
+        let from_subdir_full = run_pr_check(cfg)?
+        // Opt-in `--subdir-only` restricts to `services/api/`.
+        cfg.subdir_only = true
         let committed = run_pr_check(cfg)?
         cfg.changed_lines_only = true
         cfg.include_dirty = true
         let dirty = run_pr_check(cfg)?
         cfg.repo_path = repo.clone()
+        cfg.subdir_only = false
         cfg.include_dirty = false
         let whole = run_pr_check(cfg)?
-        if committed.status != "FAIL" || committed.files_scanned != 1 || committed.changed_files != ["services/api/state.py"] ||
+        if from_subdir_full.files_scanned != 2 || from_subdir_full.total_hazards != 2 ||
+            committed.status != "FAIL" || committed.files_scanned != 1 || committed.changed_files != ["services/api/state.py"] ||
             committed.total_hazards != 1 || committed.findings[0].line != 4 || committed.suppressed_count != 1 ||
+            committed.coverage.excluded != 1 || committed.coverage.partial_reason.is_none() ||
             dirty.files_scanned != 2 || dirty.total_hazards != 2 || whole.files_scanned != 2 || whole.total_hazards != 2 {
-            return .Err("${format_pr_check_json(committed)}${format_pr_check_json(dirty)}${format_pr_check_json(whole)}")
+            return .Err("${format_pr_check_json(from_subdir_full)}${format_pr_check_json(committed)}${format_pr_check_json(dirty)}${format_pr_check_json(whole)}")
         }
-        .Ok("subdir scanned=1 hazards=1 (line 4) suppressed=1, with dirty files=2, whole repo=2")
+        .Ok("default from subdir resolved Git root (2 files/2 hazards); --subdir-only scanned=1 hazards=1 (line 4) suppressed=1 excluded=1, with dirty files=2")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -1717,7 +1726,7 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let total_timer = std.time.Timer.start()
-    let suites = Vec.with_capacity<TortureSuiteResult>(19u64)
+    let suites = Vec.with_capacity<TortureSuiteResult>(24u64)
     let runs_fixed = if cfg.fixed_chaos_runs == 0u64 { 100000u64 } else { cfg.fixed_chaos_runs }
 
     if tt_should_run(cfg.only, "torture_1_chaos_determinism_100x") {
@@ -1816,6 +1825,31 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let t = std.time.Timer.start()
         let r = torture_19_baseline()
         tt_record(mut suites, 19u64, "torture_19_baseline", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_20_git_root_subdir_and_files") {
+        let t = std.time.Timer.start()
+        let r = torture_20_git_root_subdir_and_files()
+        tt_record(mut suites, 20u64, "torture_20_git_root_subdir_and_files", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_21_shebang_sniffing") {
+        let t = std.time.Timer.start()
+        let r = torture_21_shebang_sniffing()
+        tt_record(mut suites, 21u64, "torture_21_shebang_sniffing", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_22_scope_coverage_v01") {
+        let t = std.time.Timer.start()
+        let r = torture_22_scope_coverage_v01()
+        tt_record(mut suites, 22u64, "torture_22_scope_coverage_v01", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_23_baseline_v2_confidence_suppressions") {
+        let t = std.time.Timer.start()
+        let r = torture_23_baseline_v2_confidence_suppressions()
+        tt_record(mut suites, 23u64, "torture_23_baseline_v2_confidence_suppressions", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_24_nested_receivers_evidence_and_t1741_lock_race") {
+        let t = std.time.Timer.start()
+        let r = torture_24_nested_receivers_evidence_and_t1741_lock_race()
+        tt_record(mut suites, 24u64, "torture_24_nested_receivers_evidence_and_t1741_lock_race", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
 
     let passed: u64 = 0u64

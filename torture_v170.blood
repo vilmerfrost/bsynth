@@ -1,0 +1,333 @@
+namespace bsynth
+
+// v1.7.0 Adversarial Torture Suite (#20-#24):
+//   20. Git-root resolution from subdirectories, opt-in --subdir-only, repeatable --files, --quiet & --nonzero-only
+//   21. Extensionless Python & POSIX shell shebang sniffing (config/bin/*) across scan, pr-check & MCP
+//   22. Canonical bsafe.coverage.ScopeCoverage (V01) in JSON & exact coverage counts beside PASS/CLEAN/FAIL
+//   23. Content-based baseline fingerprints (new / changed_function / pre_existing), --strict, severity vs confidence & strict bsynth-ok validation
+//   24. Nested receiver parsing, symlink-safe fixes, concrete FindingEvidence & T1741 macOS/POSIX lock-file race detector
+
+priv fn torture_20_git_root_subdir_and_files() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t20-gitroot-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        bsafe.fixture.write_fixture_tree(repo, [
+            ("web/app.ts", "export const ok = true\n"),
+            ("backend/store.py", "def ok():\n    return 1\n"),
+        ])?
+        let _ = tt_commit_all(repo, "clean base")?
+        let _ = tt_git(repo, ["checkout", "-q", "-b", "feat/subdir-guard"])?
+        bsafe.fixture.write_fixture_tree(repo, [
+            ("web/app.ts", "export const ok = 2\n"),
+            ("backend/store.py", "def save(state_path, d):\n    state_path.write_text(d)\n"),
+            ("config/bin/sync_tool", "#!/usr/bin/env python3\ndef sync(state_path, d):\n    state_path.write_text(d)\n"),
+        ])?
+        let _ = tt_commit_all(repo, "add backend and extensionless script hazards")?
+
+        let web_dir = std.path.join(repo, "web")
+        // 1. pr-check invoked from `web/` MUST resolve Git root and catch BOTH backend/store.py & config/bin/sync_tool!
+        let pr_full = gate_report(["pr-check", "--repo", web_dir.clone(), "--base", "main", "--json"], 1)?
+        if pr_full.files_scanned != 3u64 || pr_full.total_hazards != 2u64 {
+            return .Err("pr-check from web/ missed backend/shebang files: scanned=${pr_full.files_scanned} hazards=${pr_full.total_hazards}")
+        }
+        // 2. scan invoked from `web/` MUST also resolve Git root by default!
+        let scan_full_raw = gate_output(["scan", "--repo", web_dir.clone(), "--json"], 1)?
+        let scan_full = std.json.decode<ScanReport>(scan_full_raw)?
+        if scan_full.files_scanned != 3u64 || scan_full.total_hazards != 2u64 {
+            return .Err("scan from web/ missed backend/shebang files: scanned=${scan_full.files_scanned} hazards=${scan_full.total_hazards}")
+        }
+        // 3. Explicit --subdir-only restricts to `web/`, prints PASS WITH exact coverage counts & partial_reason!
+        let pr_sub_raw = gate_output(["pr-check", "--repo", web_dir.clone(), "--base", "main", "--subdir-only", "--json"], 0)?
+        let pr_sub = std.json.decode<PrCheckReport>(pr_sub_raw)?
+        if pr_sub.files_scanned != 1u64 || pr_sub.coverage.excluded < 2u64 || pr_sub.coverage.partial_reason.is_none() {
+            return .Err("--subdir-only coverage mismatch: ${pr_sub_raw}")
+        }
+        let pr_sub_txt = gate_output(["pr-check", "--repo", web_dir.clone(), "--base", "main", "--subdir-only"], 0)?
+        if !pr_sub_txt.contains("PASS (scanned=1, excluded=2, omitted=0") {
+            return .Err("--subdir-only text missing exact coverage beside PASS: ${pr_sub_txt}")
+        }
+        // 4. Repeatable --files scans exact requested files; missing file exits 2!
+        let files_raw = gate_output(["scan", "--repo", repo.clone(), "--files", "backend/store.py", "--files", "config/bin/sync_tool", "--json"], 1)?
+        let files_rep = std.json.decode<ScanReport>(files_raw)?
+        if files_rep.files_scanned != 2u64 || files_rep.total_hazards != 2u64 {
+            return .Err("repeatable --files mismatch: ${files_raw}")
+        }
+        let _ = gate_output(["scan", "--repo", repo.clone(), "--files", "does_not_exist.py"], 2)?
+        // 5. --nonzero-only suppresses stdout on clean pass (exit 0) and prints on fail (exit 1); --quiet emits crisp summary.
+        let silent = gate_output(["scan", "--repo", repo.clone(), "--files", "web/app.ts", "--nonzero-only"], 0)?
+        if !silent.is_empty() {
+            return .Err("--nonzero-only printed stdout on exit 0: ${silent}")
+        }
+        let quiet_fail = gate_output(["scan", "--repo", repo.clone(), "--files", "backend/store.py", "--quiet", "--nonzero-only"], 1)?
+        if !quiet_fail.contains("bsynth scan | FAIL") || !quiet_fail.contains("backend/store.py:") {
+            return .Err("--quiet --nonzero-only output malformed: ${quiet_fail}")
+        }
+        .Ok("Git root resolved from web/ for pr-check & scan, --subdir-only coverage honest, repeatable --files, --quiet & --nonzero-only verified")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+        std.json.Bad { .. } => .Err("JSON decode failed"),
+    }
+}
+
+priv fn torture_21_shebang_sniffing() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t21-shebang-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        bsafe.fixture.write_fixture_tree(repo, [
+            ("config/bin/env_py", "#!/usr/bin/env python3\ndef save_state(state_path, data):\n    state_path.write_text(data)\n"),
+            ("config/bin/usr_py", "#!/usr/bin/python3\nimport os\ndef acquire_lock(lock_path):\n    if not os.path.exists(lock_path):\n        open(lock_path, 'w').write('1')\n"),
+            ("config/bin/clean_py", "#!/usr/bin/env python3\nimport os\ndef save_ok(tmp, dst):\n    with open(tmp, 'w') as f:\n        f.write('ok'); f.flush(); os.fsync(f.fileno())\n    os.replace(tmp, dst)\n"),
+            ("config/bin/sh_deploy", "#!/bin/sh\necho '{\"ok\":1}' > deploy.state.json\n"),
+            ("config/bin/bash_lock", "#!/usr/bin/env bash\nif [ ! -f \"/var/run/app.lock\" ]; then\n  touch \"/var/run/app.lock\"\nfi\n"),
+            ("config/bin/README", "Plain documentation without shebang\n"),
+        ])?
+        let _ = tt_commit_all(repo, "extensionless shebang scripts")?
+
+        let rep = scan_repo(ScanConfig { repo_path: repo.clone(), prove: false, max_findings: 50, include_tests: false })?
+        if rep.files_scanned != 5u64 || rep.total_hazards != 4u64 {
+            return .Err("shebang scan expected 5 files / 4 hazards, got ${rep.files_scanned} / ${rep.total_hazards}: ${format_scan_text(rep)}")
+        }
+        let saw_env_py = false
+        let saw_usr_py = false
+        let saw_sh = false
+        let saw_bash = false
+        for f in rep.findings {
+            if f.file == "config/bin/clean_py" || f.file == "config/bin/README" {
+                return .Err("unexpected finding in ${f.file}: ${f.hazard}")
+            }
+            if f.file == "config/bin/env_py" && f.hazard == "NON_ATOMIC_STATE_WRITE" { saw_env_py = true }
+            if f.file == "config/bin/usr_py" && f.hazard == "LOCK_FILE_RACE" { saw_usr_py = true }
+            if f.file == "config/bin/sh_deploy" && f.hazard == "NON_ATOMIC_STATE_WRITE" { saw_sh = true }
+            if f.file == "config/bin/bash_lock" && f.hazard == "LOCK_FILE_RACE" { saw_bash = true }
+        }
+        if !(saw_env_py && saw_usr_py && saw_sh && saw_bash) {
+            return .Err("missed shebang hazard(s): env_py=${saw_env_py} usr_py=${saw_usr_py} sh=${saw_sh} bash=${saw_bash}")
+        }
+        // Also verify MCP bsynth_check_file sniffs extensionless Python shebang!
+        let j_tool = std.json.encode(std.path.join(repo, "config/bin/env_py"))
+        let mcp_out = source_tool("bsynth_check_file", "{\"path\":${j_tool}}")?
+        if !mcp_out.contains("\"total_hazards\":1") || !mcp_out.contains("NON_ATOMIC_STATE_WRITE") {
+            return .Err("MCP bsynth_check_file missed extensionless Python shebang: ${mcp_out}")
+        }
+        .Ok("Sniffed env python3, /usr/bin/python3, /bin/sh & env bash across scan, pr-check & MCP (4/4 caught, 0 FPs on clean_py & README)")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn torture_22_scope_coverage_v01() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t22-cov-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        bsafe.fixture.write_fixture_tree(repo, [
+            ("src/clean.py", "def ok():\n    return 42\n"),
+            ("docs/notes.md", "# docs\n"),
+            ("tests/test_x.py", "def test_ok():\n    assert True\n"),
+        ])?
+        std.sys.write_text(dir.join("src/bad.js")?, "bad\0binary")?
+        let _ = tt_commit_all(repo, "mixed repo")?
+
+        let rep = scan_repo(ScanConfig { repo_path: repo.clone(), prove: false, max_findings: 50, include_tests: false })?
+        if rep.coverage.scanned != 1u64 || rep.coverage.excluded < 2u64 || rep.coverage.omitted != 1u64 || rep.coverage.partial_reason.is_none() {
+            return .Err("ScanReport ScopeCoverage mismatch: ${format_scan_json(rep)}")
+        }
+        if rep.coverage.is_complete() {
+            return .Err("partial scan falsely reported coverage.is_complete()")
+        }
+        let txt = format_scan_text(rep)
+        if !txt.contains("PASS (scanned=1, excluded=") || !txt.contains("omitted=1") {
+            return .Err("scan text missing exact coverage beside PASS: ${txt}")
+        }
+        let json = format_scan_json(rep)
+        if !json.contains("\"coverage\"") || !json.contains("\"requested_scope\"") || !json.contains("\"effective_scope\"") || !json.contains("\"partial_reason\"") {
+            return .Err("scan JSON missing canonical ScopeCoverage fields: ${json}")
+        }
+        // Empty-scanned (only excluded files) must also carry partial_reason so it never masquerades as full-repo PASS!
+        let only_docs = std.r#test.TempDir.with_prefix("bsynth-t22-docs-")?
+        defer std.r#test.TempDir.close_quiet(move only_docs)
+        bsafe.fixture.write_fixture_tree(only_docs.path(), [("README.md", "# only docs\n")])?
+        let empty_rep = scan_repo(ScanConfig { repo_path: only_docs.path(), prove: false, max_findings: 50, include_tests: false })?
+        if empty_rep.coverage.scanned != 0u64 || empty_rep.coverage.excluded != 1u64 || empty_rep.coverage.partial_reason.is_none() {
+            return .Err("0-scanned repo did not set partial_reason: ${format_scan_json(empty_rep)}")
+        }
+        .Ok("Canonical bsafe.coverage.ScopeCoverage emitted in JSON & beside PASS for partial, omitted and 0-scanned repos")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn torture_23_baseline_v2_confidence_suppressions() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t23-base-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        let app = dir.join("app.py")?
+        let base_file = dir.join(".bsynth-baseline.json")?
+        let v1 = "import json\ndef save_state(state_path, d):\n    state_path.write_text(d)\n\ndef write_timings(report_path, r):\n    report_path.write_text(json.dumps(r))\n"
+        std.sys.write_text(app, v1)?
+        let _ = tt_commit_all(repo, "initial baseline")?
+
+        // Write baseline; check confidence (HIGH/high vs MEDIUM/medium)
+        let init_raw = gate_output(["scan", "--repo", repo.clone(), "--write-baseline", base_file.clone(), "--json"], 1)?
+        let init_rep = std.json.decode<ScanReport>(init_raw)?
+        if init_rep.findings.len() != 2u64 {
+            return .Err("expected 2 findings in initial scan, got ${init_rep.findings.len()}")
+        }
+        let saw_high_conf = false
+        let saw_med_conf = false
+        for f in init_rep.findings {
+            if f.severity == "HIGH" && f.confidence == "high" && !f.fingerprint.is_empty() { saw_high_conf = true }
+            if f.severity == "MEDIUM" && f.confidence == "medium" && !f.fingerprint.is_empty() { saw_med_conf = true }
+        }
+        if !(saw_high_conf && saw_med_conf) {
+            return .Err("severity/confidence separation failed: ${init_raw}")
+        }
+
+        // Shift lines -> both remain pre_existing, default baseline mode exits 0, --strict exits 1!
+        let shifted = "# comment 1\n# comment 2\n${v1}"
+        std.sys.write_text(app, shifted)?
+        let pre_rep = std.json.decode<ScanReport>(gate_output(["scan", "--repo", repo.clone(), "--baseline", base_file.clone(), "--json"], 0)?)?
+        if pre_rep.pre_existing_hazards != 2u64 || pre_rep.new_hazards != 0u64 || pre_rep.changed_function_hazards != 0u64 {
+            return .Err("shifted lines did not stay pre_existing: ${format_scan_json(pre_rep)}")
+        }
+        let strict_rep = std.json.decode<ScanReport>(gate_output(["scan", "--repo", repo.clone(), "--baseline", base_file.clone(), "--strict", "--json"], 1)?)?
+        if strict_rep.total_hazards != 2u64 || strict_rep.pre_existing_hazards != 2u64 || strict_rep.findings[0].baseline_status != "pre_existing" {
+            return .Err("--strict did not fail on pre_existing findings: ${format_scan_json(strict_rep)}")
+        }
+
+        // Edit hazard statement inside save_state -> classified as changed_function and fails baseline mode!
+        // Plus add a brand-new function -> classified as new!
+        let mutated = shifted.replace("state_path.write_text(d)", "state_path.write_text(str(d))")
+        mutated.push("\ndef brand_new(state_path, v):\n    state_path.write_text(v)\n")
+        std.sys.write_text(app, mutated)?
+        let diff_rep = std.json.decode<ScanReport>(gate_output(["scan", "--repo", repo.clone(), "--baseline", base_file.clone(), "--json"], 1)?)?
+        if diff_rep.pre_existing_hazards != 1u64 || diff_rep.changed_function_hazards != 1u64 || diff_rep.new_hazards != 1u64 {
+            return .Err("expected 1 pre_existing + 1 changed_function + 1 new: ${format_scan_json(diff_rep)}")
+        }
+
+        // Strict suppression validation: expired date, short reason, CRITICAL rejection, valid block suppression!
+        let sup_file = dir.join("sup.py")?
+        let sup_src = "import time\ndef f(state_path, lock_path, d):\n"
+        sup_src.push("    state_path.write_text(d)  # bsynth-ok: short\n")
+        sup_src.push("    state_path.write_text(d)  # bsynth-ok: temporary waiver expires:2020-01-01\n")
+        sup_src.push("    # bsynth-ok-start: serialized by outer flock\n")
+        sup_src.push("    state_path.write_text(d)\n")
+        sup_src.push("    # bsynth-ok-end\n")
+        sup_src.push("    if time.time() - lock_path.stat().st_mtime > 30:\n")
+        sup_src.push("        lock_path.unlink()  # bsynth-ok: cannot suppress critical\n")
+        std.sys.write_text(sup_file, sup_src)?
+        let sup_rep = std.json.decode<ScanReport>(gate_output(["scan", "--repo", sup_file.clone(), "--json"], 1)?)?
+        if sup_rep.suppressed_count != 1u64 || sup_rep.invalid_suppressions_count != 3u64 || sup_rep.total_hazards != 3u64 {
+            return .Err("strict suppression audit mismatch: ${format_scan_json(sup_rep)}")
+        }
+        .Ok("Separated new/changed_function/pre_existing, enforced --strict, exposed severity+confidence & audited expired/short/CRITICAL suppressions")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+        std.json.Bad { .. } => .Err("JSON decode failed"),
+    }
+}
+
+priv fn torture_24_nested_receivers_evidence_and_t1741_lock_race() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t24-lockrace-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        bsafe.fixture.write_fixture_tree(repo, [
+            ("nested_py.py", "import os\nfrom pathlib import Path\n\ndef nested_write(self, data):\n    (self.dir / 'state.json').write_text(data)\n\ndef nested_lock_check(base):\n    if not os.path.exists(os.path.join(base, 'app.lock')):\n        open(os.path.join(base, 'app.lock'), 'w').write('1')\n\ndef path_wrap_lock(lock_file):\n    if not Path(lock_file).exists():\n        open(lock_file, 'w').write('1')\n"),
+            ("flock_unlink.py", "import fcntl, os\n\ndef bad_flock_release(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)\n    fcntl.flock(fd, fcntl.LOCK_EX)\n    os.unlink(lock_path)\n    os.close(fd)\n\ndef safe_flock_release(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n    fcntl.flock(fd, fcntl.LOCK_EX)\n    if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:\n        os.unlink(lock_path)\n    os.close(fd)\n\ndef safe_excl_lock(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)\n    os.close(fd)\n"),
+            ("nested_ts.ts", "import * as fs from 'node:fs'\nimport * as path from 'node:path'\nexport function badLock(dir: string) {\n  if (!fs.existsSync(path.join(dir, 'run.lock'))) {\n    fs.writeFileSync(path.join(dir, 'run.lock'), '1')\n  }\n}\nexport function safeCustomAdapter(adapter: any, p: string, d: string) {\n  return adapter.getClient().writeFile(p, d)\n}\n"),
+            ("lock_go.go", "package lk\nimport \"os\"\nfunc BadLock(lockPath string) error {\n  _, err := os.OpenFile(lockPath, os.O_CREATE|os.O_WRONLY, 0600)\n  return err\n}\n"),
+        ])?
+
+        let rep = scan_repo(ScanConfig { repo_path: repo.clone(), prove: true, max_findings: 50, include_tests: false })?
+        let lock_races: u64 = 0u64
+        let saw_nested_write = false
+        let saw_flock_unlink = false
+        let saw_ts_lock = false
+        let saw_go_lock = false
+        for f in rep.findings {
+            if f.function == "safe_flock_release" || f.function == "safe_excl_lock" || f.function == "safeCustomAdapter" {
+                return .Err("FALSE POSITIVE on safe function ${f.file}:${f.line} (${f.function}): ${f.hazard}")
+            }
+            if f.evidence.exception_path.is_empty() || f.evidence.detail.is_empty() {
+                return .Err("missing concrete evidence on ${f.file}:${f.line}")
+            }
+            if !f.suggested_fix.contains("O_NOFOLLOW") && !f.suggested_fix.contains("st_ino") && !f.suggested_fix.contains("SameFile") {
+                return .Err("fix suggestion not symlink/inode-safe on ${f.file}:${f.line}: ${f.suggested_fix}")
+            }
+            if f.hazard == "LOCK_FILE_RACE" {
+                lock_races += 1u64
+                if f.evidence.lock_path.is_empty() {
+                    return .Err("LOCK_FILE_RACE missing evidence.lock_path on ${f.file}:${f.line}")
+                }
+            }
+            if f.file == "nested_py.py" && f.function == "nested_write" && f.hazard == "NON_ATOMIC_STATE_WRITE" { saw_nested_write = true }
+            if f.file == "flock_unlink.py" && f.function == "bad_flock_release" && f.hazard == "LOCK_FILE_RACE" { saw_flock_unlink = true }
+            if f.file == "nested_ts.ts" && f.function == "badLock" && f.hazard == "LOCK_FILE_RACE" { saw_ts_lock = true }
+            if f.file == "lock_go.go" && f.function == "BadLock" && f.hazard == "LOCK_FILE_RACE" { saw_go_lock = true }
+        }
+        if lock_races != 5u64 || !saw_nested_write || !saw_flock_unlink || !saw_ts_lock || !saw_go_lock {
+            return .Err("T1741/nested-receiver matrix mismatch (lock_races=${lock_races}, nested=${saw_nested_write}, flock=${saw_flock_unlink}, ts=${saw_ts_lock}, go=${saw_go_lock}): ${format_scan_text(rep)}")
+        }
+        .Ok("Nested receivers, O_NOFOLLOW fixes, concrete evidence & 5/5 T1741 lock-file races caught across Py/TS/Go with 0 FPs on safe_flock_release/safe_excl_lock/safeCustomAdapter")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+test "torture_20_git_root_subdir_and_files_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_20_git_root_subdir_and_files()
+        if r is .Err(why) { dbg(why.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_21_shebang_sniffing_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_21_shebang_sniffing()
+        if r is .Err(why) { dbg(why.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_22_scope_coverage_v01_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_22_scope_coverage_v01()
+        if r is .Err(why) { dbg(why.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_23_baseline_v2_confidence_suppressions_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_23_baseline_v2_confidence_suppressions()
+        if r is .Err(why) { dbg(why.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_24_nested_receivers_evidence_and_t1741_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_24_nested_receivers_evidence_and_t1741_lock_race()
+        if r is .Err(why) { dbg(why.clone()) }
+        assert r is .Ok(_)
+    }
+}

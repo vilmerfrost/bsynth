@@ -1,35 +1,252 @@
 namespace bsynth
 
-// Only a real line comment can carry a pragma. Count Unicode scalars, not bytes.
-priv fn pragma_reason(line: str, lang: SourceLang) -> str {
-    let code = strip_line_comment(line, lang)
-    if code.len() == line.len() { return "" }
-    let marker = if lang == .Python || lang == .GhWorkflow { 1u64 } else { 2u64 }
-    let comment = line[(code.len() + marker)..line.len()].trim()
-    let prefix = "bsynth-ok:"
-    if !comment.starts_with(prefix) { return "" }
-    let reason = comment[prefix.len()..comment.len()].trim()
-    let count = 0u64
-    for _c in reason.chars() {
-        count = count + 1u64
-        if count == 8u64 { return reason }
-    }
-    ""
+/// Invalid, expired, or disallowed `# bsynth-ok` suppression comment reported cleanly to callers.
+@derive(std.Json, Eq)
+pub struct InvalidSuppression {
+    pub file: str,
+    pub line: u64,
+    pub hazard: str,
+    pub raw: str,
+    pub problem: str,
 }
 
-priv fn annotate_pragmas(text: str, lang: SourceLang, mut rows: Vec<RawFinding>) {
-    if rows.is_empty() || !text.contains("bsynth-ok:") { return }
+priv fn today_utc_date() -> Option<std.time.Date> needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let days = ns / 86_400_000_000_000i64
+    if days >= std.time.CIVIL_MIN_DAY && days <= std.time.CIVIL_MAX_DAY {
+        .Some(std.time.civil_from_days(days))
+    } else {
+        .None
+    }
+}
+
+priv fn count_chars_at_least(s: str, min_chars: u64) -> bool {
+    let count = 0u64
+    for _c in s.chars() {
+        count = count + 1u64
+        if count >= min_chars { return true }
+    }
+    false
+}
+
+/// Checks optional `expires:YYYY-MM-DD` / `expires=YYYY-MM-DD` / `until:YYYY-MM-DD` / `until=YYYY-MM-DD`
+/// tag in a suppression reason. Returns `.Some(error_msg)` if malformed or expired.
+priv fn check_suppression_expiry(reason: str, today: Option<std.time.Date>) -> Option<str> {
+    let low = to_ascii_lower(reason)
+    for tag in ["expires:", "expires=", "until:", "until="] {
+        if find_substr(low, tag) is .Some(pos) {
+            let start = pos + tag.len()
+            let end = start
+            while end < reason.len() {
+                let b = reason.byte(end)
+                if b == 32u8 || b == 9u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 93u8 { break }
+                end = end + 1u64
+            }
+            let raw_date = reason[start..end].trim()
+            let parsed: Option<std.time.Date> = try {
+                .Some(std.time.parse_date(raw_date)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            let .Some(exp) = parsed else {
+                return .Some("invalid suppression expiry date '${raw_date}' (expected YYYY-MM-DD)")
+            }
+            if today is .Some(now) {
+                if exp < now {
+                    return .Some("suppression expired on ${raw_date}")
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv enum PragmaParse {
+    None,
+    Valid { reason: str },
+    Invalid { problem: str },
+}
+
+priv fn parse_pragma_in_comment(comment: str, prefix: str, today: Option<std.time.Date>) -> PragmaParse {
+    if !comment.starts_with(prefix) { return .None }
+    let rest = comment[prefix.len()..comment.len()]
+    if !rest.starts_with(":") {
+        return .Invalid { problem: "missing ': <reason>' after '${prefix}' (need >= 8 characters)" }
+    }
+    let reason = rest[1..rest.len()].trim()
+    if !count_chars_at_least(reason, 8u64) {
+        return .Invalid { problem: "suppression reason must be at least 8 characters after '${prefix}:'" }
+    }
+    if check_suppression_expiry(reason, today) is .Some(err) {
+        return .Invalid { problem: err }
+    }
+    .Valid { reason }
+}
+
+priv fn extract_line_comment_text(line: str, lang: SourceLang) -> Option<str> {
+    let code = strip_line_comment(line, lang)
+    if code.len() == line.len() { return .None }
+    let marker = if lang == .Python || lang == .GhWorkflow || lang == .Shell { 1u64 } else { 2u64 }
+    if code.len() + marker > line.len() { return .None }
+    .Some(line[(code.len() + marker)..line.len()].trim())
+}
+
+// Only a real line comment can carry a pragma. Count Unicode scalars, not bytes.
+priv fn pragma_reason(line: str, lang: SourceLang) -> str {
+    let .Some(comment) = extract_line_comment_text(line, lang) else { return "" }
+    match parse_pragma_in_comment(comment, "bsynth-ok", .None) {
+        .Valid { reason } => reason,
+        _ => "",
+    }
+}
+
+priv struct BlockPragma {
+    start_line: u64,
+    end_line: u64,
+    reason: str,
+    invalid_problem: str,
+    raw: str,
+}
+
+priv fn collect_block_pragmas(lines: Vec<str>, lang: SourceLang, today: Option<std.time.Date>) -> Vec<BlockPragma> {
+    let blocks = Vec.new<BlockPragma>()
+    let open_start: Option<(u64, str, str, str)> = .None
+    for i in 0..lines.len() {
+        let line_no = i + 1u64
+        let raw = lines[i]
+        let .Some(comment) = extract_line_comment_text(raw, lang) else { continue }
+        if comment.starts_with("bsynth-ok-start") {
+            let parsed = parse_pragma_in_comment(comment, "bsynth-ok-start", today)
+            match parsed {
+                .Valid { reason } => { open_start = .Some((line_no, reason, "", raw.trim())) },
+                .Invalid { problem } => { open_start = .Some((line_no, "", problem, raw.trim())) },
+                .None => {},
+            }
+        } else if comment.starts_with("bsynth-ok-end") {
+            if open_start is .Some((sline, reason, prob, sraw)) {
+                blocks.push(BlockPragma {
+                    start_line: sline,
+                    end_line: line_no,
+                    reason: reason.clone(),
+                    invalid_problem: prob.clone(),
+                    raw: sraw.clone(),
+                })
+                open_start = .None
+            }
+        }
+    }
+    blocks
+}
+
+priv fn annotate_pragmas_with_audit(
+    text: str,
+    lang: SourceLang,
+    today: Option<std.time.Date>,
+    mut rows: Vec<RawFinding>,
+    mut invalid_out: Vec<InvalidSuppression>,
+) {
+    if rows.is_empty() || !text.contains("bsynth-ok") { return }
     let lines = text.lines()
+    let blocks = if text.contains("bsynth-ok-start") {
+        collect_block_pragmas(lines, lang, today)
+    } else {
+        []
+    }
+
     for i in 0..rows.len() {
         let n = rows[i].line
         if n == 0 || n > lines.len() { continue }
-        let reason = pragma_reason(lines[n - 1], lang)
-        // A comment behind code belongs to that code; only a comment on its own line covers the next.
-        if reason.is_empty() && n > 1 && strip_line_comment(lines[n - 2], lang).trim().is_empty() {
-            reason = pragma_reason(lines[n - 2], lang)
+        let is_crit = rows[i].kind.severity() == "CRITICAL" || raw_finding_severity(rows[i]) == "CRITICAL"
+
+        // 1. Check trailing comment on finding line itself
+        let inline_parse: PragmaParse = match extract_line_comment_text(lines[n - 1], lang) {
+            .Some(c) if !c.starts_with("bsynth-ok-start") && !c.starts_with("bsynth-ok-end") =>
+                parse_pragma_in_comment(c, "bsynth-ok", today),
+            _ => .None,
         }
-        rows[i].reason = reason
+        match inline_parse {
+            .Valid { reason } => {
+                if is_crit {
+                    invalid_out.push(InvalidSuppression {
+                        file: rows[i].file.clone(), line: n, hazard: rows[i].kind.code(),
+                        raw: redact_secret_snippet(lines[n - 1]),
+                        problem: "CRITICAL findings cannot be suppressed with bsynth-ok",
+                    })
+                } else {
+                    rows[i].reason = reason
+                }
+                continue
+            },
+            .Invalid { problem } => {
+                invalid_out.push(InvalidSuppression {
+                    file: rows[i].file.clone(), line: n, hazard: rows[i].kind.code(),
+                    raw: redact_secret_snippet(lines[n - 1]),
+                    problem,
+                })
+                continue
+            },
+            .None => {},
+        }
+
+        // 2. Check standalone comment on the line immediately above
+        if n > 1 && strip_line_comment(lines[n - 2], lang).trim().is_empty() {
+            let above_parse: PragmaParse = match extract_line_comment_text(lines[n - 2], lang) {
+                .Some(c) if !c.starts_with("bsynth-ok-start") && !c.starts_with("bsynth-ok-end") =>
+                    parse_pragma_in_comment(c, "bsynth-ok", today),
+                _ => .None,
+            }
+            match above_parse {
+                .Valid { reason } => {
+                    if is_crit {
+                        invalid_out.push(InvalidSuppression {
+                            file: rows[i].file.clone(), line: n - 1, hazard: rows[i].kind.code(),
+                            raw: redact_secret_snippet(lines[n - 2]),
+                            problem: "CRITICAL findings cannot be suppressed with bsynth-ok",
+                        })
+                    } else {
+                        rows[i].reason = reason
+                    }
+                    continue
+                },
+                .Invalid { problem } => {
+                    invalid_out.push(InvalidSuppression {
+                        file: rows[i].file.clone(), line: n - 1, hazard: rows[i].kind.code(),
+                        raw: redact_secret_snippet(lines[n - 2]),
+                        problem,
+                    })
+                    continue
+                },
+                .None => {},
+            }
+        }
+
+        // 3. Check enclosing scoped block (`bsynth-ok-start: <reason>` ... `bsynth-ok-end`)
+        for blk in blocks {
+            if n > blk.start_line && n < blk.end_line {
+                if !blk.invalid_problem.is_empty() {
+                    invalid_out.push(InvalidSuppression {
+                        file: rows[i].file.clone(), line: blk.start_line, hazard: rows[i].kind.code(),
+                        raw: redact_secret_snippet(blk.raw),
+                        problem: blk.invalid_problem.clone(),
+                    })
+                } else if is_crit {
+                    invalid_out.push(InvalidSuppression {
+                        file: rows[i].file.clone(), line: blk.start_line, hazard: rows[i].kind.code(),
+                        raw: redact_secret_snippet(blk.raw),
+                        problem: "CRITICAL findings cannot be suppressed with bsynth-ok-start",
+                    })
+                } else {
+                    rows[i].reason = blk.reason.clone()
+                }
+                break
+            }
+        }
     }
+}
+
+priv fn annotate_pragmas(text: str, lang: SourceLang, mut rows: Vec<RawFinding>) {
+    let discarded = Vec.new<InvalidSuppression>()
+    annotate_pragmas_with_audit(text, lang, .None, mut rows, mut discarded)
 }
 
 priv struct ChangedSpan {

@@ -25,6 +25,12 @@ priv fn finish(text: str, problem: bool) -> u8 needs { std.sys.Stdio } {
     if problem { 1u8 } else { 0u8 }
 }
 
+/// Prints the report unless `--nonzero-only` is set and the run is clean.
+priv fn finish_with_mode(text: str, problem: bool, nonzero_only: bool) -> u8 needs { std.sys.Stdio } {
+    if nonzero_only && !problem { return 0u8 }
+    finish(text, problem)
+}
+
 /// A wrong call: says what is wrong and exits 2.
 priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("error: $message")
@@ -141,12 +147,28 @@ priv fn repo_problem(args: Args, repo: str) -> Option<str> needs { std.sys.Fs } 
 priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let as_sarif = has_flag(args, "--sarif")
     let as_json = has_flag(args, "--json")
+    let quiet = has_flag(args, "--quiet")
+    let nonzero_only = has_flag(args, "--nonzero-only")
     if as_json && as_sarif { return refuse("scan: use --json or --sarif, not both") }
     let repo_path = flag_value(args, "--repo", ".")
     if repo_problem(args, repo_path) is .Some(why) { return refuse(why) }
+    let subdir_only = has_flag(args, "--subdir-only")
+    let raw_files = flag_values(args, "--files")
+    let explicit_files = Vec.new<str>()
+    if !raw_files.is_empty() {
+        let resolved_repo = try { std.sys.Fs.resolve(repo_path)? } catch { std.sys.IoError { .. } => repo_path.clone() }
+        let (git_root, _) = find_git_root_fs(resolved_repo)
+        let base_dir = if subdir_only { resolved_repo } else { git_root }
+        match resolve_explicit_files(base_dir, raw_files) {
+            .Ok(list) => { explicit_files = list },
+            .Err(why) => { return refuse("scan: $why") },
+        }
+    }
     let report = try {
         scan_repo(ScanConfig {
             baseline: baseline_options(args),
+            subdir_only,
+            files: explicit_files,
             repo_path,
             prove: has_flag(args, "--prove") || as_sarif,
             max_findings: flag_number(args, "--max-findings", 50),
@@ -155,8 +177,16 @@ priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
     } catch {
         std.sys.IoError { path, kind } => { return refuse("scan: cannot read (${kind.message()}): $path") },
     }
-    let out = if as_sarif { format_scan_sarif(report) } else if as_json { format_scan_json(report) } else { format_scan_text(report) }
-    finish(out, report.total_hazards > 0)
+    let out = if as_sarif {
+        format_scan_sarif(report)
+    } else if as_json {
+        format_scan_json(report)
+    } else if quiet {
+        format_scan_quiet(report)
+    } else {
+        format_scan_text(report)
+    }
+    finish_with_mode(out, report.total_hazards > 0, nonzero_only)
 }
 
 priv fn cmd_pr_check(args: Args) -> u8
@@ -164,15 +194,30 @@ priv fn cmd_pr_check(args: Args) -> u8
 {
     let as_sarif = has_flag(args, "--sarif")
     let as_json = has_flag(args, "--json")
+    let quiet = has_flag(args, "--quiet")
+    let nonzero_only = has_flag(args, "--nonzero-only")
     if as_json && as_sarif { return refuse("pr-check: use --json or --sarif, not both") }
     let repo_path = flag_value(args, "--repo", ".")
     let base_ref = flag_value(args, "--base", "")
     let head_ref = flag_value(args, "--head", "HEAD")
+    let subdir_only = has_flag(args, "--subdir-only")
     // BSYNTH_OFF=1 answers without touching the disk, so it comes before the path check.
     if !is_bsynth_off() && repo_problem(args, repo_path) is .Some(why) { return refuse(why) }
+    let raw_files = flag_values(args, "--files")
+    let explicit_files = Vec.new<str>()
+    if !is_bsynth_off() && !raw_files.is_empty() {
+        let resolved_repo = try { std.sys.Fs.resolve(repo_path)? } catch { std.sys.IoError { .. } => repo_path.clone() }
+        let (git_root, _) = find_git_root_fs(resolved_repo)
+        match resolve_explicit_files(git_root, raw_files) {
+            .Ok(list) => { explicit_files = list },
+            .Err(why) => { return refuse("pr-check: $why") },
+        }
+    }
     let report = try {
         run_pr_check(PrCheckConfig {
             baseline: baseline_options(args),
+            subdir_only,
+            files: explicit_files,
             repo_path: repo_path.clone(),
             base_ref: base_ref.clone(),
             head_ref: head_ref.clone(),
@@ -192,8 +237,16 @@ priv fn cmd_pr_check(args: Args) -> u8
     if as_sarif {
         for warning in report.warnings { std.sys.Stdio.eprintln("WARNING: $warning") }
     }
-    let out = if as_sarif { format_pr_check_sarif(report) } else if as_json { format_pr_check_json(report) } else { pr_check_text(report, has_flag(args, "--verbose")) }
-    finish(out, report.should_fail)
+    let out = if as_sarif {
+        format_pr_check_sarif(report)
+    } else if as_json {
+        format_pr_check_json(report)
+    } else if quiet {
+        format_pr_check_quiet(report)
+    } else {
+        pr_check_text(report, has_flag(args, "--verbose"))
+    }
+    finish_with_mode(out, report.should_fail, nonzero_only)
 }
 
 priv fn cmd_nightwatch(args: Args) -> u8

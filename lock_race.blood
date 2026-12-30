@@ -1,0 +1,589 @@
+namespace bsynth
+
+// F59: Nested receiver & argument parsing, concrete FindingEvidence extraction,
+// and macOS/POSIX exclusive-create & lock-unlink race detector (T1741).
+
+/// Concrete diagnostic evidence attached to each finding (never contains secrets).
+@derive(std.Json, Eq)
+pub struct FindingEvidence {
+    @std.Json(omit_empty)
+    pub target_path: str = "",
+    @std.Json(omit_empty)
+    pub lock_path: str = "",
+    @std.Json(omit_empty)
+    pub temp_root: str = "",
+    @std.Json(omit_empty)
+    pub exception_path: str = "",
+    @std.Json(omit_empty)
+    pub detail: str = "",
+}
+
+/// Extracts a receiver expression before `end_pos`, traversing chained calls and balanced
+/// parentheses/brackets (e.g. `(self.dir / "state.json")`, `Path(lock_path)`, `cfg["lock"]`,
+/// `getFs().promises`).
+priv fn extract_receiver_before(s: str, end_pos: u64) -> str {
+    if end_pos == 0u64 { return "" }
+    let i = end_pos
+    while i > 0u64 && (s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+        i = i - 1u64
+    }
+    let finish = i
+    let paren_depth: u64 = 0u64
+    let bracket_depth: u64 = 0u64
+    let quote: u8 = 0u8
+    while i > 0u64 {
+        let b = s.byte(i - 1u64)
+        if quote != 0u8 {
+            if b == quote && !(i >= 2u64 && s.byte(i - 2u64) == 92u8) {
+                quote = 0u8
+            }
+            i = i - 1u64
+            continue
+        }
+        if b == 41u8 {
+            // ')'
+            paren_depth = paren_depth + 1u64
+            i = i - 1u64
+            continue
+        }
+        if b == 40u8 {
+            // '('
+            if paren_depth == 0u64 { break }
+            paren_depth = paren_depth - 1u64
+            i = i - 1u64
+            continue
+        }
+        if b == 93u8 {
+            // ']'
+            bracket_depth = bracket_depth + 1u64
+            i = i - 1u64
+            continue
+        }
+        if b == 91u8 {
+            // '['
+            if bracket_depth == 0u64 { break }
+            bracket_depth = bracket_depth - 1u64
+            i = i - 1u64
+            continue
+        }
+        if paren_depth > 0u64 || bracket_depth > 0u64 {
+            if b == 34u8 || b == 39u8 || b == 96u8 { quote = b }
+            i = i - 1u64
+            continue
+        }
+        if is_ident_byte(b) || b == 46u8 || b == 58u8 {
+            i = i - 1u64
+            continue
+        }
+        break
+    }
+    if finish > i { s[i..finish].trim() } else { "" }
+}
+
+/// Extracts the first argument expression after `open_paren_pos`, preserving nested calls such as
+/// `os.path.join(base, "app.lock")` or `path.join(dir, 'state.lock')`.
+priv fn extract_first_arg_expr(s: str, open_paren_pos: u64) -> str {
+    let n = s.len()
+    let i = open_paren_pos + 1u64
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    if i >= n { return "" }
+    let b0 = s.byte(i)
+    // Simple quoted string literal argument: "foo.json" or 'foo.json'
+    if b0 == 34u8 || b0 == 39u8 {
+        let q = b0
+        let j = i + 1u64
+        let esc = false
+        while j < n {
+            let bj = s.byte(j)
+            if esc { esc = false; j = j + 1u64; continue }
+            if bj == 92u8 { esc = true; j = j + 1u64; continue }
+            if bj == q { break }
+            j = j + 1u64
+        }
+        if j < n {
+            let after = j + 1u64
+            while after < n && (s.byte(after) == 32u8 || s.byte(after) == 9u8) { after = after + 1u64 }
+            if after >= n || s.byte(after) == 44u8 || s.byte(after) == 41u8 {
+                if j > i + 1u64 { return s[(i + 1u64)..j].clone() }
+                return ""
+            }
+        }
+    }
+    let begin = i
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let brace: u64 = 0u64
+    let quote: u8 = 0u8
+    let esc = false
+    while i < n {
+        let b = s.byte(i)
+        if esc { esc = false; i = i + 1u64; continue }
+        if quote != 0u8 {
+            if b == 92u8 { esc = true }
+            else if b == quote { quote = 0u8 }
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote = b
+            i = i + 1u64
+            continue
+        }
+        if b == 40u8 { paren = paren + 1u64; i = i + 1u64; continue }
+        if b == 41u8 {
+            if paren == 0u64 { break }
+            paren = paren - 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == 91u8 { bracket = bracket + 1u64; i = i + 1u64; continue }
+        if b == 93u8 {
+            if bracket > 0u64 { bracket = bracket - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        if b == 123u8 { brace = brace + 1u64; i = i + 1u64; continue }
+        if b == 125u8 {
+            if brace > 0u64 { brace = brace - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        if paren == 0u64 && bracket == 0u64 && brace == 0u64 && b == 44u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    if i > begin { s[begin..i].trim() } else { "" }
+}
+
+/// Unwraps thin path constructors (`Path(x)`, `str(x)`, `os.fspath(x)`, `Path::new(x)`, `&x`, `(x)`)
+/// so a check on `Path(lock_path).exists()` matches an act on `open(lock_path, "w")`.
+priv fn unwrap_path_wrapper(expr: str) -> str {
+    let cur = expr.trim()
+    for _ in 0..3u64 {
+        if cur.starts_with("&") {
+            cur = cur[1..cur.len()].trim()
+            continue
+        }
+        if cur.starts_with("(") && cur.ends_with(")") && cur.len() > 2u64 {
+            cur = cur[1..(cur.len() - 1u64)].trim()
+            continue
+        }
+        let unwrapped = for prefix in ["Path(", "pathlib.Path(", "str(", "os.fspath(", "Path::new(", "PathBuf::from("] {
+            if cur.starts_with(prefix) && cur.ends_with(")") && cur.len() > prefix.len() + 1u64 {
+                let inner = cur[prefix.len()..(cur.len() - 1u64)].trim()
+                if !inner.is_empty() && !inner.contains(",") {
+                    cur = inner
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !unwrapped { break }
+    }
+    cur
+}
+
+/// True when `code` references `target` either verbatim or via its unwrapped inner identifier/expression.
+priv fn target_matches_line(code: str, target: str) -> bool {
+    if target.is_empty() { return false }
+    if code.contains(target) { return true }
+    let inner = unwrap_path_wrapper(target)
+    if inner.len() >= 2u64 && inner != target && code.contains(inner) {
+        return true
+    }
+    false
+}
+
+/// True when an expression/path clearly refers to a lock file (excluding `clock`, `block`, `flock`, `unlock`).
+priv fn is_lock_target_expr(expr_lower: str) -> bool {
+    let cleaned = expr_lower
+        .replace("clock", "")
+        .replace("block", "")
+        .replace("flock", "")
+        .replace("unlock", "")
+        .replace("deadlock", "")
+    has_any_marker(cleaned, [
+        ".lock",
+        ".lck",
+        "lock_path",
+        "lockpath",
+        "lock_file",
+        "lockfile",
+        "lock_fd",
+        "pidfile",
+        "pid_file",
+        "_lock",
+        "lock_",
+        "/lock",
+        "\"lock\"",
+        "'lock'",
+    ]) || cleaned == "lock"
+}
+
+/// True when the function verifies lock-file inode identity before unlinking (`fstat` + `lstat`/`stat`,
+/// `st_ino`, `samefile`, `samestat`, `stat_fd`, `file_id`, etc.).
+priv fn fn_has_inode_lock_verify(body_lower: str) -> bool {
+    has_any_marker(body_lower, [
+        "st_ino",
+        "samefile",
+        "samestat",
+        "same_inode",
+        "same_file",
+        "inode_match",
+        "file_id",
+        "dev_ino",
+        "os.fstat(",
+        "fstat(",
+        "stat_fd(",
+    ]) && has_any_marker(body_lower, [
+        "lstat(",
+        "os.stat(",
+        "samefile",
+        "samestat",
+        "same_inode",
+        "same_file",
+        "inode_match",
+        "st_ino",
+        "file_id",
+        "dev_ino",
+    ])
+}
+
+priv fn is_lock_lifecycle_fn(fn_lower: str) -> bool {
+    let cleaned = fn_lower.replace("clock", "").replace("block", "")
+    has_any_marker(cleaned, [
+        "acquire_lock",
+        "release_lock",
+        "try_lock",
+        "take_lock",
+        "drop_lock",
+        "create_lock",
+        "remove_lock",
+        "delete_lock",
+        "unlock",
+        "lock_file",
+        "file_lock",
+        "with_lock",
+        "lock_acquire",
+        "lock_release",
+    ]) || cleaned == "lock"
+}
+
+priv fn is_non_exclusive_lock_open(code: str, lang: SourceLang) -> bool {
+    let low = to_ascii_lower(code)
+    if has_any_marker(low, [
+        "o_excl",
+        "create_new(true)",
+        "'x'",
+        "\"x\"",
+        "'xb'",
+        "\"xb\"",
+        "'wx'",
+        "\"wx\"",
+        "openhow.createnew",
+        "createnew",
+    ]) {
+        return false
+    }
+    let stripped = strip_string_literals(code)
+    match lang {
+        .Python => {
+            if stripped.contains("os.open(") && code.contains("O_CREAT") {
+                return true
+            }
+            if is_python_open_write(code) || stripped.contains(".write_text(") || stripped.contains(".write_bytes(") || stripped.contains(".touch(") {
+                return true
+            }
+            false
+        },
+        .JsTs | .Vue => {
+            if stripped.contains("openSync(") && (code.contains("'w'") || code.contains("\"w\"") || code.contains("O_CREAT")) {
+                return true
+            }
+            is_js_node_fs_write(code)
+        },
+        .Go => {
+            (stripped.contains("os.OpenFile(") && code.contains("O_CREATE"))
+                || stripped.contains("os.Create(")
+                || stripped.contains("os.WriteFile(")
+        },
+        .Rust => {
+            stripped.contains("File::create(")
+                || stripped.contains("fs::write(")
+                || (stripped.contains(".create(true)") && !stripped.contains(".create_new(true)"))
+        },
+        .Blood => {
+            stripped.contains("OpenHow.Truncate")
+                || stripped.contains("OpenHow.Create")
+                || stripped.contains("write_direct(")
+                || stripped.contains("Fs.write(")
+        },
+        .GhWorkflow | .Bicep | .Shell => false,
+    }
+}
+
+priv fn extract_line_target_expr(code: str, lang: SourceLang) -> str {
+    let stripped = strip_string_literals(code)
+    for call in [".write_text(", ".write_bytes(", ".unlink(", ".touch(", ".mkdir(", ".rmdir(", ".open("] {
+        if find_substr(stripped, call) is .Some(pos) {
+            let r = extract_receiver_before(code, pos)
+            if !r.is_empty() { return r }
+        }
+    }
+    for call in [
+        "os.open(", "open(", "os.unlink(", "os.remove(", "os.replace(", "os.rename(",
+        "writeFileSync(", "writeFile(", "openSync(", "unlinkSync(", "rmSync(", "renameSync(",
+        "os.OpenFile(", "os.Create(", "os.WriteFile(", "os.Remove(", "os.Rename(",
+        "File::create(", "fs::write(", "fs::remove_file(", "fs::rename(",
+        "Fs.open(", "Fs.write(", "Fs.remove(", "Fs.rename(", "write_direct(",
+    ] {
+        if find_substr(stripped, call) is .Some(pos) {
+            let arg = extract_first_arg_expr(code, pos + call.len() - 1u64)
+            if !arg.is_empty() { return arg }
+        }
+    }
+    if lang == .Python {
+        if find_substr(stripped, "json.dump(") is .Some(pos) {
+            let arg = extract_first_arg_expr(code, pos + 9u64)
+            if !arg.is_empty() { return arg }
+        }
+    }
+    ""
+}
+
+priv fn extract_temp_root_hint(code: str, body_lower: str) -> str {
+    let stripped = strip_string_literals(code)
+    for call in ["os.replace(", "os.rename(", "renameSync(", "rename(", "os.Rename(", "fs::rename(", "Fs.rename("] {
+        if find_substr(stripped, call) is .Some(pos) {
+            let first = extract_first_arg_expr(code, pos + call.len() - 1u64)
+            if !first.is_empty() { return redact_secret_snippet(first) }
+        }
+    }
+    if body_lower.contains("namedtemporaryfile") { return "NamedTemporaryFile" }
+    if body_lower.contains("mkstemp") { return "tempfile.mkstemp" }
+    if body_lower.contains("os.createtemp") { return "os.CreateTemp" }
+    if body_lower.contains(".tmp") { return "sibling .tmp" }
+    ""
+}
+
+priv struct LockRaceCtx {
+    code: str,
+    fn_lower: str,
+    body_lower: str,
+}
+
+/// Detects T1741 macOS/POSIX lock-file TOCTOU & exclusive-create / flock-unlink races on one line.
+/// Returns `.Some(RawFinding)` when a lock-file race is found (so callers avoid double-reporting).
+priv fn detect_lock_file_race_line(
+    rel_file: str,
+    lang: SourceLang,
+    blk: FnBlock,
+    idx: u64,
+    ctx: LockRaceCtx,
+    has_lock: bool,
+    toctou_checks: Vec<ToctouCheck>,
+    emitted_lease_here: bool,
+) -> Option<RawFinding> {
+    if emitted_lease_here { return .None }
+    let code = ctx.code
+    let fn_lower = ctx.fn_lower
+    let body_lower = ctx.body_lower
+    let ln = blk.lines[idx]
+    let stripped = strip_string_literals(code)
+    let stripped_low = to_ascii_lower(stripped)
+    let target_expr = extract_line_target_expr(code, lang)
+    let target_low = to_ascii_lower(target_expr)
+    let line_is_lock = is_lock_target_expr(target_low) || is_lock_target_expr(stripped_low)
+
+    // Case A: Check-then-create lock file (`if not exists(lock): open(lock, 'w')` / `.write_text` / `.touch` / `O_CREAT` without `O_EXCL`).
+    if !toctou_checks.is_empty() && is_non_exclusive_lock_open(code, lang) {
+        for tc in toctou_checks {
+            if ln.line_no >= tc.line_no && (ln.line_no - tc.line_no) <= 25u64 {
+                let in_branch = if lang == .Python {
+                    ln.line_no == tc.line_no || ln.indent > tc.indent
+                } else {
+                    true
+                }
+                let tc_low = to_ascii_lower(tc.target)
+                if in_branch && tc.negated && (is_lock_target_expr(tc_low) || line_is_lock)
+                    && target_matches_line(code, tc.target)
+                {
+                    let lock_name = redact_secret_snippet(tc.target)
+                    return .Some(RawFinding {
+                        kind: .LockFileRace,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: "Lock-file TOCTOU exclusive-create race on '${lock_name}' in '${blk.name}': check-then-create without atomic O_CREAT|O_EXCL|O_NOFOLLOW allows two processes to acquire the lock",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: lock_name.clone(),
+                        evidence_lock: lock_name,
+                        evidence_exception: "exists() == false -> non-exclusive open/write without O_CREAT|O_EXCL or FileExistsError",
+                    })
+                }
+            }
+        }
+    }
+
+    // Case B: Direct `os.open(lock, O_CREAT | ...)` or `os.OpenFile(lock, O_CREATE | ...)` without `O_EXCL` and without `flock`.
+    if line_is_lock && !has_lock {
+        let raw_creat_no_excl = (lang == .Python && stripped.contains("os.open(") && code.contains("O_CREAT") && !code.contains("O_EXCL"))
+            || (lang == .Go && stripped.contains("os.OpenFile(") && code.contains("O_CREATE") && !code.contains("O_EXCL"))
+            || (lang == .Rust && stripped.contains(".create(true)") && !stripped.contains(".create_new(true)"))
+            || ((lang == .JsTs || lang == .Vue) && stripped.contains("openSync(") && code.contains("O_CREAT") && !code.contains("O_EXCL"))
+        if raw_creat_no_excl {
+            let lock_name = if target_expr.is_empty() { "lock" } else { redact_secret_snippet(target_expr) }
+            return .Some(RawFinding {
+                kind: .LockFileRace,
+                severity: "HIGH",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: blk.name.clone(),
+                detail: "Lock file '${lock_name}' opened with O_CREAT without O_EXCL or flock in '${blk.name}' (two writers can both succeed concurrently)",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: lock_name.clone(),
+                evidence_lock: lock_name,
+                evidence_exception: "O_CREAT without O_EXCL|O_NOFOLLOW does not fail with EEXIST on contention",
+            })
+        }
+    }
+
+    // Case C: macOS/POSIX lock-file unlink race (unlinking a lock file while using flock, in a lock lifecycle
+    // function, or unlink-then-create on a lock file, without fstat/lstat inode verification).
+    if line_is_lock && is_unlink_or_remove_line(stripped) && !fn_has_inode_lock_verify(body_lower) {
+        let uses_flock = has_any_marker(to_ascii_lower(stripped_body(blk.lines)), [
+            "fcntl.flock",
+            "fcntl.lockf",
+            ".flock(",
+            "syscall.flock(",
+            "unix.flock(",
+            "lock_exclusive(",
+            "try_lock_exclusive(",
+            "fs.lock(",
+            "lock_ex",
+        ])
+        let unlink_then_create = for after in (idx + 1u64)..blk.lines.len() {
+            if after > idx + 15u64 { break false }
+            let acode = blk.lines[after].code
+            if is_non_exclusive_lock_open(acode, lang) && (target_expr.is_empty() || target_matches_line(acode, target_expr)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if uses_flock || unlink_then_create || is_lock_lifecycle_fn(fn_lower) {
+            let lock_name = if target_expr.is_empty() { "lock" } else { redact_secret_snippet(target_expr) }
+            let why_ex = if uses_flock {
+                "flock + unlink splits lock inodes across processes on macOS/POSIX without fstat/lstat inode verification"
+            } else if unlink_then_create {
+                "unlink-then-create lock race allows another process to acquire/create between unlink and open"
+            } else {
+                "unlink lock file in '${blk.name}' without verifying fstat(fd).st_ino == lstat(path).st_ino"
+            }
+            return .Some(RawFinding {
+                kind: .LockFileRace,
+                severity: "HIGH",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: blk.name.clone(),
+                detail: "macOS/POSIX lock-file unlink race on '${lock_name}' in '${blk.name}': ${why_ex}",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: lock_name.clone(),
+                evidence_lock: lock_name,
+                evidence_exception: why_ex,
+            })
+        }
+    }
+    .None
+}
+
+/// Computes confidence (`high` | `medium` | `low`) for a finding separately from severity.
+priv fn raw_finding_confidence(rf: RawFinding) -> str {
+    if !rf.confidence.is_empty() {
+        return rf.confidence.clone()
+    }
+    let sev = raw_finding_severity(rf)
+    if sev == "LOW" { return "low" }
+    match rf.kind {
+        .LeaseWithoutFencing
+        | .LockFileRace
+        | .SqliteUnsafeTx
+        | .WorkflowConcurrencyRace
+        | .BicepStateHazard
+        | .RenameWithoutFsync => "high",
+        .NonAtomicStateWrite => if sev == "HIGH" { "high" } else { "medium" },
+        .VueAsyncRace => "high",
+        .StaleAsyncResponse => {
+            if rf.function == "watch" || rf.function == "watchEffect" || rf.function == "useEffect" || rf.function == "useLayoutEffect" {
+                "high"
+            } else {
+                "medium"
+            }
+        },
+        .UnlockedRmw | .ToctouCheckThenAct => "medium",
+    }
+}
+
+/// Builds concrete `FindingEvidence` for any `RawFinding`.
+priv fn build_finding_evidence(rf: RawFinding) -> FindingEvidence {
+    let lang = detect_lang_for_rel(rf.file, path_basename(rf.file)) ?? .Python
+    let target = if !rf.evidence_target.is_empty() {
+        rf.evidence_target.clone()
+    } else {
+        let extracted = extract_line_target_expr(rf.snippet, lang)
+        if extracted.is_empty() { "" } else { redact_secret_snippet(extracted) }
+    }
+    let lock_path = if !rf.evidence_lock.is_empty() {
+        rf.evidence_lock.clone()
+    } else if !target.is_empty() && is_lock_target_expr(to_ascii_lower(target)) {
+        target.clone()
+    } else {
+        ""
+    }
+    let temp_root = if !rf.evidence_temp.is_empty() {
+        rf.evidence_temp.clone()
+    } else if rf.kind == .RenameWithoutFsync {
+        extract_temp_root_hint(rf.snippet, to_ascii_lower(rf.snippet))
+    } else if rf.kind == .NonAtomicStateWrite {
+        "same-dir temp+rename missing"
+    } else {
+        ""
+    }
+    let exception_path = if !rf.evidence_exception.is_empty() {
+        rf.evidence_exception.clone()
+    } else {
+        match rf.kind {
+            .ToctouCheckThenAct => "check-then-act without ENOENT/FileNotFoundError or atomic O_EXCL",
+            .LockFileRace => "lock race without O_CREAT|O_EXCL|O_NOFOLLOW or fstat/lstat inode match",
+            .LeaseWithoutFencing => "stale-lease takeover without monotonic fencing token verification",
+            .NonAtomicStateWrite => "in-place write tears/truncates file on crash or SIGKILL",
+            .RenameWithoutFsync => "rename without prior fsync risks zero-byte or stale file on power loss",
+            .UnlockedRmw => "concurrent read-modify-write without exclusive lock loses updates",
+            .SqliteUnsafeTx => "SQLite durability/WAL contention without busy_timeout or BEGIN IMMEDIATE",
+            .WorkflowConcurrencyRace => "overlapping deploy runs without concurrency group serialization",
+            .VueAsyncRace => "concurrent async UI mutation without in-flight guard or cancellation",
+            .StaleAsyncResponse => "older async response overwrites newer state without AbortController/seq check",
+            .BicepStateHazard => "destructive or non-idempotent Azure ARM deployment configuration",
+        }
+    }
+    let parts = Vec.new<str>()
+    if !lock_path.is_empty() { parts.push("lock=${lock_path}") }
+    else if !target.is_empty() { parts.push("target=${target}") }
+    if !temp_root.is_empty() { parts.push("temp=${temp_root}") }
+    if !exception_path.is_empty() { parts.push("path=${exception_path}") }
+    FindingEvidence {
+        target_path: target,
+        lock_path,
+        temp_root,
+        exception_path,
+        detail: std.text.join(parts, "; "),
+    }
+}

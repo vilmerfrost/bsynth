@@ -32,6 +32,8 @@ pub fn FailOnPolicy.label(p: FailOnPolicy) -> str {
 
 pub struct PrCheckConfig {
     pub baseline: BaselineOptions = BaselineOptions {},
+    pub subdir_only: bool = false,
+    pub files: Vec<str> = [],
     pub changed_lines_only: bool = false,
     pub repo_path: str,
     pub base_ref: str,
@@ -43,13 +45,18 @@ pub struct PrCheckConfig {
     pub include_tests: bool,
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct PrCheckReport {
     pub baselined_count: u64 = 0,
+    pub new_hazards: u64 = 0,
+    pub changed_function_hazards: u64 = 0,
+    pub pre_existing_hazards: u64 = 0,
     pub warnings: Vec<str> = [],
     pub changed_lines_only: bool = false,
     pub suppressed_count: u64 = 0,
     pub suppressed: Vec<Suppression> = [],
+    pub invalid_suppressions_count: u64 = 0,
+    pub invalid_suppressions: Vec<InvalidSuppression> = [],
     pub schema_version: str,
     pub status: str,
     pub bypassed: bool,
@@ -72,11 +79,22 @@ pub struct PrCheckReport {
     pub low_hazards: u64 = 0,
     pub shown_findings: u64,
     pub should_fail: bool,
+    pub coverage: bsafe.coverage.ScopeCoverage = bsafe.coverage.ScopeCoverage {
+        requested_scope: ".",
+        effective_scope: ".",
+        scanned: 0,
+    },
     pub changed_files: Vec<str>,
     /// Why `files_skipped` of the changed files were not scanned.
     pub skipped_reasons: Vec<SkipReason> = [],
     pub counts_by_class: Vec<HazardClassCount>,
     pub findings: Vec<ScanFinding>,
+}
+
+impl std.Eq for PrCheckReport {
+    fn eq(a: PrCheckReport, b: PrCheckReport) -> bool {
+        std.json.encode(a) == std.json.encode(b)
+    }
 }
 
 /// Returns true when `BSYNTH_OFF=1` (or `true`/`yes`) is set in the environment.
@@ -515,6 +533,7 @@ priv fn collect_pr_changed_files(
 priv fn zero_class_counts() -> Vec<HazardClassCount> {
     [
         HazardClassCount { hazard: HazardKind.LeaseWithoutFencing.code(), count: 0u64 },
+        HazardClassCount { hazard: HazardKind.LockFileRace.code(), count: 0u64 },
         HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: 0u64 },
         HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: 0u64 },
         HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: 0u64 },
@@ -570,25 +589,49 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
             high_hazards: 0u64,
             shown_findings: 0u64,
             should_fail: false,
+            coverage: bsafe.coverage.ScopeCoverage {
+                requested_scope: cfg.repo_path.clone(),
+                effective_scope: cfg.repo_path.clone(),
+                scanned: 0u64,
+                excluded: 0u64,
+                omitted: 0u64,
+                partial_reason: .Some("bypassed via BSYNTH_OFF=1"),
+            },
             changed_files: [],
             counts_by_class: zero_class_counts(),
             findings: [],
         }
     }
 
-    let (root, prefix) = repo_top_and_prefix(std.sys.Fs.resolve(cfg.repo_path)?)?
+    let resolved_input = std.sys.Fs.resolve(cfg.repo_path)?
+    let (root, prefix) = repo_top_and_prefix(resolved_input)?
     let .Some(oid) = git_commit_oid(root, cfg.head_ref) else {
         fail std.sys.IoError { path: cfg.head_ref.clone(), kind: .Other { code: 1i32 } }
     }
     let resolved_base = choose_pr_base(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty, .Some(oid.clone()))
     let changed = Vec.new<str>()
     let warnings = Vec.new<str>()
-    for file in collect_pr_changed_files(root, resolved_base, oid, cfg.include_dirty, mut warnings)? {
-        if file.starts_with(prefix) { changed.push(file.clone()) }
+    let outside_subdir: u64 = 0u64
+    if !cfg.files.is_empty() {
+        for f in cfg.files {
+            changed.push(normalize_rel_path(f))
+        }
+    } else {
+        for file in collect_pr_changed_files(root, resolved_base, oid, cfg.include_dirty, mut warnings)? {
+            if cfg.subdir_only && !prefix.is_empty() {
+                if file.starts_with(prefix) {
+                    changed.push(file.clone())
+                } else {
+                    outside_subdir = outside_subdir + 1u64
+                }
+            } else {
+                changed.push(file.clone())
+            }
+        }
     }
     let scope_cfg = PrCheckConfig {
         changed_lines_only: cfg.changed_lines_only,
-        repo_path: cfg.repo_path.clone(),
+        repo_path: root.clone(),
         base_ref: resolved_base.clone(),
         head_ref: oid.clone(),
         include_dirty: cfg.include_dirty,
@@ -602,13 +645,19 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     } else { .None }
     let scan_cfg = ScanConfig {
         baseline: cfg.baseline.clone(),
+        subdir_only: cfg.subdir_only,
+        files: cfg.files.clone(),
         repo_path: root.clone(),
         prove: cfg.prove,
         max_findings: cfg.max_findings,
-        include_tests: cfg.include_tests,
+        include_tests: if !cfg.files.is_empty() { true } else { cfg.include_tests },
     }
-    let scan_rep = if cfg.include_dirty {
-        scan_scoped_files(scan_cfg, changed, scope, load_gitignore(root), |rel| read_bounded_source(std.path.join(root, rel)))?
+    let scan_rep = if cfg.include_dirty || !cfg.files.is_empty() {
+        let rules = if !cfg.files.is_empty() { [] } else { load_gitignore(root) }
+        scan_scoped_files(scan_cfg, changed, scope, rules, |rel| {
+            let full = if rel.starts_with("/") { rel.clone() } else { std.path.join(root, rel) }
+            read_bounded_source(full)
+        })?
     } else {
         let rules = parse_ignore_rules(committed_source(root, oid, ".gitignore") ?? "")
         scan_scoped_files(scan_cfg, changed, scope, rules, |rel| committed_source(root, oid, rel))?
@@ -621,7 +670,11 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         .Low => scan_rep.total_hazards,
         .None => 0,
     }
-    let should_fail = failing > 0
+    let should_fail = if cfg.baseline.strict {
+        scan_rep.total_hazards > 0u64
+    } else {
+        failing > 0u64
+    }
     let status = if should_fail {
         "FAIL"
     } else if scan_rep.total_hazards > 0u64 {
@@ -630,7 +683,24 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         "PASS"
     }
 
+    let (req_scope, eff_scope, partial_opt): (str, str, Option<str>) = if !cfg.files.is_empty() {
+        let lbl = "files(${cfg.files.len()})"
+        (lbl.clone(), lbl, .None)
+    } else if cfg.subdir_only && !prefix.is_empty() {
+        (root.clone(), resolved_input.clone(), .Some("restricted to subdirectory (--subdir-only): ${prefix}"))
+    } else if !cfg.include_dirty && !warnings.is_empty() {
+        (root.clone(), root.clone(), .Some("committed-only: uncommitted working-tree changes excluded"))
+    } else {
+        (root.clone(), root.clone(), .None)
+    }
+    let cov = build_scope_coverage(req_scope, eff_scope, scan_rep.files_scanned, scan_rep.skipped_reasons, outside_subdir, 0u64, partial_opt)
+
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    let reported_repo = if !cfg.subdir_only && !prefix.is_empty() {
+        root.clone()
+    } else {
+        cfg.repo_path.clone()
+    }
     PrCheckReport {
         schema_version: "bsynth.pr_check.v1",
         status,
@@ -638,9 +708,14 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         changed_lines_only: cfg.changed_lines_only,
         warnings,
         baselined_count: scan_rep.baselined_count,
+        new_hazards: scan_rep.new_hazards,
+        changed_function_hazards: scan_rep.changed_function_hazards,
+        pre_existing_hazards: scan_rep.pre_existing_hazards,
         suppressed_count: scan_rep.suppressed_count,
         suppressed: scan_rep.suppressed,
-        repo: cfg.repo_path.clone(),
+        invalid_suppressions_count: scan_rep.invalid_suppressions_count,
+        invalid_suppressions: scan_rep.invalid_suppressions,
+        repo: reported_repo,
         base: resolved_base.clone(),
         base_ref: resolved_base,
         head_ref: cfg.head_ref.clone(),
@@ -659,6 +734,7 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         low_hazards: scan_rep.low_hazards,
         shown_findings: scan_rep.shown_findings,
         should_fail,
+        coverage: cov,
         changed_files: changed,
         skipped_reasons: scan_rep.skipped_reasons,
         counts_by_class: scan_rep.counts_by_class,
@@ -690,6 +766,17 @@ pub fn format_pr_check_text(r: PrCheckReport) -> str {
     pr_check_text(r, false)
 }
 
+pub fn format_pr_check_quiet(r: PrCheckReport) -> str {
+    if r.bypassed {
+        return "bsynth pr-check | BYPASSED (BSYNTH_OFF=1)\n"
+    }
+    let out = "bsynth pr-check | ${r.status} ${format_coverage_tag(r.coverage)} | hazards=${r.total_hazards} (new=${r.new_hazards}, changed_function=${r.changed_function_hazards}, pre_existing=${r.pre_existing_hazards})\n"
+    if !r.findings.is_empty() {
+        push_findings_quiet(mut out, r.findings)
+    }
+    out
+}
+
 fn pr_check_text(r: PrCheckReport, verbose: bool) -> str {
     if r.bypassed {
         return "bsynth pr-check | status=BYPASSED (BSYNTH_OFF=1 no-op)\n"
@@ -705,9 +792,15 @@ fn pr_check_text(r: PrCheckReport, verbose: bool) -> str {
         out.push("\n")
     }
     for warning in r.warnings { out.push("WARNING: $warning\n") }
-    out.push("baselined_count | ${r.baselined_count}\n")
+    if r.invalid_suppressions_count > 0 {
+        out.push("WARNING: ${r.invalid_suppressions_count} invalid/expired bsynth-ok suppression(s):\n")
+        for inv in r.invalid_suppressions {
+            out.push("  - ${inv.file}:${inv.line} (${inv.hazard}): ${inv.problem}\n")
+        }
+    }
+    out.push("baselined_count | ${r.baselined_count} (new=${r.new_hazards}, changed_function=${r.changed_function_hazards}, pre_existing=${r.pre_existing_hazards})\n")
     out.push("hazards         | total=${r.total_hazards} (critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}, fail_on=${r.fail_on})\n")
-    out.push("result          | ${r.status}\n")
+    out.push("result          | ${r.status} ${format_coverage_tag(r.coverage)}\n")
 
     if r.findings.is_empty() {
         return out

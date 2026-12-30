@@ -3,18 +3,23 @@ namespace bsynth
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BSYNTH_VERSION: str = "1.6.0"
+pub const BSYNTH_VERSION: str = "1.7.0"
 
 const COMMANDS: str = "scan pr-check hunt replay brief target nightwatch mcp models torture-check"
 
 const REPO_LINE: str = "--repo, -r DIR | repository or plain directory to check (default: current directory)"
 const FINDING_LINES: str = """
---baseline FILE | exclude saved file/function/hazard occurrences and report baselined_count
---write-baseline FILE | save all selected fingerprints before display limits, keeping normal exit codes
+--subdir-only | restrict a Git-repo check to the requested subdirectory instead of resolving the Git root
+--files PATHS | comma-separated file paths to check cleanly (repeatable)
+--baseline FILE | exclude saved pre-existing hazards and separate new, changed_function, and pre_existing
+--write-baseline FILE | save content-based fingerprints (zero source values), keeping normal exit codes
+--strict | fail on any finding including pre-existing baselined hazards
+--quiet, -q | compact summary and one-line findings
+--nonzero-only | suppress stdout when exiting 0 (clean or below --fail-on)
 --prove | add a replay command per finding and one JSON trace per hazard class
 --max-findings N | most findings to print, 0 for all (default 50; the totals always count all)
 --include-tests | also check tests, docs, examples and scripts
---json | JSON report
+--json | JSON report including V01 coverage counts
 --sarif | SARIF 2.1.0 for code scanning, with proofs
 """
 const RUN_LINES: str = """
@@ -25,11 +30,11 @@ const RUN_LINES: str = """
 fn flag_table(sub: str) -> str {
     match sub {
         "scan" => """
---repo, -r DIR | directory or single source file to check (default: current directory)
+--repo, -r DIR | directory or single source file to check; resolves Git root by default unless --subdir-only is set (default: current directory)
 ${FINDING_LINES.trim()}
 """
         "pr-check" => """
---repo, -r DIR | Git repository, or a directory in it to check only that part (default: current directory)
+--repo, -r DIR | Git repository (resolves Git root from subdirectories by default; add --subdir-only to narrow) (default: current directory)
 --base REF | override auto-detection (different upstream, gh-merge-base, closer origin or integration branch, then origin/HEAD, main or master)
 --verbose | show all saved skipped-file samples in text (default: counts and up to two short paths per reason)
 --head REF | compare this tip (default HEAD). Other refs use committed files by default
@@ -81,7 +86,7 @@ $REPO_LINE
 """
         "models" => "--json | JSON list\n"
         "torture-check" => """
---all | all 19 checks (default)
+--all | all 24 checks (default)
 --only NAME | checks whose name contains NAME
 --fixed-runs N | timelines per hardened model in check 1 (default 100000)
 --json | JSON report
@@ -93,28 +98,29 @@ $REPO_LINE
 /// (use instead of, example)
 fn command_intro(sub: str) -> (str, str) {
     match sub {
-        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Prints file, line, reason and a one-line fix. Reports skipped paths by reason. Writes only with --write-baseline.", "bsynth scan --repo ."),
-        "pr-check" => ("Use this instead of `scan` before a commit or merge: it checks only the files that changed. Includes working files by default.", "bsynth pr-check --base main"),
+        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Resolves the Git root from subdirectories by default (--subdir-only to narrow), sniffs Python/shell shebangs on extensionless scripts, prints exact coverage counts beside PASS, and reports skipped paths by reason.", "bsynth scan --repo ."),
+        "pr-check" => ("Use this instead of `scan` before a commit or merge: resolves the Git root by default (--subdir-only to narrow), checks changed + working files including extensionless shebang scripts, prints exact coverage counts beside PASS, and supports --baseline / --files.", "bsynth pr-check --base main"),
         "hunt" => ("Use this instead of running a flaky concurrency test in a loop. Tries thousands of timelines on a built-in model.", "bsynth hunt --model lock-lease-buggy --runs 1000"),
         "replay" => ("Runs one failing seed again, step by step, always with the same result.", "bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
         "brief" => ("Prints a failing seed as a task for a coding agent.", "bsynth brief --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
         "target" => ("Use this instead of killing your script by hand. Runs the real script with crashes and parallel workers in a temporary directory.", "bsynth target --demo py-lock-buggy --runs 15 --fail-fast"),
         "nightwatch" => ("Lets a coding agent fix findings in a separate worktree and keeps only fixes that pass the proofs. It never pushes.", "bsynth nightwatch --repo . --dry-run --out-dir /tmp/fixes"),
-        "mcp" => ("MCP server on stdio with the tools bsynth_check_file, bsynth_pr_check, bsynth_scan and bsynth_replay.", "bsynth mcp"),
+        "mcp" => ("MCP server on stdio with the tools bsynth_check_file, bsynth_pr_check, bsynth_scan and bsynth_replay (returns V01 coverage, confidence, evidence and baseline status).", "bsynth mcp"),
         "models" => ("Lists the built-in models for `hunt`, `replay` and `brief`.", "bsynth models"),
-        "torture-check" => ("Runs bsynth's own adversarial checks in temporary directories.", "bsynth torture-check --all"),
+        "torture-check" => ("Runs bsynth's own 24 adversarial checks in temporary directories.", "bsynth torture-check --all"),
         _ => ("", ""),
     }
 }
 
 const HELP_SEVERITY: str = """
-Severity:
+Severity & Confidence (each finding reports both severity and confidence: high/medium/low):
   CRITICAL  two owners of one lock or lease; cannot be silenced with a comment
-  HIGH      state, lock or deploy hazard
+  HIGH      state, lock-file race (T1741), or deploy hazard
   MEDIUM    timing, report and cache files: the next run replaces them
   LOW       tests and fixtures that write their own files
-Accept a finding with a comment on its line or alone on the line above: # bsynth-ok: REASON (8 characters
-  or more, // in languages that use it). Accepted findings are listed as `suppressed` in --json.
+Accept a non-CRITICAL finding with `# bsynth-ok: REASON` (8+ chars, optional `expires:YYYY-MM-DD`;
+  `//` in C-family languages; `# bsynth-ok-start: REASON` .. `# bsynth-ok-end` for blocks).
+  Valid suppressions appear in `suppressed`; invalid or expired ones appear in `invalid_suppressions`.
 """
 
 const HELP_EXIT: str = """
@@ -239,6 +245,19 @@ fn flag_value(args: Args, name: str, fallback: str) -> str {
     fallback.clone()
 }
 
+/// All comma-separated values for a repeatable flag (such as `--files`).
+fn flag_values(args: Args, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for (k, v) in args.flags {
+        if k != name { continue }
+        for part in v.split(",") {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() { out.push(trimmed) }
+        }
+    }
+    out
+}
+
 fn flag_number(args: Args, name: str, fallback: u64) -> u64 {
     std.num.parse_u64(flag_value(args, name, "")) ?? fallback
 }
@@ -298,7 +317,7 @@ fn parse_args(args: Vec<str>) -> Result<Args, str> {
             out.flags.push((name, ""))
             continue
         }
-        if has_flag(out, name) { return .Err("$sub: $a given more than once. $hint") }
+        if name != "--files" && has_flag(out, name) { return .Err("$sub: $a given more than once. $hint") }
         let value = match inline {
             .Some(v) => v.clone(),
             .None => {
@@ -397,4 +416,7 @@ test "unknown, repeated and incomplete flags are named" {
     assert flag_number(good, "--runs", 1) == 5
     assert flag_seed(good, 0) == 16
     assert flag_number(good, "--max-steps", 40) == 40
+    let multi = match parse_args(["scan", "--files", "a.py,b.py", "--files", "c.py", "--subdir-only", "--strict", "-q", "--nonzero-only"]) { .Ok(a) => a, .Err(_) => Args { sub: "", flags: [] } }
+    assert flag_values(multi, "--files") == ["a.py", "b.py", "c.py"]
+    assert has_flag(multi, "--subdir-only") && has_flag(multi, "--strict") && has_flag(multi, "--quiet") && has_flag(multi, "--nonzero-only")
 }

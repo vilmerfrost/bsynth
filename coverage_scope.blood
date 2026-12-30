@@ -1,0 +1,349 @@
+namespace bsynth
+
+// Git-root resolution, explicit --files normalization, extensionless shebang sniffing,
+// POSIX shell hazard scanning, and canonical bsafe.coverage.ScopeCoverage (V01) helpers.
+
+/// Walks up from `dir` looking for a `.git` entry (directory or worktree file) using pure `.Fs`.
+/// Returns `(git_root, rel_prefix)` where `rel_prefix` is `""` at root or outside Git,
+/// or `"subdir/"` when `dir` is nested inside a Git repository.
+priv fn find_git_root_fs(dir: str) -> (str, str) needs { std.sys.Fs } {
+    let cur = dir.clone()
+    let segments = Vec.new<str>()
+    for _ in 0..64u64 {
+        let marker = std.path.join(cur, ".git")
+        if std.sys.Fs.exists(marker) ?? false {
+            if segments.is_empty() {
+                return (cur, "")
+            }
+            let prefix = ""
+            let idx = segments.len()
+            while idx > 0u64 {
+                idx = idx - 1u64
+                prefix.push(segments[idx])
+                prefix.push("/")
+            }
+            return (cur, prefix)
+        }
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent(cur)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(parent) = parent_opt else { break }
+        if parent == cur || parent.is_empty() { break }
+        let base = path_basename(cur)
+        if !base.is_empty() { segments.push(base) }
+        cur = parent
+    }
+    (dir.clone(), "")
+}
+
+/// True when `base` has no file extension (e.g. `config/bin/sync_tool`), eligible for shebang sniffing.
+priv fn is_extensionless_name(base: str) -> bool {
+    !base.is_empty() && !base.starts_with(".") && !base.contains(".")
+}
+
+/// Sniffs a `#!` first line to detect Python, POSIX shell, or Node/JS/TS scripts without extensions.
+priv fn detect_lang_from_shebang(first_line: str) -> Option<SourceLang> {
+    let line = first_line.trim()
+    if !line.starts_with("#!") { return .None }
+    let rest = line[2..line.len()].trim()
+    if rest.is_empty() { return .None }
+    let tokens = Vec.new<str>()
+    for tok in rest.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { tokens.push(t) }
+    }
+    if tokens.is_empty() { return .None }
+    let interp = path_basename(tokens[0]).lower()
+    if interp == "env" {
+        let i: u64 = 1u64
+        while i < tokens.len() {
+            let t = tokens[i]
+            if t.starts_with("-") || t.contains("=") {
+                i = i + 1u64
+                continue
+            }
+            interp = path_basename(t).lower()
+            break
+        }
+    }
+    if interp == "python" || interp.starts_with("python3") || interp.starts_with("python2") || interp == "pypy3" {
+        return .Some(.Python)
+    }
+    if interp == "sh" || interp == "bash" || interp == "dash" || interp == "ash" || interp == "zsh" || interp == "ksh" {
+        return .Some(.Shell)
+    }
+    if interp == "node" || interp == "nodejs" || interp == "bun" || interp == "deno" || interp == "tsx" {
+        return .Some(.JsTs)
+    }
+    .None
+}
+
+/// Reads at most 256 bytes from `full_path` to inspect a `#!` shebang without loading large files.
+priv fn sniff_shebang_lang(full_path: str) -> Option<SourceLang> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(full_path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(256u64)
+        let n = std.sys.Fs.read_some_max(fd, mut buf, 256u64)?
+        if n < 3u64 { return .None }
+        let view = buf.view_of()
+        if view[0] != 35u8 || view[1] != 33u8 { return .None }
+        let end = n
+        for i in 0..n {
+            if view[i] == 10u8 || view[i] == 13u8 {
+                end = i
+                break
+            }
+            if view[i] == 0u8 { return .None }
+        }
+        let first = std.text.from_utf8_slice(view[0..end])?
+        detect_lang_from_shebang(first)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+/// Detects language from relative path/name, falling back to shebang sniffing on the source text.
+priv fn detect_lang_with_text(rel: str, base: str, text: str) -> Option<SourceLang> {
+    if detect_lang_for_rel(rel, base) is .Some(lang) {
+        return .Some(lang)
+    }
+    if is_extensionless_name(base) {
+        for line in text.lines() {
+            return detect_lang_from_shebang(line)
+        }
+    }
+    .None
+}
+
+/// Detects language for an on-disk path, sniffing `#!` on extensionless files.
+priv fn detect_lang_on_disk(rel: str, base: str, full_path: str) -> Option<SourceLang> needs { std.sys.Fs } {
+    if detect_lang_for_rel(rel, base) is .Some(lang) {
+        return .Some(lang)
+    }
+    if is_extensionless_name(base) {
+        return sniff_shebang_lang(full_path)
+    }
+    .None
+}
+
+// ============================================================================
+// POSIX Shell Script Analyzer (SourceLang.Shell: .sh/.bash & shebang scripts)
+// ============================================================================
+
+priv fn extract_shell_test_target(code: str) -> Option<(str, bool)> {
+    let trim = code.trim()
+    if !trim.starts_with("if ") && !trim.starts_with("elif ") && !trim.starts_with("while ") {
+        return .None
+    }
+    let negated = trim.contains("[ !") || trim.contains("[[ !") || trim.contains("! -f ") || trim.contains("! -e ")
+    for flag in ["-f ", "-e ", "-L ", "-s "] {
+        if find_substr(trim, flag) is .Some(pos) {
+            let rest = trim[(pos + flag.len())..trim.len()].trim()
+            let target = extract_shell_redirect_target(rest)
+            if !target.is_empty() && !target.starts_with("]") {
+                return .Some((target, negated))
+            }
+        }
+    }
+    .None
+}
+
+priv fn analyze_shell_file(rel_file: str, raw_text: str, mut out: Vec<RawFinding>) {
+    let lines = raw_text.lines()
+    let body_low = to_ascii_lower(raw_text)
+    let has_noclobber = body_low.contains("set -o noclobber") || body_low.contains("set -c")
+    let has_flock = body_low.contains("flock ")
+    let has_mv = body_low.contains("mv ") || body_low.contains("\tmv ")
+    let pending_check: Option<(str, u64, bool)> = .None
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1u64
+        let raw_ln = lines[idx]
+        if line_no == 1u64 && raw_ln.trim().starts_with("#!") { continue }
+        let code = strip_line_comment(raw_ln, .Shell).trim()
+        if code.is_empty() { continue }
+        let low = to_ascii_lower(code)
+
+        if extract_shell_test_target(code) is .Some((target, negated)) {
+            pending_check = .Some((target, line_no, negated))
+        }
+
+        // 1. T1741 Shell lock-file TOCTOU / exclusive-create race
+        if pending_check is .Some((target, check_line, negated)) {
+            if line_no >= check_line && (line_no - check_line) <= 12u64 {
+                let target_low = to_ascii_lower(target)
+                let same_target = code.contains(target) || (!target_low.is_empty() && low.contains(target_low))
+                let is_lock = is_lock_target_expr(target_low) || is_lock_target_expr(low)
+                let is_create = low.contains("touch ") || low.contains("> ") || low.contains(">\"")
+                let is_rm = low.contains("rm ")
+                if same_target && !has_noclobber && !has_flock {
+                    if is_lock && ((negated && is_create) || is_rm) {
+                        out.push(RawFinding {
+                            kind: .LockFileRace,
+                            severity: "HIGH",
+                            confidence: "high",
+                            file: rel_file.clone(),
+                            line: line_no,
+                            function: "<shell>",
+                            detail: "Shell lock-file TOCTOU race on '${target}' without `set -o noclobber`, atomic `mkdir`, or `flock`",
+                            snippet: redact_secret_snippet(raw_ln),
+                            evidence_target: target.clone(),
+                            evidence_lock: target.clone(),
+                            evidence_exception: "test [ -f/-e ] -> create/rm without atomic O_EXCL/noclobber or flock",
+                        })
+                        pending_check = .None
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 2. Shell lock-file unlink while holding flock without inode verification
+        if has_flock && (low.contains("rm ") || low.contains("unlink ")) && is_lock_target_expr(low) {
+            if !fn_has_inode_lock_verify(body_low) {
+                out.push(RawFinding {
+                    kind: .LockFileRace,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: line_no,
+                    function: "<shell>",
+                    detail: "Unlinking lock file in a script using `flock` breaks inode exclusion on POSIX/macOS (new waiters lock a different inode)",
+                    snippet: redact_secret_snippet(raw_ln),
+                    evidence_lock: redact_secret_snippet(code),
+                    evidence_exception: "flock + rm/unlink lock file without persistent fd or inode verification",
+                })
+                continue
+            }
+        }
+
+        // 3. Direct non-atomic shell redirect `>` into state/lock/config/json file without temp+mv
+        if !has_mv && is_shell_non_atomic_state_redirect(low) {
+            out.push(RawFinding {
+                kind: .NonAtomicStateWrite,
+                severity: state_write_severity(rel_file, "<shell>", low),
+                file: rel_file.clone(),
+                line: line_no,
+                function: "<shell>",
+                detail: "Shell script redirects directly with `>` into a durable state/config/lock file without writing a sibling temp file and atomic `mv`",
+                snippet: redact_secret_snippet(raw_ln),
+                evidence_temp: "same-dir mktemp + mv missing",
+                evidence_exception: "crash mid-redirect truncates or tears target file",
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Canonical V01 ScopeCoverage Helpers (bsafe.coverage.ScopeCoverage)
+// ============================================================================
+
+priv fn is_omitted_skip_reason(reason: str) -> bool {
+    reason == "missing, unreadable, not text, or over 1.5 MiB"
+        || reason == "unreadable directory"
+        || reason == "directory depth limit"
+        || reason == "minified"
+        || reason == "not a regular file"
+}
+
+/// Splits skip totals into `(excluded_by_policy, omitted_due_to_limits_or_errors)`.
+priv fn split_skip_counts(skips: Vec<SkipReason>) -> (u64, u64) {
+    let excluded: u64 = 0u64
+    let omitted: u64 = 0u64
+    for s in skips {
+        if is_omitted_skip_reason(s.reason) {
+            omitted = omitted + s.count
+        } else {
+            excluded = excluded + s.count
+        }
+    }
+    (excluded, omitted)
+}
+
+priv fn build_scope_coverage(
+    requested_scope: str,
+    effective_scope: str,
+    scanned: u64,
+    skips: Vec<SkipReason>,
+    extra_excluded: u64,
+    extra_omitted: u64,
+    explicit_partial: Option<str>,
+) -> bsafe.coverage.ScopeCoverage {
+    let (base_excluded, base_omitted) = split_skip_counts(skips)
+    let excluded = base_excluded + extra_excluded
+    let omitted = base_omitted + extra_omitted
+    let partial_reason: Option<str> = match explicit_partial {
+        .Some(r) => .Some(r.clone()),
+        .None => {
+            if requested_scope != effective_scope {
+                .Some("scope narrowed from ${requested_scope} to ${effective_scope}")
+            } else if omitted > 0u64 {
+                .Some("${omitted} path(s) omitted (unreadable, binary, oversize, minified, or depth limit)")
+            } else if scanned == 0u64 && excluded > 0u64 {
+                .Some("0 files scanned (${excluded} excluded by policy)")
+            } else {
+                .None
+            }
+        },
+    }
+    bsafe.coverage.ScopeCoverage {
+        requested_scope: requested_scope.clone(),
+        effective_scope: effective_scope.clone(),
+        scanned,
+        excluded,
+        omitted,
+        partial_reason,
+    }
+}
+
+/// Formats exact V01 coverage counts to appear beside PASS / CLEAN / ADVISORY / FAIL in text output.
+priv fn format_coverage_tag(cov: bsafe.coverage.ScopeCoverage) -> str {
+    let out = "(scanned=${cov.scanned}, excluded=${cov.excluded}, omitted=${cov.omitted}"
+    if cov.partial_reason is .Some(why) {
+        out.push(", partial=${why}")
+    }
+    out.push(")")
+    out
+}
+
+/// Resolves an explicit `--files` list into repo-relative (or absolute) paths, returning an error if any path is missing.
+priv fn resolve_explicit_files(repo_root: str, raw_files: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let resolved_root = try {
+        std.sys.Fs.resolve(repo_root)?
+    } catch {
+        std.sys.IoError { .. } => repo_root.clone(),
+    }
+    let root_prefix = if resolved_root.ends_with("/") { resolved_root.clone() } else { "${resolved_root}/" }
+    for raw in raw_files {
+        let item = raw.trim()
+        if item.is_empty() { continue }
+        let candidate = if item.starts_with("/") {
+            item.clone()
+        } else if std.sys.Fs.exists(item) ?? false {
+            item.clone()
+        } else {
+            std.path.join(resolved_root, item)
+        }
+        if !(std.sys.Fs.exists(candidate) ?? false) {
+            return .Err("--files path not found: $item")
+        }
+        let resolved_file = try {
+            std.sys.Fs.resolve(candidate)?
+        } catch {
+            std.sys.IoError { .. } => candidate.clone(),
+        }
+        let rel = if resolved_file.starts_with(root_prefix) {
+            resolved_file[root_prefix.len()..resolved_file.len()].clone()
+        } else {
+            resolved_file
+        }
+        if !out.contains(rel) {
+            out.push(rel)
+        }
+    }
+    .Ok(out)
+}

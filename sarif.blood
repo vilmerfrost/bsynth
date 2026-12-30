@@ -9,6 +9,7 @@ priv fn sarif_rule_name(h: HazardKind) -> str {
         .UnlockedRmw => "UnlockedRmw",
         .RenameWithoutFsync => "RenameWithoutFsync",
         .ToctouCheckThenAct => "ToctouCheckThenAct",
+        .LockFileRace => "LockFileRace",
         .SqliteUnsafeTx => "SqliteUnsafeTx",
         .WorkflowConcurrencyRace => "WorkflowConcurrencyRace",
         .VueAsyncRace => "VueAsyncRace",

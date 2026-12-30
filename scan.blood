@@ -8,6 +8,7 @@ pub enum HazardKind {
     RenameWithoutFsync,
     LeaseWithoutFencing,
     ToctouCheckThenAct,
+    LockFileRace,
     SqliteUnsafeTx,
     WorkflowConcurrencyRace,
     VueAsyncRace,
@@ -27,6 +28,7 @@ pub fn HazardKind.all() -> Vec<HazardKind> {
         .VueAsyncRace,
         .BicepStateHazard,
         .StaleAsyncResponse,
+        .LockFileRace,
     ]
 }
 
@@ -37,6 +39,7 @@ pub fn HazardKind.code(h: HazardKind) -> str {
         .RenameWithoutFsync => "RENAME_WITHOUT_FSYNC",
         .LeaseWithoutFencing => "LEASE_WITHOUT_FENCING",
         .ToctouCheckThenAct => "TOCTOU_CHECK_THEN_ACT",
+        .LockFileRace => "LOCK_FILE_RACE",
         .SqliteUnsafeTx => "SQLITE_UNSAFE_TX",
         .WorkflowConcurrencyRace => "WORKFLOW_CONCURRENCY_RACE",
         .VueAsyncRace => "VUE_ASYNC_RACE",
@@ -51,6 +54,7 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     if code == "RENAME_WITHOUT_FSYNC" { return .Some(.RenameWithoutFsync) }
     if code == "LEASE_WITHOUT_FENCING" { return .Some(.LeaseWithoutFencing) }
     if code == "TOCTOU_CHECK_THEN_ACT" { return .Some(.ToctouCheckThenAct) }
+    if code == "LOCK_FILE_RACE" { return .Some(.LockFileRace) }
     if code == "SQLITE_UNSAFE_TX" { return .Some(.SqliteUnsafeTx) }
     if code == "WORKFLOW_CONCURRENCY_RACE" { return .Some(.WorkflowConcurrencyRace) }
     if code == "VUE_ASYNC_RACE" { return .Some(.VueAsyncRace) }
@@ -67,6 +71,7 @@ pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
         .RenameWithoutFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
         .LeaseWithoutFencing => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
         .ToctouCheckThenAct => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
+        .LockFileRace => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
         .SqliteUnsafeTx => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
         .WorkflowConcurrencyRace => (.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x51a7000000000001u64),
         .VueAsyncRace => (.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64),
@@ -82,6 +87,7 @@ pub fn HazardKind.severity(h: HazardKind) -> str {
         | .UnlockedRmw
         | .RenameWithoutFsync
         | .ToctouCheckThenAct
+        | .LockFileRace
         | .SqliteUnsafeTx
         | .WorkflowConcurrencyRace
         | .VueAsyncRace
@@ -93,15 +99,16 @@ pub fn HazardKind.severity(h: HazardKind) -> str {
 pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
     match h {
         .LeaseWithoutFencing => 0u64,
-        .NonAtomicStateWrite => 1u64,
-        .UnlockedRmw => 2u64,
-        .RenameWithoutFsync => 3u64,
-        .ToctouCheckThenAct => 4u64,
-        .SqliteUnsafeTx => 5u64,
-        .WorkflowConcurrencyRace => 6u64,
-        .VueAsyncRace => 7u64,
-        .BicepStateHazard => 8u64,
-        .StaleAsyncResponse => 9u64,
+        .LockFileRace => 1u64,
+        .NonAtomicStateWrite => 2u64,
+        .UnlockedRmw => 3u64,
+        .RenameWithoutFsync => 4u64,
+        .ToctouCheckThenAct => 5u64,
+        .SqliteUnsafeTx => 6u64,
+        .WorkflowConcurrencyRace => 7u64,
+        .VueAsyncRace => 8u64,
+        .BicepStateHazard => 9u64,
+        .StaleAsyncResponse => 10u64,
     }
 }
 
@@ -112,6 +119,7 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .RenameWithoutFsync => "Temp-file write + atomic rename without fsync/fdatasync before rename (vulnerable to zero-byte or reverted file after power loss)",
         .LeaseWithoutFencing => "TTL/stale-lease takeover without monotonic fencing token or epoch check (vulnerable to split-brain dual owners)",
         .ToctouCheckThenAct => "Check-then-act filesystem race (exists() followed by unprotected open/unlink/create without FileNotFoundError/ENOENT, O_EXCL, or lock)",
+        .LockFileRace => "macOS/POSIX lock-file TOCTOU or exclusive-create/unlink race (missing O_CREAT|O_EXCL|O_NOFOLLOW or unlinking a lock file without flock + fstat/lstat inode verification)",
         .SqliteUnsafeTx => "Unsafe SQLite durability or WAL write transaction (PRAGMA synchronous=OFF left enabled, or deferred BEGIN / missing busy_timeout under WAL)",
         .WorkflowConcurrencyRace => "GitHub Actions deploy/infra/migration workflow missing concurrency lock group or setting cancel-in-progress: true (vulnerable to colliding/torn deploys)",
         .VueAsyncRace => "Vue async watch/watchEffect fetch without AbortController/sequence fencing or unguarded double-submit async mutation",
@@ -122,11 +130,12 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
 
 pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: str) -> str {
     match h {
-        .NonAtomicStateWrite => "In ${file}:${line} (${func}), replace the direct write with a sibling temp file in the same directory, flush + fsync/Sync/sync_all, and atomically swap via os.replace/os.Rename/fs::rename (or Blood std.sys.Fs.write_durable).",
-        .UnlockedRmw => "In ${file}:${line} (${func}), wrap the read-modify-write critical section in an exclusive file lock (fcntl.flock / Fs.with_lock / O_EXCL) acquired before reading and held until the atomic rename commits.",
+        .NonAtomicStateWrite => "In ${file}:${line} (${func}), replace the direct write with a sibling O_NOFOLLOW temp file in the same directory, flush + fsync/Sync/sync_all, and atomically swap via os.replace/os.Rename/fs::rename (or Blood std.sys.Fs.write_durable).",
+        .UnlockedRmw => "In ${file}:${line} (${func}), wrap the read-modify-write critical section in an exclusive O_NOFOLLOW file lock (fcntl.flock / Fs.with_lock / O_EXCL) acquired before reading and held until the atomic rename commits (never unlink the lock file while held).",
         .RenameWithoutFsync => "In ${file}:${line} (${func}), call flush + os.fsync / Sync() / sync_all() on the temporary file descriptor before rename/replace (and fsync the parent directory for full durability).",
-        .LeaseWithoutFencing => "In ${file}:${line} (${func}), persist a strictly monotonic fencing token/epoch in the lease file, increment it on every reclaim, and reject any protected write or release whose token does not match the durable lease.",
-        .ToctouCheckThenAct => "In ${file}:${line} (${func}), eliminate the racy exists()/Stat() pre-check; perform the operation directly and handle FileNotFoundError/ENOENT/ErrNotExist (or use missing_ok=True / exist_ok=True / O_EXCL / create_new(true) / exclusive lock).",
+        .LeaseWithoutFencing => "In ${file}:${line} (${func}), persist a strictly monotonic fencing token/epoch in the lease file via atomic temp+rename, increment it on every reclaim, and reject any protected write or release whose token does not match the durable lease.",
+        .ToctouCheckThenAct => "In ${file}:${line} (${func}), eliminate the racy exists()/Stat() pre-check; perform the operation directly with O_CREAT|O_EXCL|O_NOFOLLOW or handle FileNotFoundError/ENOENT/ErrNotExist (prefer atomic temp+rename over unlink-then-create).",
+        .LockFileRace => "In ${file}:${line} (${func}), acquire locks atomically via O_CREAT|O_EXCL|O_NOFOLLOW (or persistent flock fd without unlinking), and never unlink a lock file without verifying fstat(fd).st_ino == lstat(path).st_ino under the lock.",
         .SqliteUnsafeTx => "In ${file}:${line} (${func}), remove PRAGMA synchronous=OFF (use PRAGMA synchronous=NORMAL in WAL mode or FULL), set PRAGMA busy_timeout=5000 on connection setup, and start write transactions with BEGIN IMMEDIATE.",
         .WorkflowConcurrencyRace => "In ${file}:${line} (${func}), add a `concurrency:` block with an environment-scoped `group:` and set `cancel-in-progress: false` so deploy/infra/migration runs serialize cleanly without aborting mid-apply.",
         .VueAsyncRace => "In ${file}:${line} (${func}), cancel stale fetches with `AbortController` + `onCleanup(() => controller.abort())` (or fence commits with a monotonic `requestId`), and guard async submit handlers with `if (isSubmitting.value) return`.",
@@ -154,6 +163,9 @@ pub struct HazardProof {
 pub struct ScanFinding {
     pub hazard: str,
     pub severity: str,
+    pub confidence: str = "high",
+    pub baseline_status: str = "new",
+    pub fingerprint: str = "",
     pub file: str,
     pub line: u64,
     pub function: str,
@@ -161,6 +173,7 @@ pub struct ScanFinding {
     pub snippet: str,
     /// One line of code, in the language of the file, that removes the hazard.
     pub suggested_fix: str = "",
+    pub evidence: FindingEvidence = FindingEvidence {},
     pub proof: Option<HazardProof>,
 }
 
@@ -179,11 +192,16 @@ pub struct Suppression {
     pub reason: str,
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct ScanReport {
     pub baselined_count: u64 = 0,
+    pub new_hazards: u64 = 0,
+    pub changed_function_hazards: u64 = 0,
+    pub pre_existing_hazards: u64 = 0,
     pub suppressed_count: u64 = 0,
     pub suppressed: Vec<Suppression> = [],
+    pub invalid_suppressions_count: u64 = 0,
+    pub invalid_suppressions: Vec<InvalidSuppression> = [],
     pub schema_version: str,
     pub repo: str,
     pub prove: bool,
@@ -198,14 +216,27 @@ pub struct ScanReport {
     pub medium_hazards: u64 = 0,
     pub low_hazards: u64 = 0,
     pub shown_findings: u64,
+    pub coverage: bsafe.coverage.ScopeCoverage = bsafe.coverage.ScopeCoverage {
+        requested_scope: ".",
+        effective_scope: ".",
+        scanned: 0,
+    },
     pub counts_by_class: Vec<HazardClassCount>,
     /// Skipped files and pruned directories, counted once each.
     pub skipped_reasons: Vec<SkipReason> = [],
     pub findings: Vec<ScanFinding>,
 }
 
+impl std.Eq for ScanReport {
+    fn eq(a: ScanReport, b: ScanReport) -> bool {
+        std.json.encode(a) == std.json.encode(b)
+    }
+}
+
 pub struct ScanConfig {
     pub baseline: BaselineOptions = BaselineOptions {},
+    pub subdir_only: bool = false,
+    pub files: Vec<str> = [],
     pub repo_path: str,
     pub prove: bool,
     pub max_findings: u64,
@@ -222,17 +253,26 @@ priv enum SourceLang {
     GhWorkflow,
     Vue,
     Bicep,
+    Shell,
 }
 
 priv struct RawFinding {
     kind: HazardKind,
     severity: str = "",
+    confidence: str = "",
     reason: str = "",
+    fingerprint: str = "",
+    baseline_status: str = "new",
+    lang: Option<SourceLang> = .None,
     file: str,
     line: u64,
     function: str,
     detail: str,
     snippet: str,
+    evidence_target: str = "",
+    evidence_lock: str = "",
+    evidence_temp: str = "",
+    evidence_exception: str = "",
 }
 
 priv fn raw_finding_severity(rf: RawFinding) -> str {
@@ -497,6 +537,7 @@ priv fn detect_lang(name: str) -> Option<SourceLang> {
     if name.ends_with(".rs") { return .Some(.Rust) }
     if name.ends_with(".vue") { return .Some(.Vue) }
     if name.ends_with(".bicep") { return .Some(.Bicep) }
+    if name.ends_with(".sh") || name.ends_with(".bash") { return .Some(.Shell) }
     .None
 }
 
@@ -611,7 +652,8 @@ priv fn collect_repo_files(
                     count_skip(mut skipped, "secret file", rel)
                     continue
                 }
-                if detect_lang_for_rel(rel, e.name).is_none() {
+                let full_file = std.path.join(dir, e.name)
+                if detect_lang_on_disk(rel, e.name, full_file).is_none() {
                     count_skip(mut skipped, unsupported_reason(e.name), rel)
                     continue
                 }
@@ -770,7 +812,7 @@ priv fn strip_line_comment(line: str, lang: SourceLang) -> str {
         }
         if b == 35 || b == 47 {
             match lang {
-                .Python | .GhWorkflow => {
+                .Python | .GhWorkflow | .Shell => {
                     if b == 35u8 {
                         return line[0..i].clone()
                     }
@@ -972,7 +1014,7 @@ priv fn detect_fn_header(trimmed: str, lang: SourceLang) -> Option<str> {
             }
             .None
         },
-        .GhWorkflow | .Bicep => .None,
+        .GhWorkflow | .Bicep | .Shell => .None,
         .JsTs | .Vue => {
             if find_substr(trimmed, "function ") is .Some(pos) {
                 let nm = extract_ident_after(trimmed, pos + 9u64)
@@ -1160,7 +1202,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
             .Rust => strip_block_comments_line(mask_rust_lifetimes(raw_ln), mut in_block_comment),
             .JsTs | .Blood | .Go | .Vue | .Bicep => strip_block_comments_line(raw_ln, mut in_block_comment),
             .Python => python_code_line(raw_ln, mut py_triple),
-            .GhWorkflow => raw_ln.clone(),
+            .GhWorkflow | .Shell => raw_ln.clone(),
         }
         let code_raw = strip_line_comment(no_block, lang)
         let trimmed = code_raw.trim()
@@ -1731,7 +1773,7 @@ priv fn is_js_node_fs_write(code: str) -> bool {
     if find_substr(stripped, "writeFileSync(") is .Some(pos) {
         if pos == 0u64 || !is_ident_byte(stripped.byte(pos - 1u64)) {
             if pos > 0u64 && stripped.byte(pos - 1u64) == 46u8 {
-                let recv = to_ascii_lower(extract_ident_before(stripped, pos - 1u64))
+                let recv = to_ascii_lower(extract_receiver_before(stripped, pos - 1u64))
                 if recv == "fs" || recv == "nodefs" || recv == "fs_1" || recv.ends_with(".fs") {
                     return true
                 }
@@ -1742,7 +1784,7 @@ priv fn is_js_node_fs_write(code: str) -> bool {
     }
     if bare_node_call(stripped, "writeFile(") { return true }
     if find_substr(stripped, ".writeFile(") is .Some(pos) {
-        let recv = to_ascii_lower(extract_ident_before(stripped, pos))
+        let recv = to_ascii_lower(extract_receiver_before(stripped, pos))
         if recv == "fs"
             || recv == "fs.promises"
             || recv == "fspromises"
@@ -1799,7 +1841,7 @@ priv fn is_direct_write_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("std::fs::write(")
                 || stripped.contains("tokio::fs::write(")
         },
-        .GhWorkflow | .Bicep => false,
+        .GhWorkflow | .Bicep | .Shell => false,
     }
 }
 
@@ -1862,7 +1904,7 @@ priv fn is_js_node_fs_rename(code: str) -> bool {
     if find_substr(stripped, "renameSync(") is .Some(pos) {
         if pos == 0u64 || !is_ident_byte(stripped.byte(pos - 1u64)) {
             if pos > 0u64 && stripped.byte(pos - 1u64) == 46u8 {
-                let recv = to_ascii_lower(extract_ident_before(stripped, pos - 1u64))
+                let recv = to_ascii_lower(extract_receiver_before(stripped, pos - 1u64))
                 return recv == "fs" || recv == "nodefs" || recv == "fs_1" || recv.ends_with(".fs")
             }
             return true
@@ -1870,7 +1912,7 @@ priv fn is_js_node_fs_rename(code: str) -> bool {
     }
     if bare_node_call(stripped, "rename(") { return true }
     if find_substr(stripped, ".rename(") is .Some(pos) {
-        let recv = to_ascii_lower(extract_ident_before(stripped, pos))
+        let recv = to_ascii_lower(extract_receiver_before(stripped, pos))
         if recv == "fs"
             || recv == "fs.promises"
             || recv == "fspromises"
@@ -1895,7 +1937,7 @@ priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
         .Go => code.contains("os.Rename("),
         .Blood => code.contains("Fs.rename("),
         .Rust => code.contains("fs::rename("),
-        .GhWorkflow | .Bicep => false,
+        .GhWorkflow | .Bicep | .Shell => false,
     }
     if !candidate { return false }
     match lang {
@@ -1921,7 +1963,7 @@ priv fn is_file_rename_line(code: str, lang: SourceLang) -> bool {
                 || stripped.contains("std::fs::rename(")
                 || stripped.contains("tokio::fs::rename(")
         },
-        .GhWorkflow | .Bicep => false,
+        .GhWorkflow | .Bicep | .Shell => false,
     }
 }
 
@@ -1929,70 +1971,70 @@ priv fn extract_read_target(code: str, lang: SourceLang) -> Option<str> {
     match lang {
         .Python => {
             if find_substr(code, ".read_text(") is .Some(pos) {
-                let id = extract_ident_before(code, pos)
+                let id = extract_receiver_before(code, pos)
                 if id.len() >= 2u64 { return .Some(id) }
             }
             if find_substr(code, ".read_bytes(") is .Some(pos) {
-                let id = extract_ident_before(code, pos)
+                let id = extract_receiver_before(code, pos)
                 if id.len() >= 2u64 { return .Some(id) }
             }
             if find_substr(code, "open(") is .Some(pos) && !is_python_open_write(code) {
-                let arg = extract_first_arg_token(code, pos + 4u64)
+                let arg = extract_first_arg_expr(code, pos + 4u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             if find_substr(code, "read_json(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 9u64)
+                let arg = extract_first_arg_expr(code, pos + 9u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             .None
         },
         .JsTs | .Vue => {
             if find_substr(code, "readFileSync(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 12u64)
+                let arg = extract_first_arg_expr(code, pos + 12u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             if find_substr(code, "readFile(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 8u64)
+                let arg = extract_first_arg_expr(code, pos + 8u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             .None
         },
         .Blood => {
             if find_substr(code, "Fs.read_text(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 12u64)
+                let arg = extract_first_arg_expr(code, pos + 12u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             if find_substr(code, "Fs.read(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 7u64)
+                let arg = extract_first_arg_expr(code, pos + 7u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             .None
         },
         .Go => {
             if find_substr(code, "os.ReadFile(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 11u64)
+                let arg = extract_first_arg_expr(code, pos + 11u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             if find_substr(code, "ioutil.ReadFile(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 15u64)
+                let arg = extract_first_arg_expr(code, pos + 15u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
             .None
         },
         .Rust => {
             if find_substr(code, "fs::read_to_string(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 18u64)
+                let arg = extract_first_arg_expr(code, pos + 18u64)
                 let clean = if arg.starts_with("&") { arg[1..arg.len()].clone() } else { arg }
                 if clean.len() >= 2u64 { return .Some(clean) }
             }
             if find_substr(code, "fs::read(") is .Some(pos) {
-                let arg = extract_first_arg_token(code, pos + 8u64)
+                let arg = extract_first_arg_expr(code, pos + 8u64)
                 let clean = if arg.starts_with("&") { arg[1..arg.len()].clone() } else { arg }
                 if clean.len() >= 2u64 { return .Some(clean) }
             }
             .None
         },
-        .GhWorkflow | .Bicep => .None,
+        .GhWorkflow | .Bicep | .Shell => .None,
     }
 }
 
@@ -2286,7 +2328,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
         .Blood => code.contains("Fs.exists("),
         .Go => code.contains("os.Stat("),
         .Rust => code.contains(".exists()") || code.contains(".is_file()"),
-        .GhWorkflow | .Bicep => false,
+        .GhWorkflow | .Bicep | .Shell => false,
     }
     if !candidate { return .None }
     let stripped = strip_string_literals(code)
@@ -2297,35 +2339,35 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
                 return .None
             }
             if find_substr(stripped, "os.path.exists(") is .Some(pos) {
-                let tok = extract_first_arg_token(code, pos + 14u64)
+                let tok = extract_first_arg_expr(code, pos + 14u64)
                 if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, "os.path.isfile(") is .Some(pos) {
-                let tok = extract_first_arg_token(code, pos + 14u64)
+                let tok = extract_first_arg_expr(code, pos + 14u64)
                 if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, "os.path.lexists(") is .Some(pos) {
-                let tok = extract_first_arg_token(code, pos + 15u64)
+                let tok = extract_first_arg_expr(code, pos + 15u64)
                 if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, ".exists()") is .Some(pos) {
-                let tok = extract_ident_before(code, pos)
+                let tok = extract_receiver_before(code, pos)
                 if tok.len() >= 2u64 && !tok.ends_with("os.path") && !is_private_tmp_var(to_ascii_lower(tok)) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, ".is_file()") is .Some(pos) {
-                let tok = extract_ident_before(code, pos)
+                let tok = extract_receiver_before(code, pos)
                 if tok.len() >= 2u64 && !tok.ends_with("os.path") && !is_private_tmp_var(to_ascii_lower(tok)) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
@@ -2339,7 +2381,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             if find_substr(stripped, "existsSync(") is .Some(pos) {
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
-                let tok = extract_first_arg_token(code, pos + 10u64)
+                let tok = extract_first_arg_expr(code, pos + 10u64)
                 if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
@@ -2352,7 +2394,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             if find_substr(stripped, "Fs.exists(") is .Some(pos) {
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
-                let tok = extract_first_arg_token(code, pos + 9u64)
+                let tok = extract_first_arg_expr(code, pos + 9u64)
                 if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
@@ -2364,7 +2406,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
                 return .None
             }
             if find_substr(stripped, "os.Stat(") is .Some(pos) {
-                let tok = extract_first_arg_token(code, pos + 7u64)
+                let tok = extract_first_arg_expr(code, pos + 7u64)
                 if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     let negated = stripped.contains("IsNotExist")
                         || stripped.contains("ErrNotExist")
@@ -2381,10 +2423,10 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             if find_substr(stripped, ".exists()") is .Some(pos) {
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
                 let tok = if find_substr(code[0..pos], "Path::new(") is .Some(ppos) {
-                    let arg = extract_first_arg_token(code, ppos + 9u64)
+                    let arg = extract_first_arg_expr(code, ppos + 9u64)
                     if arg.starts_with("&") { arg[1..arg.len()].clone() } else { arg }
                 } else {
-                    extract_ident_before(code, pos)
+                    extract_receiver_before(code, pos)
                 }
                 if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
@@ -2392,14 +2434,14 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             if find_substr(stripped, ".is_file()") is .Some(pos) {
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
-                let tok = extract_ident_before(code, pos)
+                let tok = extract_receiver_before(code, pos)
                 if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             .None
         },
-        .GhWorkflow | .Bicep => .None,
+        .GhWorkflow | .Bicep | .Shell => .None,
     }
 }
 
@@ -2515,7 +2557,7 @@ priv fn act_is_wrapped_in_try_catch(lines: Vec<SourceLine>, act_idx: u64, lang: 
             }
             false
         },
-        .GhWorkflow | .Bicep => false,
+        .GhWorkflow | .Bicep | .Shell => false,
     }
 }
 
@@ -2551,7 +2593,7 @@ priv fn is_py_fs_open_mutating(code: str, stripped: str, target: str) -> bool {
 }
 
 priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negated: bool) -> bool {
-    if !code.contains(target) {
+    if !target_matches_line(code, target) {
         return false
     }
     let low = to_ascii_lower(code)
@@ -2692,7 +2734,7 @@ priv fn is_toctou_act_on_target(code: str, lang: SourceLang, target: str, negate
                     || stripped.contains("fs::set_permissions(")
             }
         },
-        .GhWorkflow | .Bicep => false,
+        .GhWorkflow | .Bicep | .Shell => false,
     }
 }
 
@@ -3108,9 +3150,9 @@ priv fn analyze_fn_block(
             first_ttl_line = .Some(ln.line_no)
         }
 
-        // Record check-then-act exists() checks.
-        if !has_toctou_guard {
-            if extract_toctou_check(code, lang, ln.line_no, ln.indent) is .Some(tc) {
+        // Record check-then-act exists() checks (always record negated lock checks for T1741 too).
+        if extract_toctou_check(code, lang, ln.line_no, ln.indent) is .Some(tc) {
+            if !has_toctou_guard || (tc.negated && is_lock_target_expr(to_ascii_lower(tc.target))) {
                 toctou_checks.push(tc)
             }
         }
@@ -3126,9 +3168,50 @@ priv fn analyze_fn_block(
             }
         }
 
+        // 4. LEASE_WITHOUT_FENCING (evaluated before T1741 so stale-lease takeover stays CRITICAL without duplication)
+        let emitted_lease_here = false
+        if !has_fencing {
+            if first_ttl_line is .Some(tline) {
+                if ln.line_no >= tline
+                    && (ln.line_no - tline) <= 45u64
+                    && is_takeover_mutation(code, lang)
+                    && lease_context_once(mut lease_context, blk.lines, fn_lower)
+                    && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
+                {
+                    emitted_lease_here = true
+                    let lock_expr = extract_line_target_expr(code, lang)
+                    out.push(RawFinding {
+                        kind: .LeaseWithoutFencing,
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: HazardKind.LeaseWithoutFencing.summary(),
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
+                    })
+                }
+            }
+        }
+
+        // 4b. T1741 LOCK_FILE_RACE (macOS/POSIX exclusive-create TOCTOU & flock-unlink races)
+        let emitted_lock_race_here = false
+        if detect_lock_file_race_line(
+            rel_file,
+            lang,
+            blk,
+            idx,
+            LockRaceCtx { code: code.clone(), fn_lower: fn_lower.clone(), body_lower: body_lower.clone() },
+            has_lock,
+            toctou_checks,
+            emitted_lease_here,
+        ) is .Some(lock_finding) {
+            emitted_lock_race_here = true
+            out.push(lock_finding)
+        }
+
         // Every hazard line is its own finding: a suppressed first one must not hide a second.
         // 1. NON_ATOMIC_STATE_WRITE
-        if direct_writes[idx] {
+        if direct_writes[idx] && !emitted_lock_race_here {
             let followed_by_rename = for ri in rename_indices {
                 if ri >= idx && ri <= idx + 30u64 {
                     break true
@@ -3164,6 +3247,7 @@ priv fn analyze_fn_block(
                 && (is_state_like(low) || is_state_like(fn_lower))
                 && !synced.contains(idx)
             {
+                let target_e = extract_line_target_expr(code, lang)
                 out.push(RawFinding {
                     kind: .NonAtomicStateWrite,
                     severity: state_write_severity(rel_file, fn_lower, low),
@@ -3172,6 +3256,7 @@ priv fn analyze_fn_block(
                     function: blk.name.clone(),
                     detail: HazardKind.NonAtomicStateWrite.summary(),
                     snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: if target_e.is_empty() { "" } else { redact_secret_snippet(target_e) },
                 })
             }
         }
@@ -3181,7 +3266,7 @@ priv fn analyze_fn_block(
             let matched_target = for ri in 0..read_targets.len() {
                 let rt = read_targets[ri]
                 let rline = read_lines[ri]
-                if ln.line_no >= rline && (ln.line_no - rline) <= 80u64 && code.contains(rt) {
+                if ln.line_no >= rline && (ln.line_no - rline) <= 80u64 && target_matches_line(code, rt) {
                     break rt.clone()
                 }
             } else {
@@ -3196,6 +3281,7 @@ priv fn analyze_fn_block(
                     function: blk.name.clone(),
                     detail: "Unlocked read-modify-write on '${matched_target}' with no flock/lock guard in '${blk.name}'",
                     snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: redact_secret_snippet(matched_target),
                 })
             }
         }
@@ -3239,33 +3325,13 @@ priv fn analyze_fn_block(
                     function: blk.name.clone(),
                     detail: HazardKind.RenameWithoutFsync.summary(),
                     snippet: redact_secret_snippet(ln.raw),
+                    evidence_temp: extract_temp_root_hint(code, body_lower),
                 })
             }
         }
 
-        // 4. LEASE_WITHOUT_FENCING
-        if !has_fencing {
-            if first_ttl_line is .Some(tline) {
-                if ln.line_no >= tline
-                    && (ln.line_no - tline) <= 45u64
-                    && is_takeover_mutation(code, lang)
-                    && lease_context_once(mut lease_context, blk.lines, fn_lower)
-                    && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
-                {
-                    out.push(RawFinding {
-                        kind: .LeaseWithoutFencing,
-                        file: rel_file.clone(),
-                        line: ln.line_no,
-                        function: blk.name.clone(),
-                        detail: HazardKind.LeaseWithoutFencing.summary(),
-                        snippet: redact_secret_snippet(ln.raw),
-                    })
-                }
-            }
-        }
-
         // 5. TOCTOU_CHECK_THEN_ACT
-        if !has_toctou_guard && !toctou_checks.is_empty() {
+        if !emitted_lock_race_here && !has_toctou_guard && !toctou_checks.is_empty() {
             let matched_toctou = for ci in 0..toctou_checks.len() {
                 let tc = toctou_checks[ci]
                 if ln.line_no >= tc.line_no && (ln.line_no - tc.line_no) <= 25u64 {
@@ -3293,6 +3359,7 @@ priv fn analyze_fn_block(
                     function: blk.name.clone(),
                     detail: "TOCTOU check-then-act race on '${matched_toctou}' in '${blk.name}' without FileNotFoundError/ENOENT, O_EXCL, or lock guard",
                     snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: redact_secret_snippet(matched_toctou),
                 })
             }
         }
@@ -4053,10 +4120,12 @@ priv fn analyze_source_file(
     raw_text: str,
     mut raw_findings: Vec<RawFinding>,
 ) {
+    let before = raw_findings.len()
     match lang {
         .GhWorkflow => analyze_gh_workflow(rel_file, raw_text, mut raw_findings),
         .Vue => analyze_vue_file(rel_file, raw_text, mut raw_findings),
         .Bicep => analyze_bicep_file(rel_file, raw_text, mut raw_findings),
+        .Shell => analyze_shell_file(rel_file, raw_text, mut raw_findings),
         .JsTs => {
             if jsts_might_have_fs_hazard(raw_text) || text_might_have_sqlite(raw_text) {
                 let blocks = extract_fn_blocks(raw_text, lang)
@@ -4070,6 +4139,9 @@ priv fn analyze_source_file(
             let blocks = extract_fn_blocks(raw_text, lang)
             analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
         },
+    }
+    for i in before..raw_findings.len() {
+        raw_findings[i].lang = .Some(lang)
     }
 }
 
@@ -4195,18 +4267,21 @@ priv fn finalize_scan_report(
     files_skipped: u64,
     lines_scanned: u64,
     mut raw_findings: Vec<RawFinding>,
+    invalid_suppressions: Vec<InvalidSuppression>,
+    coverage: bsafe.coverage.ScopeCoverage,
     elapsed_ms: f64,
 ) -> ScanReport needs { std.sys.Fs } fails { std.sys.IoError } {
     // Audit and match every occurrence before counting, proving or limiting output.
     let suppressed = Vec.new<Suppression>()
     raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
-    let baselined_count = apply_baseline(baseline, scope, mut raw_findings, mut suppressed)?
+    let bsum = apply_baseline(baseline, scope, mut raw_findings, mut suppressed)?
     // Count totals across every class before applying --max-findings cap.
     let c_non_atomic: u64 = 0u64
     let c_rmw: u64 = 0u64
     let c_rename: u64 = 0u64
     let c_lease: u64 = 0u64
     let c_toctou: u64 = 0u64
+    let c_lock_race: u64 = 0u64
     let c_sqlite: u64 = 0u64
     let c_workflow: u64 = 0u64
     let c_vue: u64 = 0u64
@@ -4221,6 +4296,7 @@ priv fn finalize_scan_report(
             .RenameWithoutFsync => { c_rename = c_rename + 1u64 },
             .LeaseWithoutFencing => { c_lease = c_lease + 1u64 },
             .ToctouCheckThenAct => { c_toctou = c_toctou + 1u64 },
+            .LockFileRace => { c_lock_race = c_lock_race + 1u64 },
             .SqliteUnsafeTx => { c_sqlite = c_sqlite + 1u64 },
             .WorkflowConcurrencyRace => { c_workflow = c_workflow + 1u64 },
             .VueAsyncRace => { c_vue = c_vue + 1u64 },
@@ -4236,12 +4312,13 @@ priv fn finalize_scan_report(
         max_findings
     }
 
-    // Cache at most one shrunk proof template per HazardKind (10 total) to keep `--prove` <1 ms even on mega-repos.
+    // Cache at most one shrunk proof template per HazardKind (11 total) to keep `--prove` <1 ms even on mega-repos.
     let cache_lease: Option<HazardProof> = .None
     let cache_non_atomic: Option<HazardProof> = .None
     let cache_rmw: Option<HazardProof> = .None
     let cache_rename: Option<HazardProof> = .None
     let cache_toctou: Option<HazardProof> = .None
+    let cache_lock_race: Option<HazardProof> = .None
     let cache_sqlite: Option<HazardProof> = .None
     let cache_workflow: Option<HazardProof> = .None
     let cache_vue: Option<HazardProof> = .None
@@ -4288,6 +4365,13 @@ priv fn finalize_scan_report(
                         p
                     }
                 },
+                .LockFileRace => {
+                    if cache_lock_race is .Some(p) { p } else {
+                        let p = prove_hazard_template(.LockFileRace)
+                        cache_lock_race = .Some(p.clone())
+                        p
+                    }
+                },
                 .SqliteUnsafeTx => {
                     if cache_sqlite is .Some(p) { p } else {
                         let p = prove_hazard_template(.SqliteUnsafeTx)
@@ -4331,18 +4415,23 @@ priv fn finalize_scan_report(
         findings.push(ScanFinding {
             hazard: rf.kind.code(),
             severity: raw_finding_severity(rf),
+            confidence: raw_finding_confidence(rf),
+            baseline_status: rf.baseline_status.clone(),
+            fingerprint: rf.fingerprint.clone(),
             file: rf.file.clone(),
             line: rf.line,
             function: rf.function.clone(),
             detail: rf.detail.clone(),
             snippet: rf.snippet.clone(),
             suggested_fix: suggest_fix(rf),
+            evidence: build_finding_evidence(rf),
             proof: proof_opt,
         })
     }
 
     let counts: Vec<HazardClassCount> = [
         HazardClassCount { hazard: HazardKind.LeaseWithoutFencing.code(), count: c_lease },
+        HazardClassCount { hazard: HazardKind.LockFileRace.code(), count: c_lock_race },
         HazardClassCount { hazard: HazardKind.NonAtomicStateWrite.code(), count: c_non_atomic },
         HazardClassCount { hazard: HazardKind.UnlockedRmw.code(), count: c_rmw },
         HazardClassCount { hazard: HazardKind.RenameWithoutFsync.code(), count: c_rename },
@@ -4355,9 +4444,14 @@ priv fn finalize_scan_report(
     ]
 
     ScanReport {
-        baselined_count,
+        baselined_count: bsum.baselined_count,
+        new_hazards: bsum.new_count,
+        changed_function_hazards: bsum.changed_function_count,
+        pre_existing_hazards: bsum.pre_existing_count,
         suppressed_count: suppressed.len(),
         suppressed,
+        invalid_suppressions_count: invalid_suppressions.len(),
+        invalid_suppressions: invalid_suppressions.clone(),
         schema_version: "bsynth.scan.v1",
         repo: repo_path.clone(),
         prove,
@@ -4372,19 +4466,23 @@ priv fn finalize_scan_report(
         medium_hazards: by_severity[2],
         low_hazards: by_severity[3],
         shown_findings: findings.len(),
+        coverage: coverage.clone(),
         counts_by_class: counts,
         findings,
     }
 }
 
 /// Scan restricted to an explicit list of repo-relative paths.
-/// Used by `bsynth pr-check` (diff-only gating) and `bsynth nightwatch` (post-fix verification).
+/// Used by `bsynth pr-check` (diff-only gating), `--files`, and `bsynth nightwatch` (post-fix verification).
 pub fn scan_selected_files(
     cfg: ScanConfig,
     rel_files: Vec<str>,
 ) -> ScanReport needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let root = std.sys.Fs.resolve(cfg.repo_path)?
-    scan_scoped_files(cfg, rel_files, .None, load_gitignore(root), |rel| read_bounded_source(std.path.join(root, rel)))?
+    scan_scoped_files(cfg, rel_files, .None, load_gitignore(root), |rel| {
+        let full = if rel.starts_with("/") { rel.clone() } else { std.path.join(root, rel) }
+        read_bounded_source(full)
+    })?
 }
 
 priv fn scan_scoped_files(
@@ -4395,9 +4493,11 @@ priv fn scan_scoped_files(
     read_source: str -> Option<str>,
 ) -> ScanReport needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
+    let today = today_utc_date()
 
     let seen = Vec.new<str>()
     let raw_findings = Vec.new<RawFinding>()
+    let invalid_suppressions = Vec.new<InvalidSuppression>()
     let files_scanned: u64 = 0u64
     let lines_scanned: u64 = 0u64
 
@@ -4413,9 +4513,13 @@ priv fn scan_scoped_files(
             count_skip(mut skips, reason, rel)
             continue
         }
-        let .Some(lang) = detect_lang_for_rel(rel, path_basename(rel)) else { continue }
+        let base = path_basename(rel)
         let .Some(text) = read_source(rel) else {
             count_skip(mut skips, "missing, unreadable, not text, or over 1.5 MiB", rel)
+            continue
+        }
+        let .Some(lang) = detect_lang_with_text(rel, base, text) else {
+            count_skip(mut skips, unsupported_reason(base), rel)
             continue
         }
         let line_count = count_lines_fast(text)
@@ -4430,7 +4534,7 @@ priv fn scan_scoped_files(
         }
         let rows = Vec.new<RawFinding>()
         analyze_source_file(rel, lang, text, mut rows)
-        annotate_pragmas(text, lang, mut rows)
+        annotate_pragmas_with_audit(text, lang, today, mut rows, mut invalid_suppressions)
         for row in rows {
             raw_findings.push(row.clone())
         }
@@ -4439,6 +4543,7 @@ priv fn scan_scoped_files(
     let files_skipped: u64 = 0
     for s in skips { files_skipped += s.count }
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    let cov = build_scope_coverage(cfg.repo_path, cfg.repo_path, files_scanned, skips, 0u64, 0u64, .None)
     let report = finalize_scan_report(
         cfg.baseline, scope,
         cfg.repo_path,
@@ -4449,6 +4554,8 @@ priv fn scan_scoped_files(
         files_skipped,
         lines_scanned,
         mut raw_findings,
+        invalid_suppressions,
+        cov,
         elapsed_ms,
     )?
     report.skipped_reasons = skips
@@ -4472,14 +4579,16 @@ priv fn scan_file_with_baseline(file_path: str, prove: bool, max_findings: u64, 
     needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError }
 {
     let timer = std.time.Timer.start()
+    let today = today_utc_date()
     let resolved = std.sys.Fs.resolve(file_path)?
     let base = path_basename(resolved)
     let raw_findings = Vec.new<RawFinding>()
+    let invalid_suppressions = Vec.new<InvalidSuppression>()
     let files_scanned: u64 = 0u64
     let skips = Vec.new<SkipReason>()
     let lines_scanned: u64 = 0u64
 
-    let detected_lang: Option<SourceLang> = match detect_lang_for_rel(resolved, base) {
+    let detected_lang: Option<SourceLang> = match detect_lang_on_disk(resolved, base, resolved) {
         .Some(l) => .Some(l),
         .None => {
             if base.ends_with(".yml") || base.ends_with(".yaml") {
@@ -4513,7 +4622,7 @@ priv fn scan_file_with_baseline(file_path: str, prove: bool, max_findings: u64, 
                             lines_scanned = line_count
                             if file_might_have_hazard(text, lang) {
                                 analyze_source_file(file_path, lang, text, mut raw_findings)
-                                annotate_pragmas(text, lang, mut raw_findings)
+                                annotate_pragmas_with_audit(text, lang, today, mut raw_findings, mut invalid_suppressions)
                             }
                         }
                     },
@@ -4523,6 +4632,7 @@ priv fn scan_file_with_baseline(file_path: str, prove: bool, max_findings: u64, 
     }
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    let cov = build_scope_coverage(file_path, file_path, files_scanned, skips, 0u64, 0u64, .None)
     let report = finalize_scan_report(
         baseline, .None,
         file_path,
@@ -4533,6 +4643,8 @@ priv fn scan_file_with_baseline(file_path: str, prove: bool, max_findings: u64, 
         skips.len(),
         lines_scanned,
         mut raw_findings,
+        invalid_suppressions,
+        cov,
         elapsed_ms,
     )?
     report.skipped_reasons = skips
@@ -4645,7 +4757,7 @@ priv fn verify_balanced_delimiters(text: str, lang: SourceLang) -> (bool, str) {
     for raw_ln in text.lines() {
         let no_block = match lang {
             .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep => strip_block_comments_line(raw_ln, mut in_block_comment),
-            .Python | .GhWorkflow => raw_ln.clone(),
+            .Python | .GhWorkflow | .Shell => raw_ln.clone(),
         }
         let code = strip_line_comment(no_block, lang)
         let in_sq = false
@@ -4706,11 +4818,11 @@ pub fn verify_hardened_file_contract(
         return (false, "post-fix file '${rel_file}' is empty")
     }
     let base = path_basename(rel_file)
-    let .Some(lang) = detect_lang_for_rel(rel_file, base) else {
+    let .Some(lang) = detect_lang_with_text(rel_file, base, text) else {
         return (false, "unsupported file language for '${rel_file}'")
     }
     // Nightwatch checks Python with ast.parse, including multiline literals.
-    if lang != .Python && lang != .GhWorkflow && lang != .Vue {
+    if lang != .Python && lang != .GhWorkflow && lang != .Vue && lang != .Shell {
         let (bal_ok, bal_msg) = verify_balanced_delimiters(text, lang)
         if !bal_ok {
             return (false, "post-fix '${rel_file}' failed syntax check: ${bal_msg}")
@@ -4730,7 +4842,7 @@ pub fn verify_hardened_file_contract(
         return (false, "post-fix scan still found ${raw_findings.len()} hazard(s): ${first.kind.code()} at ${first.file}:${first.line} (${first.function})")
     }
 
-    if lang == .GhWorkflow || lang == .Bicep {
+    if lang == .GhWorkflow || lang == .Bicep || lang == .Shell {
         let low_all = to_ascii_lower(text)
         return match kind {
             .WorkflowConcurrencyRace => {
@@ -4841,6 +4953,15 @@ pub fn verify_hardened_file_contract(
             }
             (true, "verified TOCTOU-safe atomic/ENOENT handling with 0 remaining hazards")
         },
+        .LockFileRace => {
+            let safe = has_any_marker(scope_lower, ["o_excl", "create_new(true)", "openhow.createnew", "'x'", "\"x\"", "'wx'", "\"wx\""])
+                || fn_has_inode_lock_verify(scope_lower)
+                || fn_has_lock_guard(scope_lower)
+            if !safe {
+                return (false, "post-fix '${rel_file}' (${target_fn}) still lacks O_CREAT|O_EXCL|O_NOFOLLOW or fstat/lstat inode verification")
+            }
+            (true, "verified atomic lock-file hardening with 0 remaining hazards")
+        },
         .SqliteUnsafeTx => {
             let safe = has_sqlite_busy_timeout(scope_lower)
                 || has_any_marker(scope_lower, ["begin immediate", "begin exclusive", "transactionbehavior::immediate", "_txlock=immediate"])
@@ -4913,6 +5034,7 @@ priv fn text_might_have_sqlite(text: str) -> bool {
 
 priv fn jsts_might_have_fs_hazard(text: str) -> bool {
     text.contains("writeFile")
+        || text.contains("openSync(")
         || text.contains("Bun.write(")
         || text.contains("renameSync(")
         || text.contains("rename(")
@@ -4932,6 +5054,7 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
             text.contains("open(")
                 || text.contains("write_text(")
                 || text.contains("write_bytes(")
+                || text.contains(".touch(")
                 || text.contains("json.dump(")
                 || text.contains("replace(")
                 || text.contains("rename(")
@@ -4949,6 +5072,9 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
         .Blood => {
             text.contains("write_direct(")
                 || text.contains("OpenHow.Truncate")
+                || text.contains("OpenHow.Create")
+                || text.contains("Fs.open(")
+                || text.contains("Fs.remove(")
                 || text.contains("Fs.rename(")
                 || text.contains("Fs.exists(")
                 || text.contains("Fs.read")
@@ -4957,6 +5083,8 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
         },
         .Go => {
             text.contains("WriteFile(")
+                || text.contains("os.OpenFile(")
+                || text.contains("os.Create(")
                 || text.contains("os.Rename(")
                 || text.contains("os.Stat(")
                 || text.contains("os.ReadFile(")
@@ -4967,6 +5095,8 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
         },
         .Rust => {
             text.contains("fs::write(")
+                || text.contains("File::create(")
+                || text.contains(".create(true)")
                 || text.contains("fs::rename(")
                 || text.contains(".exists()")
                 || text.contains(".is_file()")
@@ -4974,7 +5104,7 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
                 || text.contains("fs::remove_file(")
                 || text.contains(".transaction()")
         },
-        .GhWorkflow => true,
+        .GhWorkflow | .Shell => true,
         .Vue => {
             text.contains("<script")
         },
@@ -5011,10 +5141,12 @@ priv struct WorkerScanChunk {
     skips: Vec<SkipReason>,
     lines_scanned: u64,
     findings: Vec<RawFinding>,
+    invalid_suppressions: Vec<InvalidSuppression>,
 }
 
-priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) -> WorkerScanChunk needs { std.sys.Fs } {
+priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64, today: Option<std.time.Date>) -> WorkerScanChunk needs { std.sys.Fs } {
     let findings = Vec.new<RawFinding>()
+    let invalid_suppressions = Vec.new<InvalidSuppression>()
     let files_scanned: u64 = 0u64
     let skips = Vec.new<SkipReason>()
     let lines_scanned: u64 = 0u64
@@ -5024,10 +5156,14 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) 
     while idx < n {
         let rel = rel_files[idx]
         idx = idx + step
-        let .Some(lang) = detect_lang_for_rel(rel, path_basename(rel)) else { continue }
+        let base = path_basename(rel)
         let full = std.path.join(root, rel)
         let .Some(text) = read_bounded_source(full) else {
             count_skip(mut skips, "missing, unreadable, not text, or over 1.5 MiB", rel)
+            continue
+        }
+        let .Some(lang) = detect_lang_with_text(rel, base, text) else {
+            count_skip(mut skips, unsupported_reason(base), rel)
             continue
         }
         let line_count = count_lines_fast(text)
@@ -5043,7 +5179,7 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) 
         }
         let rows = Vec.new<RawFinding>()
         analyze_source_file(rel, lang, text, mut rows)
-        annotate_pragmas(text, lang, mut rows)
+        annotate_pragmas_with_audit(text, lang, today, mut rows, mut invalid_suppressions)
         for row in rows { findings.push(row.clone()) }
     }
 
@@ -5052,29 +5188,30 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64) 
         skips,
         lines_scanned,
         findings,
+        invalid_suppressions,
     }
 }
 
-priv fn scan_files_parallel(root: str, rel_files: Vec<str>) -> WorkerScanChunk
+priv fn scan_files_parallel(root: str, rel_files: Vec<str>, today: Option<std.time.Date>) -> WorkerScanChunk
     needs { std.sys.Fs, std.tasks.Tasks }
 {
     let total = rel_files.len()
     let raw_w = std.tasks.Tasks.width()
     if raw_w <= 1u64 || total < 64u64 {
-        return scan_file_stride(root, rel_files, 0u64, 1u64)
+        return scan_file_stride(root, rel_files, 0u64, 1u64, today)
     }
 
     let results = Vec.with_capacity<WorkerScanChunk>(8u64)
     if raw_w >= 8u64 && total >= 256u64 {
         scope {
-            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 8u64) }
-            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 8u64) }
-            let t2 = fork { scan_file_stride(root, rel_files, 2u64, 8u64) }
-            let t3 = fork { scan_file_stride(root, rel_files, 3u64, 8u64) }
-            let t4 = fork { scan_file_stride(root, rel_files, 4u64, 8u64) }
-            let t5 = fork { scan_file_stride(root, rel_files, 5u64, 8u64) }
-            let t6 = fork { scan_file_stride(root, rel_files, 6u64, 8u64) }
-            let t7 = fork { scan_file_stride(root, rel_files, 7u64, 8u64) }
+            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 8u64, today) }
+            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 8u64, today) }
+            let t2 = fork { scan_file_stride(root, rel_files, 2u64, 8u64, today) }
+            let t3 = fork { scan_file_stride(root, rel_files, 3u64, 8u64, today) }
+            let t4 = fork { scan_file_stride(root, rel_files, 4u64, 8u64, today) }
+            let t5 = fork { scan_file_stride(root, rel_files, 5u64, 8u64, today) }
+            let t6 = fork { scan_file_stride(root, rel_files, 6u64, 8u64, today) }
+            let t7 = fork { scan_file_stride(root, rel_files, 7u64, 8u64, today) }
             results.push(std.tasks.Task.join_ok(move t0))
             results.push(std.tasks.Task.join_ok(move t1))
             results.push(std.tasks.Task.join_ok(move t2))
@@ -5086,10 +5223,10 @@ priv fn scan_files_parallel(root: str, rel_files: Vec<str>) -> WorkerScanChunk
         }
     } else if raw_w >= 4u64 {
         scope {
-            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 4u64) }
-            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 4u64) }
-            let t2 = fork { scan_file_stride(root, rel_files, 2u64, 4u64) }
-            let t3 = fork { scan_file_stride(root, rel_files, 3u64, 4u64) }
+            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 4u64, today) }
+            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 4u64, today) }
+            let t2 = fork { scan_file_stride(root, rel_files, 2u64, 4u64, today) }
+            let t3 = fork { scan_file_stride(root, rel_files, 3u64, 4u64, today) }
             results.push(std.tasks.Task.join_ok(move t0))
             results.push(std.tasks.Task.join_ok(move t1))
             results.push(std.tasks.Task.join_ok(move t2))
@@ -5097,8 +5234,8 @@ priv fn scan_files_parallel(root: str, rel_files: Vec<str>) -> WorkerScanChunk
         }
     } else {
         scope {
-            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 2u64) }
-            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 2u64) }
+            let t0 = fork { scan_file_stride(root, rel_files, 0u64, 2u64, today) }
+            let t1 = fork { scan_file_stride(root, rel_files, 1u64, 2u64, today) }
             results.push(std.tasks.Task.join_ok(move t0))
             results.push(std.tasks.Task.join_ok(move t1))
         }
@@ -5108,6 +5245,7 @@ priv fn scan_files_parallel(root: str, rel_files: Vec<str>) -> WorkerScanChunk
     let skips = Vec.new<SkipReason>()
     let lines_scanned: u64 = 0u64
     let all_findings = Vec.new<RawFinding>()
+    let all_invalid = Vec.new<InvalidSuppression>()
     for chunk in results {
         files_scanned = files_scanned + chunk.files_scanned
         merge_skips(mut skips, chunk.skips)
@@ -5115,37 +5253,69 @@ priv fn scan_files_parallel(root: str, rel_files: Vec<str>) -> WorkerScanChunk
         for rf in chunk.findings {
             all_findings.push(rf.clone())
         }
+        for inv in chunk.invalid_suppressions {
+            all_invalid.push(inv.clone())
+        }
     }
     WorkerScanChunk {
         files_scanned,
         skips,
         lines_scanned,
         findings: all_findings,
+        invalid_suppressions: all_invalid,
     }
 }
 
-/// Walk a directory or scan one file. Only an explicit baseline output writes to disk.
-/// Optionally attach shrunk `<= 4`-step `CrashFs` + `DetClock` proofs (`cfg.prove`).
+/// Walk a directory or scan one file. Resolves the true Git root from subdirectories by default
+/// unless `cfg.subdir_only` is true. Supports explicit `cfg.files`.
 pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let timer = std.time.Timer.start()
-    let root = std.sys.Fs.resolve(cfg.repo_path)?
-    if std.sys.Fs.stat(root)?.kind == .File {
+    let resolved = std.sys.Fs.resolve(cfg.repo_path)?
+    if !cfg.files.is_empty() {
+        let (git_root, _) = if std.sys.Fs.stat(resolved)?.kind == .Dir {
+            find_git_root_fs(resolved)
+        } else {
+            (resolved.clone(), "")
+        }
+        let scan_root = if cfg.subdir_only { resolved.clone() } else { git_root }
+        let file_cfg = ScanConfig {
+            baseline: cfg.baseline.clone(),
+            subdir_only: cfg.subdir_only,
+            files: cfg.files.clone(),
+            repo_path: scan_root.clone(),
+            prove: cfg.prove,
+            max_findings: cfg.max_findings,
+            include_tests: true,
+        }
+        let rep = scan_scoped_files(file_cfg, cfg.files, .None, [], |rel| {
+            let full = if rel.starts_with("/") { rel.clone() } else { std.path.join(scan_root, rel) }
+            read_bounded_source(full)
+        })?
+        let scope_label = "files(${cfg.files.len()})"
+        rep.coverage = build_scope_coverage(scope_label, scope_label, rep.files_scanned, rep.skipped_reasons, 0u64, 0u64, .None)
+        return rep
+    }
+    if std.sys.Fs.stat(resolved)?.kind == .File {
         return scan_file_with_baseline(cfg.repo_path, cfg.prove, cfg.max_findings, cfg.baseline)?
     }
-    let rules = load_gitignore(root)
+
+    let (git_root, subdir_prefix) = find_git_root_fs(resolved)
+    let effective_root = if cfg.subdir_only || subdir_prefix.is_empty() { resolved.clone() } else { git_root.clone() }
+    let rules = load_gitignore(effective_root)
 
     let rel_files = Vec.new<str>()
     let skips = Vec.new<SkipReason>()
-    collect_repo_files(root, "", rules, cfg.include_tests, 0u64, mut rel_files, mut skips)
+    collect_repo_files(effective_root, "", rules, cfg.include_tests, 0u64, mut rel_files, mut skips)
     rel_files.sort()
 
+    let today = today_utc_date()
     let chunk = if rel_files.len() >= 64u64 {
-        scan_files_parallel(root, rel_files)
+        scan_files_parallel(effective_root, rel_files, today)
     } else {
-        scan_file_stride(root, rel_files, 0u64, 1u64)
+        scan_file_stride(effective_root, rel_files, 0u64, 1u64, today)
     }
 
     merge_skips(mut skips, chunk.skips)
@@ -5153,9 +5323,20 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     for reason in skips { total_skipped += reason.count }
     let raw_findings = chunk.findings
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    let (req_scope, eff_scope, partial_opt): (str, str, Option<str>) = if cfg.subdir_only && !subdir_prefix.is_empty() {
+        (git_root.clone(), resolved.clone(), .Some("restricted to subdirectory (--subdir-only): ${subdir_prefix}"))
+    } else {
+        (effective_root.clone(), effective_root.clone(), .None)
+    }
+    let cov = build_scope_coverage(req_scope, eff_scope, chunk.files_scanned, skips, 0u64, 0u64, partial_opt)
+    let reported_repo = if !cfg.subdir_only && !subdir_prefix.is_empty() {
+        effective_root.clone()
+    } else {
+        cfg.repo_path.clone()
+    }
     let report = finalize_scan_report(
         cfg.baseline, .None,
-        cfg.repo_path,
+        reported_repo,
         cfg.prove,
         cfg.include_tests,
         cfg.max_findings,
@@ -5163,6 +5344,8 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
         total_skipped,
         chunk.lines_scanned,
         mut raw_findings,
+        chunk.invalid_suppressions,
+        cov,
         elapsed_ms,
     )?
     report.skipped_reasons = skips
@@ -5170,7 +5353,7 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
 }
 
 // ============================================================================
-// Formatters (Text & JSON)
+// Formatters (Text, Quiet & JSON)
 // ============================================================================
 
 priv fn scan_pretty_json(compact: str) -> str {
@@ -5206,26 +5389,41 @@ pub fn format_scan_json(r: ScanReport) -> str {
     scan_pretty_json(scan_json_payload(r))
 }
 
+pub fn format_scan_quiet(r: ScanReport) -> str {
+    let status = if r.total_hazards == 0u64 { "PASS" } else { "FAIL" }
+    let out = "bsynth scan | ${status} ${format_coverage_tag(r.coverage)} | hazards=${r.total_hazards} (new=${r.new_hazards}, changed_function=${r.changed_function_hazards}, pre_existing=${r.pre_existing_hazards})\n"
+    if !r.findings.is_empty() {
+        push_findings_quiet(mut out, r.findings)
+    }
+    out
+}
+
 pub fn format_scan_text(r: ScanReport) -> str {
     let elapsed_int = r.elapsed_ms.to_u64()
     let elapsed_frac = ((r.elapsed_ms - elapsed_int.to_f64()) * 100.0).to_u64()
     let frac_s = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
 
     let out = "bsynth scan | repo=${r.repo} | files=${r.files_scanned} (skipped=${r.files_skipped}) | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
-    out.push("baselined_count | ${r.baselined_count}\n")
+    out.push("baselined_count | ${r.baselined_count} (new=${r.new_hazards}, changed_function=${r.changed_function_hazards}, pre_existing=${r.pre_existing_hazards})\n")
     out.push("hazards     | total=${r.total_hazards} (showing ${r.shown_findings}; critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}) |")
     for c in r.counts_by_class {
         out.push(" ${c.hazard}=${c.count}")
     }
     out.push("\n")
     if r.files_skipped > 0 { out.push(skip_line(r.files_skipped, r.skipped_reasons, false)); out.push("\n") }
+    if r.invalid_suppressions_count > 0 {
+        out.push("WARNING: ${r.invalid_suppressions_count} invalid/expired bsynth-ok suppression(s):\n")
+        for inv in r.invalid_suppressions {
+            out.push("  - ${inv.file}:${inv.line} (${inv.hazard}): ${inv.problem}\n")
+        }
+    }
 
     if r.findings.is_empty() {
-        out.push("result      | CLEAN (0 crash/concurrency hazards detected)\n")
+        out.push("result      | PASS ${format_coverage_tag(r.coverage)} — CLEAN (0 crash/concurrency hazards detected)\n")
         return out
     }
 
-    out.push("result      | HAZARDS_FOUND\n\n")
+    out.push("result      | HAZARDS_FOUND ${format_coverage_tag(r.coverage)}\n\n")
     push_findings_text(mut out, r.findings)
     out
 }

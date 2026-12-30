@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bsynth" height="56">
 </picture>
 
-bsynth finds crash, race, SQLite durability, deploy-workflow, async UI / stale-response, and Bicep state-loss bugs in locks, handoffs, queues, infrastructure, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`/`.mts`/`.cts`/`.vue`/`.bicep`/`.github/workflows/*.yml`/`.go`/`.rs`/`.blood`) in sub-second time with SARIF 2.1.0 + shrunk proofs, checks PR diffs against a selected Git base, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
+bsynth finds crash, race, macOS/POSIX lock-file TOCTOU, SQLite durability, deploy-workflow, async UI / stale-response, and Bicep state-loss bugs in locks, handoffs, queues, infrastructure, and filesystem state paths — written in pure [Blood](https://blood-lang.org). It runs tens of thousands of deterministic chaos timelines from one seed, shrinks any failing run down to a minimal 2–5 step proof, scans multi-million-line polyglot repositories (`.py`/`.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`/`.mts`/`.cts`/`.vue`/`.bicep`/`.github/workflows/*.yml`/`.go`/`.rs`/`.blood`/`.sh` plus extensionless Python & shell shebang scripts like `config/bin/*`) in sub-second time with SARIF 2.1.0 + shrunk proofs + V01 `ScopeCoverage`, checks PR diffs from the Git root against a selected Git base, serves offline agent checks over stdio MCP (`bsynth mcp`) in `<1 ms`, and orchestrates multi-fix self-healing sweeps (`bsynth nightwatch --max-fixes N`) gated by 50,000 fresh chaos timelines.
 
 ## From failing run to proof
 
@@ -31,7 +31,7 @@ Worker 2's lease runs out, worker 0 takes the lock, and worker 2 writes anyway.
 
 ## Mega-OSS stress benchmark (`bsynth scan --prove --json`)
 
-Read-only parallel scanning (`PoolTasks`) across 10 hazard classes (`LEASE_WITHOUT_FENCING`, `NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `TOCTOU_CHECK_THEN_ACT`, `SQLITE_UNSAFE_TX`, `WORKFLOW_CONCURRENCY_RACE`, `VUE_ASYNC_RACE`, `STALE_ASYNC_RESPONSE`, `BICEP_STATE_HAZARD`) and 8 ecosystems (Python, TypeScript/JS/JSX, Vue SFC, GitHub Actions, Azure Bicep, Go, Rust, Blood) with shrunk `<= 4`-step `CrashFs`/`DetClock` proofs attached (plus GitHub Code Scanning `--sarif` 2.1.0 output):
+Read-only parallel scanning (`PoolTasks`) across 11 hazard classes (`LEASE_WITHOUT_FENCING`, `LOCK_FILE_RACE`, `NON_ATOMIC_STATE_WRITE`, `UNLOCKED_RMW`, `RENAME_WITHOUT_FSYNC`, `TOCTOU_CHECK_THEN_ACT`, `SQLITE_UNSAFE_TX`, `WORKFLOW_CONCURRENCY_RACE`, `VUE_ASYNC_RACE`, `STALE_ASYNC_RESPONSE`, `BICEP_STATE_HAZARD`) and 9 ecosystems (Python, TypeScript/JS/JSX, Vue SFC, GitHub Actions, Azure Bicep, Go, Rust, Blood, POSIX Shell + extensionless shebangs) with shrunk `<= 4`-step `CrashFs`/`DetClock` proofs attached (plus GitHub Code Scanning `--sarif` 2.1.0 output):
 
 | Repository | Prod Files | LOC Scanned | Wall Time | Peak RSS | Verified Findings |
 |---|---:|---:|---:|---:|---|
@@ -44,7 +44,7 @@ Read-only parallel scanning (`PoolTasks`) across 10 hazard classes (`LEASE_WITHO
 - **Offline stdio MCP (`bsynth mcp`):** zero-network JSON-RPC 2.0 server supporting both NDJSON and `Content-Length` framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `BSYNTH_OFF=1` fail-open kill switch, `-32700` malformed-JSON recovery, secret-file fencing, and 4 surgical tools (`bsynth_check_file` at **`0.35 ms`** live stdio p50, `bsynth_pr_check`, `bsynth_scan`, `bsynth_replay`).
 - **Overnight multi-fix `bsynth nightwatch --max-fixes N`:** clones each target into a disposable isolated worktree, dispatches a minimal proof packet (`gpt-6.3-astra (high)`), enforces a 3-part anti-BS proof gate + syntax check before emitting per-fix `fix-1/`, `fix-2/`, ... (`draft_pr.md` + `fix.patch`, never auto-pushed) plus morning `summary.md` and `summary.json` (`VERIFIED_PR_READY`, `REJECTED_FAKE_FIX`, `SKIPPED`).
 - **Verified live E2E (`VERIFIED_PR_READY`):** real Python `RENAME_WITHOUT_FSYNC` module hardened with `flush()` + `os.fsync(fd)` before `os.replace` + parent-dir `os.fsync`, passing **`50,000/50,000`** fresh chaos timelines in **413 ms** (`0` violations) and `37/37` real unit tests.
-- **Adversarial torture suite (`bsynth torture-check --all`):** **`19/19 PASS`** across 800k hardened chaos timelines, 8-ecosystem / 10-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, fixture/eval + ephemeral CI temp redirect noise filtering, audited triage, answers an agent can act on, web stale-async-response detection, branch selection, bounded skip output and committed versus working files, Git arguments and fingerprint matching.
+- **Adversarial torture suite (`bsynth torture-check --all`):** **`24/24 PASS`** across 800k hardened chaos timelines, 9-ecosystem / 11-class polyglot matrix, 6/6 adversarial fake fixes rejected, 20 MB binary + symlink-loop hostile repo, 500-call MCP hammer, SARIF escaping, exit-137 batch isolation, 500-legacy-file `pr-check`, 20/20 byte-identical parallel scans, real subprocess target cleanup, fixture/eval + ephemeral CI temp redirect noise filtering, audited triage, answers an agent can act on, web stale-async-response detection, branch selection, bounded skip output, committed versus working files, Git arguments, Git-root resolution & `--subdir-only`, repeatable `--files`, extensionless shebang sniffing, V01 `ScopeCoverage`, content-based baseline classification (`new` / `changed_function` / `pre_existing`), `--strict`, `severity` vs `confidence`, strict `# bsynth-ok` auditing, nested receiver parsing, concrete `evidence`, and `T1741` macOS/POSIX lock-file race detection.
 
 ## Build
 
@@ -59,22 +59,32 @@ blood build --release -o bsynth    # needs Blood 0.0.28
 ./bsynth hunt     --model sqlite-wal-buggy                            # explore 10k timelines; exits 1 on violation
 ./bsynth replay   --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # reproduce the shrunk proof deterministically
 ./bsynth brief    --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # emit agent-ready fix packet
-./bsynth pr-check                                                     # start here: only the files you changed
+./bsynth pr-check                                                     # start here: resolves Git root, checks changed + dirty files
+./bsynth pr-check --subdir-only                                       # opt-in: narrow to the current/requested subdirectory (sets partial coverage)
+./bsynth scan     --files backend/store.py --files config/bin/sync    # scan explicit paths (repeatable; sniffs Python/shell shebangs)
 ./bsynth scan     --repo /path/to/repo --prove --sarif                # read-only polyglot scan + shrunk proofs (SARIF 2.1.0)
-./bsynth pr-check --repo . --changed-lines-only --json               # opt-in hunk triage
-./bsynth pr-check --repo . --verbose                                 # complete skipped-file samples
+./bsynth pr-check --repo . --changed-lines-only --json                # opt-in hunk triage with V01 ScopeCoverage
+./bsynth pr-check --repo . --baseline .bsynth-baseline.json           # fail on new & changed_function; add --strict to fail on pre_existing too
+./bsynth pr-check --repo . --quiet --nonzero-only                     # crisp CI/agent output (silent on exit 0)
+./bsynth pr-check --repo . --verbose                                  # complete skipped-file samples
 ./bsynth pr-check --repo . --base main --committed-only --prove --sarif    # read committed files at HEAD (BSYNTH_OFF=1 bypasses)
 ./bsynth mcp                                                          # offline stdio JSON-RPC 2.0 MCP server (<1 ms check_file)
 ./bsynth target   --demo py-lock-buggy --runs 15 --fail-fast          # real subprocess chaos testing in TempDir
 ./bsynth nightwatch --repo /path/to/repo --max-fixes 3 --dry-run --out-dir /tmp/nw
-./bsynth torture-check --all                                          # run the 19 adversarial checks
+./bsynth torture-check --all                                          # run the 24 adversarial checks
 ```
 
 `--json` works across every subcommand except `mcp`. `bsynth COMMAND --help` lists the flags, an example and the exit codes. `scan` and `pr-check` use the current directory when `--repo` is missing.
 
 ## PR triage and audited exceptions
 
-**Version 1.6.0**
+**Version 1.7.0**
+
+### Git root, explicit `--files`, shebangs & V01 coverage
+
+When `scan` or `pr-check` runs inside a subdirectory of a Git repository (e.g. `web/`), `bsynth` resolves the true Git root by default so backend Python/Go/Rust/Blood files and extensionless scripts are never silently skipped. Pass `--subdir-only` to narrow intentionally to the requested subfolder (which records excluded files and `partial_reason` in coverage). Pass `--files <path,...>` (repeatable) to scan exact files. Extensionless scripts with `#!` shebangs (`#!/usr/bin/env python3`, `#!/usr/bin/python3`, `#!/bin/sh`, `#!/usr/bin/env bash`, etc., such as `config/bin/*`) are sniffed and scanned with the matching Python or Shell detector across `scan`, `pr-check`, and `bsynth mcp`.
+
+Every text report prints exact V01 coverage counts beside `PASS` / `ADVISORY` / `FAIL` (`(scanned=N, excluded=N, omitted=N[, partial=...])`), and `--json` emits canonical `bsafe.coverage.ScopeCoverage` (`coverage.{requested_scope, effective_scope, scanned, excluded, omitted, partial_reason}`) so a partial or zero-file scan never masquerades as a full-repo `PASS`. Use `--quiet` (`-q`) and `--nonzero-only` for crisp agent/CI output.
 
 ### Start with existing findings
 
@@ -83,13 +93,16 @@ Run the first command on the revision you accept, from the Git root. Review the 
 ```sh
 bsynth scan --repo . --write-baseline .bsynth-baseline.json
 bsynth pr-check --base main --fail-on high --baseline .bsynth-baseline.json
+bsynth pr-check --base main --baseline .bsynth-baseline.json --strict
 ```
 
-Both commands accept either baseline flag. `--write-baseline` replaces the file with the selected findings and keeps the normal exit status. Expect exit 1 when the initial scan finds hazards. A PR snapshot covers only the selected changes. Use a full scan to refresh a repository baseline.
+Both commands accept `--baseline`, `--write-baseline`, and `--strict`. `--write-baseline` stores a schema ID, sorted function-level SHA-256 `fingerprints`, and sorted content-based SHA-256 `content_fingerprints` (normalized file + function + hazard + line context — zero raw paths, names, line numbers, or source values). Matching separates **`new`**, **`changed_function`** (same function + hazard class, altered hazard expression), and **`pre_existing`** (exact normalized content match, resilient to unrelated line shifts). Default baseline mode fails on `new` and `changed_function` while reporting `pre_existing_hazards` / `baselined_count`; `--strict` fails on any finding including `pre_existing`. Missing or invalid baselines exit `2`.
 
-The file contains a schema ID and sorted SHA-256 fingerprints of the reported file path, function and hazard class. It stores no raw names, snippets, line numbers or source values. Each occurrence matches once, even when lines move. An extra occurrence in the same function still counts. Replacing a finding with another of the same identity and count is indistinguishable. Use the same scan root for consistent paths.
+### Severity, confidence, evidence & `T1741` lock-file races
 
-`--baseline` excludes matches before severity totals, proofs, display limits and exit decisions. Text and JSON report `baselined_count` separately from comment suppressions. Missing or invalid baselines exit 2. Keep the two flags separate.
+Every finding exposes both `severity` (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`) and `confidence` (`high`/`medium`/`low`), concrete `evidence` (`target_path`, `lock_path`, `temp_root`, `exception_path`), and an unlink/symlink-safe one-line `suggested_fix` (`O_CREAT|O_EXCL|O_NOFOLLOW`, atomic temp+rename, or `fstat`/`lstat` inode verification). `LOCK_FILE_RACE` (`T1741`) detects macOS/POSIX lock-file TOCTOU exclusive-create races (`if not os.path.exists(lock): open(lock, 'w')`, `O_CREAT` without `O_EXCL`) and `flock` + `unlink` races without inode verification.
+
+Strict suppression auditing validates `# bsynth-ok: <reason>` (and block-scoped `# bsynth-ok-start: <reason>` .. `# bsynth-ok-end`, `//` in C-family languages): reasons must be at least 8 characters, optional `expires:YYYY-MM-DD` / `until:YYYY-MM-DD` dates are checked against UTC today, `CRITICAL` findings can never be suppressed, and rejected/expired suppressions are reported cleanly in `invalid_suppressions`.
 
 ### File selection
 
