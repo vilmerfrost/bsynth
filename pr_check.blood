@@ -31,6 +31,7 @@ pub fn FailOnPolicy.label(p: FailOnPolicy) -> str {
 }
 
 pub struct PrCheckConfig {
+    pub baseline: BaselineOptions = BaselineOptions {},
     pub changed_lines_only: bool = false,
     pub repo_path: str,
     pub base_ref: str,
@@ -44,6 +45,8 @@ pub struct PrCheckConfig {
 
 @derive(std.Json, Eq)
 pub struct PrCheckReport {
+    pub baselined_count: u64 = 0,
+    pub warnings: Vec<str> = [],
     pub changed_lines_only: bool = false,
     pub suppressed_count: u64 = 0,
     pub suppressed: Vec<Suppression> = [],
@@ -89,21 +92,29 @@ priv struct GitReadResult {
     stderr: str,
 }
 
-priv fn run_git_readonly(repo_root: str, git_args: Vec<str>) -> GitReadResult
-    needs { std.sys.Process }
-{
+// Keep revision and config queries eligible for native Git shims.
+priv fn git_read_args(repo_root: str, git_args: Vec<str>) -> Vec<str> {
     let argv = Vec.with_capacity<str>(git_args.len() + 4u64)
-    argv.push("-c")
-    argv.push("core.quotepath=false")
+    let path_commands: Vec<str> = ["diff", "status", "ls-files"]
+    if !git_args.is_empty() && path_commands.contains(git_args[0]) {
+        argv.push("-c")
+        argv.push("core.quotepath=false")
+    }
     argv.push("-C")
     argv.push(repo_root.clone())
     for a in git_args {
         argv.push(a.clone())
     }
 
+    argv
+}
+
+priv fn run_git_readonly(repo_root: str, git_args: Vec<str>) -> GitReadResult
+    needs { std.sys.Process }
+{
     let cmd = std.sys.Command {
         program: "git",
-        args: argv,
+        args: git_read_args(repo_root, git_args),
         cwd: repo_root.clone(),
         env: .None,
         stdout: std.sys.Stream.Capture,
@@ -428,6 +439,7 @@ priv fn collect_pr_changed_files(
     base_ref: str,
     head_ref: str,
     include_dirty: bool,
+    mut warnings: Vec<str>,
 ) -> Vec<str>
     needs { std.sys.Process }
     fails { std.sys.IoError }
@@ -438,7 +450,7 @@ priv fn collect_pr_changed_files(
     let triple_range = "${base_ref}...${head_ref}"
     let diff_res = run_git_readonly(repo_root, [
         "diff",
-        "--name-only",
+        "--name-only", "-z",
         "--diff-filter=ACMR",
         triple_range,
     ])
@@ -449,7 +461,7 @@ priv fn collect_pr_changed_files(
         let double_range = "${base_ref}..${head_ref}"
         run_git_readonly(repo_root, [
             "diff",
-            "--name-only",
+            "--name-only", "-z",
             "--diff-filter=ACMR",
             double_range,
         ])
@@ -462,48 +474,41 @@ priv fn collect_pr_changed_files(
         }
     }
 
-    for line in effective_diff.stdout.lines() {
-        let rel = strip_surrounding_quotes(line)
-        if !rel.is_empty() && !files.contains(rel) {
-            files.push(rel)
-        }
+    let seen = Set.new<str>()
+    for rel in effective_diff.stdout.split("\0") {
+        if !rel.is_empty() && seen.insert(rel.clone()) { files.push(rel.clone()) }
     }
 
-    if include_dirty {
-        let st_res = run_git_readonly(repo_root, [
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ])
-        if !st_res.ok {
-            fail std.sys.IoError {
-                path: "git status --porcelain: ${st_res.stderr.trim()}",
-                kind: std.sys.IoKind.Other { code: 1i32 },
-            }
-        }
-        for line in st_res.stdout.lines() {
-            if line.len() < 4u64 {
-                continue
-            }
-            let x = line.byte(0u64)
-            let y = line.byte(1u64)
-            // Skip deleted ('D' = 68) or ignored ('!' = 33) entries.
-            if x == 68u8 || y == 68u8 || x == 33u8 {
-                continue
-            }
-            let payload = line[3..line.len()].trim()
-            let rel_raw = if find_substr(payload, " -> ") is .Some(arrow_pos) {
-                payload[(arrow_pos + 4u64)..payload.len()].clone()
-            } else {
-                payload
-            }
-            let rel = strip_surrounding_quotes(rel_raw)
-            if !rel.is_empty() && !files.contains(rel) {
-                files.push(rel)
-            }
+    let status = run_git_readonly(repo_root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    if !status.ok {
+        fail std.sys.IoError {
+            path: "git status --porcelain: ${status.stderr.trim()}",
+            kind: .Other { code: 1i32 },
         }
     }
+    if !include_dirty {
+        if !status.stdout.is_empty() {
+            warnings.push("Committed files only. Uncommitted changes were excluded. Use --include-dirty to check the working tree.")
+        }
+        return files
+    }
+    // Porcelain v1 -z names the destination first, then a separate source for renames/copies.
+    let partial = false
+    let skip_source = false
+    for entry in status.stdout.split("\0") {
+        if skip_source { skip_source = false; continue }
+        if entry.len() < 4 { continue }
+        let xy = entry[0..2]
+        skip_source = xy.contains("R") || xy.contains("C")
+        if xy != "??" && xy != "!!" && !xy.contains(" ") { partial = true }
+        if xy.byte(1) == 68 || xy == "D " || xy == "!!" { continue }
+        let rel = entry[3..entry.len()].clone()
+        if seen.insert(rel.clone()) { files.push(rel) }
+    }
 
+    if partial {
+        warnings.push("Some paths have staged and unstaged changes. Only working tree versions were checked.")
+    }
     files
 }
 
@@ -532,7 +537,7 @@ priv fn committed_source(root: str, oid: str, rel: str) -> Option<str> needs { s
     (try result.stdout.to_str()).ok()
 }
 
-/// Strictly read-only PR chaos guard: scans ONLY files added/modified between `<base>...<head>`
+/// PR chaos guard: scans ONLY files added/modified between `<base>...<head>`
 /// (plus dirty files when `include_dirty` is true) and optionally attaches shrunk 2-4 step proofs.
 /// Honors `BSYNTH_OFF=1` with an instant zero-I/O no-op bypass.
 pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
@@ -577,7 +582,8 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     }
     let resolved_base = choose_pr_base(root, cfg.base_ref, cfg.head_ref, cfg.include_dirty, .Some(oid.clone()))
     let changed = Vec.new<str>()
-    for file in collect_pr_changed_files(root, resolved_base, oid, cfg.include_dirty)? {
+    let warnings = Vec.new<str>()
+    for file in collect_pr_changed_files(root, resolved_base, oid, cfg.include_dirty, mut warnings)? {
         if file.starts_with(prefix) { changed.push(file.clone()) }
     }
     let scope_cfg = PrCheckConfig {
@@ -595,16 +601,17 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         .Some(pr_line_spans(root, scope_cfg)?)
     } else { .None }
     let scan_cfg = ScanConfig {
+        baseline: cfg.baseline.clone(),
         repo_path: root.clone(),
         prove: cfg.prove,
         max_findings: cfg.max_findings,
         include_tests: cfg.include_tests,
     }
     let scan_rep = if cfg.include_dirty {
-        scan_scoped_files(scan_cfg, changed, scope, load_gitignore(root), |rel| read_bounded_source(std.path.join(root, rel)))
+        scan_scoped_files(scan_cfg, changed, scope, load_gitignore(root), |rel| read_bounded_source(std.path.join(root, rel)))?
     } else {
         let rules = parse_ignore_rules(committed_source(root, oid, ".gitignore") ?? "")
-        scan_scoped_files(scan_cfg, changed, scope, rules, |rel| committed_source(root, oid, rel))
+        scan_scoped_files(scan_cfg, changed, scope, rules, |rel| committed_source(root, oid, rel))?
     }
 
     let failing = match cfg.fail_on {
@@ -629,6 +636,8 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         status,
         bypassed: false,
         changed_lines_only: cfg.changed_lines_only,
+        warnings,
+        baselined_count: scan_rep.baselined_count,
         suppressed_count: scan_rep.suppressed_count,
         suppressed: scan_rep.suppressed,
         repo: cfg.repo_path.clone(),
@@ -695,6 +704,8 @@ fn pr_check_text(r: PrCheckReport, verbose: bool) -> str {
         out.push(skip_line(r.files_skipped, r.skipped_reasons, verbose))
         out.push("\n")
     }
+    for warning in r.warnings { out.push("WARNING: $warning\n") }
+    out.push("baselined_count | ${r.baselined_count}\n")
     out.push("hazards         | total=${r.total_hazards} (critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}, fail_on=${r.fail_on})\n")
     out.push("result          | ${r.status}\n")
 

@@ -3,12 +3,14 @@ namespace bsynth
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BSYNTH_VERSION: str = "1.5.3"
+pub const BSYNTH_VERSION: str = "1.6.0"
 
 const COMMANDS: str = "scan pr-check hunt replay brief target nightwatch mcp models torture-check"
 
 const REPO_LINE: str = "--repo, -r DIR | repository or plain directory to check (default: current directory)"
 const FINDING_LINES: str = """
+--baseline FILE | exclude saved file/function/hazard occurrences and report baselined_count
+--write-baseline FILE | save all selected fingerprints before display limits, keeping normal exit codes
 --prove | add a replay command per finding and one JSON trace per hazard class
 --max-findings N | most findings to print, 0 for all (default 50; the totals always count all)
 --include-tests | also check tests, docs, examples and scripts
@@ -30,8 +32,9 @@ ${FINDING_LINES.trim()}
 --repo, -r DIR | Git repository, or a directory in it to check only that part (default: current directory)
 --base REF | override auto-detection (different upstream, gh-merge-base, closer origin or integration branch, then origin/HEAD, main or master)
 --verbose | show all saved skipped-file samples in text (default: counts and up to two short paths per reason)
---head REF | read committed files from this branch or commit (default HEAD)
---include-dirty | read the working tree instead, including uncommitted and untracked files
+--head REF | compare this tip (default HEAD). Other refs use committed files by default
+--include-dirty | include staged, unstaged and untracked files (default for HEAD)
+--committed-only | read committed blobs and ignore rules, warning about omitted dirty work
 --changed-lines-only | only findings on added or changed lines, not in the whole changed file
 --fail-on LEVEL | critical|high|medium|low|none: lowest severity that exits 1 (default high)
 ${FINDING_LINES.trim()}
@@ -78,7 +81,7 @@ $REPO_LINE
 """
         "models" => "--json | JSON list\n"
         "torture-check" => """
---all | all 16 checks (default)
+--all | all 19 checks (default)
 --only NAME | checks whose name contains NAME
 --fixed-runs N | timelines per hardened model in check 1 (default 100000)
 --json | JSON report
@@ -90,8 +93,8 @@ $REPO_LINE
 /// (use instead of, example)
 fn command_intro(sub: str) -> (str, str) {
     match sub {
-        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Prints file, line, reason and a one-line fix. Reports skipped paths by reason. Changes nothing.", "bsynth scan --repo ."),
-        "pr-check" => ("Use this instead of `scan` before a commit or merge: it checks only the files that changed. Changes nothing.", "bsynth pr-check --base main --include-dirty"),
+        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Prints file, line, reason and a one-line fix. Reports skipped paths by reason. Writes only with --write-baseline.", "bsynth scan --repo ."),
+        "pr-check" => ("Use this instead of `scan` before a commit or merge: it checks only the files that changed. Includes working files by default.", "bsynth pr-check --base main"),
         "hunt" => ("Use this instead of running a flaky concurrency test in a loop. Tries thousands of timelines on a built-in model.", "bsynth hunt --model lock-lease-buggy --runs 1000"),
         "replay" => ("Runs one failing seed again, step by step, always with the same result.", "bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
         "brief" => ("Prints a failing seed as a task for a coding agent.", "bsynth brief --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
@@ -122,9 +125,12 @@ Off switch: BSYNTH_OFF=1 makes pr-check, nightwatch and the MCP tools answer BYP
 
 fn usage_text() -> str {
     """
-bsynth — use this instead of reading code for lock, crash and race bugs by eye. Offline, changes nothing.
+bsynth — use this instead of reading code for lock, crash and race bugs by eye. Offline, read-only by default.
 
-  bsynth pr-check --include-dirty        only the files you changed, before a commit
+  bsynth pr-check                        committed and working changes, including untracked files
+  bsynth pr-check --committed-only       check just the committed diff
+  bsynth scan --write-baseline old.json  save current fingerprints without source values
+  bsynth pr-check --baseline old.json    gate new findings and report baselined_count
   bsynth scan --repo .                   the whole repository
   bsynth scan --repo . --prove           the same, with the shortest failing timeline per hazard class
 
@@ -313,6 +319,12 @@ fn parse_args(args: Vec<str>) -> Result<Args, str> {
         }
         out.flags.push((name, value))
     }
+    if has_flag(out, "--baseline") && has_flag(out, "--write-baseline") {
+        return .Err("$sub: use --baseline or --write-baseline, not both")
+    }
+    if has_flag(out, "--include-dirty") && has_flag(out, "--committed-only") {
+        return .Err("pr-check: use --include-dirty or --committed-only, not both")
+    }
     .Ok(out)
 }
 
@@ -361,6 +373,10 @@ priv fn refused(args: Vec<str>, want: str) -> bool {
 
 test "unknown, repeated and incomplete flags are named" {
     assert refused(["scna"], "unknown command 'scna'. Did you mean scan?")
+    assert refused(["scan", "--baseline"], "missing value for --baseline")
+    assert refused(["scan", "--baseline", "a", "--baseline", "b"], "--baseline given more than once")
+    assert refused(["pr-check", "--baseline", "a", "--write-baseline", "b"], "use --baseline or --write-baseline")
+    assert refused(["pr-check", "--include-dirty", "--committed-only"], "use --include-dirty or --committed-only")
     assert refused(["scan", "--bogus"], "unknown flag '--bogus'")
     assert refused(["scan", "--max-finding", "3"], "Did you mean --max-findings?")
     assert refused(["scan", "--repo", "a", "-r", "b"], "-r given more than once")

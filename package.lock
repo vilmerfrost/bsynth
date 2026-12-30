@@ -3,9 +3,9 @@ Lock {
     LockedDep {
       name: "btelemetry"
       url: "https://github.com/vilmerfrost/btelemetry.git"
-      version: "0.1.0"
-      commit: "eadbecc12be38da4d1345de07addf2e2ac8194b0"
-      hash: "blake3:5df061bf00a73b18fa103480f5fa588d71dc8ff92755dec900181ebfd92446e6"
+      version: "0.2.0"
+      commit: "ad4e056526c23d89d77528fbc64b3ecd3861dc85"
+      hash: "blake3:9022d96ada220e4405ae14e95d9109ef26a84186173f3b484b9279ee3513284c"
       caps: [.Clock, .Env, .Fs]
       allow_ffi: true
     }

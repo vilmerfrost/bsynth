@@ -1,14 +1,18 @@
 # bsynth Status
 
-- **Version:** `1.5.3`
-- **Toolchain:** Blood `0.0.26`
-- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. Suite 14 checks skip reasons, severities, one-line fixes and named errors. Suite 15 covers stale async responses and base selection. Suite 16 checks a feature without an upstream, 20 unrelated commits, an explicit `--base` and compact versus `--verbose` skip samples. Suite 17 covers file and ref selection, scanner syntax, MCP batches, skip accounting and proof traces. The torture gate is `17/17`.
+- **Version:** `1.6.0`
+- **Toolchain:** Blood `0.0.28`
+- **Status** — `pr-check` retains whole-file coverage by default and supports `--changed-lines-only`. Suite 12 checks this mode and audited exceptions, including mandatory CRITICAL findings. Suite 13 checks `--repo` subdirectories and that a suppressed write hides no second one. Suite 14 checks skip reasons, severities, one-line fixes and named errors. Suite 15 covers stale async responses and base selection. Suite 16 checks a feature without an upstream, 20 unrelated commits, an explicit `--base` and compact versus `--verbose` skip samples. Suite 17 covers file and ref selection, scanner syntax, MCP batches, skip accounting and proof traces. Suite 18 checks dirty files, warnings and Git arguments. Suite 19 checks baseline matching and new hazards. The torture gate is `19/19`.
 
-### 1.5.3
+### 1.6.0
+
+Built with Blood `0.0.28` and `btelemetry` `0.2.0` for bloodtools `0.6.8`.
+
+For a repository baseline, run `bsynth scan --repo . --write-baseline .bsynth-baseline.json` at the Git root. Both `scan` and `pr-check` accept `--baseline FILE` or `--write-baseline FILE`. Save one sorted SHA-256 digest per file, function and hazard class occurrence. Never save source values or line numbers. Match after audited exceptions and before display limits. Report `baselined_count` separately. A new occurrence still counts toward the exit status. Only `diff`, `status` and `ls-files` get `-c core.quotepath=false`.
 
 `scan --repo PATH` accepts a file or directory. Each pruned directory counts once. JSON groups skipped paths by reason in `skipped_reasons`. The scanner handles Node module extensions (`.mjs`, `.cjs`, `.mts`, `.cts`). It checks bare `writeFile` and `rename` calls and skips method declarations and TypeScript signatures. A flush covers earlier writes to the same open handle, including handles declared with a TypeScript type such as `fh: FileHandle` or `fd: number`.
 
-CLI `pr-check` reads blobs and ignore rules at the resolved head commit. Use `--include-dirty` for working files. MCP `bsynth_pr_check` defaults to `include_dirty: true` and `changed_lines_only: false`. Set `include_dirty: false` to check a committed ref.
+CLI `pr-check` combines the committed diff with staged, unstaged and untracked paths by default at `HEAD`. It reads each working file once. `--include-dirty` makes this explicit. `--committed-only` and other `--head` refs use committed blobs and ignore rules. Text and JSON `warnings` flag excluded dirty work, even when zero files were scanned. A partially staged file gets a warning because the working copy can differ from the index. MCP `bsynth_pr_check` defaults to `include_dirty: true` and `changed_lines_only: false`. Set `include_dirty: false` to check a committed ref.
 
 MCP `bsynth_check_file` takes `path` for one report or `paths` for an ordered `reports` array. The findings limit applies per file. An empty array returns no reports. JSON and MCP include `proof.trace` on the first finding of each class and keep `proof.replay_command` on every proven finding. Nightwatch and MCP apply the same audited exceptions as the CLI.
 

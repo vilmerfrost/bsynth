@@ -181,6 +181,7 @@ pub struct Suppression {
 
 @derive(std.Json, Eq)
 pub struct ScanReport {
+    pub baselined_count: u64 = 0,
     pub suppressed_count: u64 = 0,
     pub suppressed: Vec<Suppression> = [],
     pub schema_version: str,
@@ -204,6 +205,7 @@ pub struct ScanReport {
 }
 
 pub struct ScanConfig {
+    pub baseline: BaselineOptions = BaselineOptions {},
     pub repo_path: str,
     pub prove: bool,
     pub max_findings: u64,
@@ -4171,7 +4173,7 @@ priv fn path_basename(rel: str) -> str {
 }
 
 priv fn normalize_rel_path(raw: str) -> str {
-    let s = raw.trim()
+    let s = raw.clone()
     while s.starts_with("./") {
         s = s[2..s.len()].clone()
     }
@@ -4183,6 +4185,8 @@ priv fn pragma_suppresses(rf: RawFinding) -> bool {
 }
 
 priv fn finalize_scan_report(
+    baseline: BaselineOptions,
+    scope: Option<Vec<ChangedSpan>>,
     repo_path: str,
     prove: bool,
     include_tests: bool,
@@ -4192,23 +4196,11 @@ priv fn finalize_scan_report(
     lines_scanned: u64,
     mut raw_findings: Vec<RawFinding>,
     elapsed_ms: f64,
-) -> ScanReport {
-    // Audit before counting and capping, even when --max-findings hides other rows.
+) -> ScanReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Audit and match every occurrence before counting, proving or limiting output.
     let suppressed = Vec.new<Suppression>()
-    let kept = Vec.new<RawFinding>()
     raw_findings.sort_by(|a, b| compare_raw_findings(a, b))
-    for rf in raw_findings {
-        let severity = raw_finding_severity(rf)
-        if pragma_suppresses(rf) {
-            suppressed.push(Suppression {
-                file: rf.file.clone(), line: rf.line, hazard: rf.kind.code(),
-                severity, reason: rf.reason.clone(),
-            })
-        } else {
-            kept.push(rf.clone())
-        }
-    }
-    raw_findings = kept
+    let baselined_count = apply_baseline(baseline, scope, mut raw_findings, mut suppressed)?
     // Count totals across every class before applying --max-findings cap.
     let c_non_atomic: u64 = 0u64
     let c_rmw: u64 = 0u64
@@ -4363,6 +4355,7 @@ priv fn finalize_scan_report(
     ]
 
     ScanReport {
+        baselined_count,
         suppressed_count: suppressed.len(),
         suppressed,
         schema_version: "bsynth.scan.v1",
@@ -4384,14 +4377,14 @@ priv fn finalize_scan_report(
     }
 }
 
-/// Strictly read-only scan restricted to an explicit list of repo-relative paths.
+/// Scan restricted to an explicit list of repo-relative paths.
 /// Used by `bsynth pr-check` (diff-only gating) and `bsynth nightwatch` (post-fix verification).
 pub fn scan_selected_files(
     cfg: ScanConfig,
     rel_files: Vec<str>,
 ) -> ScanReport needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let root = std.sys.Fs.resolve(cfg.repo_path)?
-    scan_scoped_files(cfg, rel_files, .None, load_gitignore(root), |rel| read_bounded_source(std.path.join(root, rel)))
+    scan_scoped_files(cfg, rel_files, .None, load_gitignore(root), |rel| read_bounded_source(std.path.join(root, rel)))?
 }
 
 priv fn scan_scoped_files(
@@ -4400,7 +4393,7 @@ priv fn scan_scoped_files(
     scope: Option<Vec<ChangedSpan>>,
     rules: Vec<IgnoreRule>,
     read_source: str -> Option<str>,
-) -> ScanReport needs { std.sys.Clock } {
+) -> ScanReport needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
 
     let seen = Vec.new<str>()
@@ -4439,9 +4432,6 @@ priv fn scan_scoped_files(
         analyze_source_file(rel, lang, text, mut rows)
         annotate_pragmas(text, lang, mut rows)
         for row in rows {
-            if scope is .Some(spans) {
-                if !in_changed_lines(spans, rel, row.line) { continue }
-            }
             raw_findings.push(row.clone())
         }
     }
@@ -4450,6 +4440,7 @@ priv fn scan_scoped_files(
     for s in skips { files_skipped += s.count }
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
     let report = finalize_scan_report(
+        cfg.baseline, scope,
         cfg.repo_path,
         cfg.prove,
         cfg.include_tests,
@@ -4459,7 +4450,7 @@ priv fn scan_scoped_files(
         lines_scanned,
         mut raw_findings,
         elapsed_ms,
-    )
+    )?
     report.skipped_reasons = skips
     report
 }
@@ -4473,6 +4464,12 @@ pub fn scan_single_file(
 ) -> ScanReport
     needs { std.sys.Clock, std.sys.Fs }
     fails { std.sys.IoError }
+{
+    scan_file_with_baseline(file_path, prove, max_findings, BaselineOptions {})?
+}
+
+priv fn scan_file_with_baseline(file_path: str, prove: bool, max_findings: u64, baseline: BaselineOptions) -> ScanReport
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError }
 {
     let timer = std.time.Timer.start()
     let resolved = std.sys.Fs.resolve(file_path)?
@@ -4527,6 +4524,7 @@ pub fn scan_single_file(
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
     let report = finalize_scan_report(
+        baseline, .None,
         file_path,
         prove,
         true,
@@ -4536,7 +4534,7 @@ pub fn scan_single_file(
         lines_scanned,
         mut raw_findings,
         elapsed_ms,
-    )
+    )?
     report.skipped_reasons = skips
     report
 }
@@ -5126,8 +5124,8 @@ priv fn scan_files_parallel(root: str, rel_files: Vec<str>) -> WorkerScanChunk
     }
 }
 
-/// Walk a directory or scan one explicitly requested file, strictly read-only,
-/// and optionally attach shrunk `<= 4`-step `CrashFs` + `DetClock` proofs (`cfg.prove`).
+/// Walk a directory or scan one file. Only an explicit baseline output writes to disk.
+/// Optionally attach shrunk `<= 4`-step `CrashFs` + `DetClock` proofs (`cfg.prove`).
 pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError }
@@ -5135,7 +5133,7 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     let timer = std.time.Timer.start()
     let root = std.sys.Fs.resolve(cfg.repo_path)?
     if std.sys.Fs.stat(root)?.kind == .File {
-        return scan_single_file(cfg.repo_path, cfg.prove, cfg.max_findings)?
+        return scan_file_with_baseline(cfg.repo_path, cfg.prove, cfg.max_findings, cfg.baseline)?
     }
     let rules = load_gitignore(root)
 
@@ -5156,6 +5154,7 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     let raw_findings = chunk.findings
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
     let report = finalize_scan_report(
+        cfg.baseline, .None,
         cfg.repo_path,
         cfg.prove,
         cfg.include_tests,
@@ -5165,7 +5164,7 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
         chunk.lines_scanned,
         mut raw_findings,
         elapsed_ms,
-    )
+    )?
     report.skipped_reasons = skips
     report
 }
@@ -5213,6 +5212,7 @@ pub fn format_scan_text(r: ScanReport) -> str {
     let frac_s = if elapsed_frac < 10u64 { "0${elapsed_frac}" } else { "${elapsed_frac}" }
 
     let out = "bsynth scan | repo=${r.repo} | files=${r.files_scanned} (skipped=${r.files_skipped}) | lines=${r.lines_scanned} | elapsed=${elapsed_int}.${frac_s} ms\n"
+    out.push("baselined_count | ${r.baselined_count}\n")
     out.push("hazards     | total=${r.total_hazards} (showing ${r.shown_findings}; critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}) |")
     for c in r.counts_by_class {
         out.push(" ${c.hazard}=${c.count}")

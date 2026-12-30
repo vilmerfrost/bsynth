@@ -1,0 +1,101 @@
+namespace bsynth
+
+pub struct BaselineOptions {
+    pub read_path: str = "",
+    pub write_path: str = "",
+}
+
+priv fn baseline_options(args: Args) -> BaselineOptions {
+    BaselineOptions {
+        read_path: flag_value(args, "--baseline", ""),
+        write_path: flag_value(args, "--write-baseline", ""),
+    }
+}
+
+// One digest per occurrence. Sorting preserves duplicates and keeps the file independent
+// of scan order. Neither source values nor raw paths or identifiers leave the scanner.
+@derive(std.Json)
+priv struct BaselineFile {
+    schema: str,
+    fingerprints: Vec<str>,
+}
+
+priv const BASELINE_SCHEMA: str = "bsynth.baseline.v1"
+
+priv fn fingerprint(row: RawFinding) -> str {
+    let parts: Vec<str> = [normalize_rel_path(row.file), row.function.clone(), row.kind.code()]
+    let identity = std.json.encode(parts)
+    std.enc.hex_32(std.crypto.sha256(identity))
+}
+
+priv fn read_baseline(path: str) -> Map<str, u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let counts = Map.new<str, u64>()
+    let invalid = std.sys.IoError { path: "--baseline: invalid or unreadable file $path", kind: .Other { code: 1i32 } }
+    let raw = std.sys.Fs.read_text(path) ?? { fail invalid }
+    let saved = std.json.decode<BaselineFile>(raw) ?? { fail invalid }
+    if saved.schema != BASELINE_SCHEMA { fail invalid }
+    for key in saved.fingerprints {
+        if key.len() != 64 || !std.enc.is_lower_hex(key) { fail invalid }
+        let count = counts.lookup(key) ?? 0
+        counts.insert(key.clone(), count + 1)
+    }
+    counts
+}
+
+priv fn consume_baseline(mut counts: Map<str, u64>, row: RawFinding) -> bool {
+    if counts.is_empty() { return false }
+    let key = fingerprint(row)
+    let count = counts.lookup(key) ?? 0
+    if count == 0 { return false }
+    counts.insert(key, count - 1)
+    true
+}
+
+priv fn apply_baseline(options: BaselineOptions, scope: Option<Vec<ChangedSpan>>,
+    mut rows: Vec<RawFinding>, mut suppressed: Vec<Suppression>) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let counts = Map.new<str, u64>()
+    if !options.read_path.is_empty() {
+        counts = read_baseline(options.read_path)?
+        // Reserve existing occurrences outside hunks before matching changed lines.
+        // Otherwise adding the same hazard to a function can spend an old allowance twice.
+        if scope is .Some(spans) {
+            for row in rows {
+                if !pragma_suppresses(row) && !in_changed_lines(spans, row.file, row.line) {
+                    let _ = consume_baseline(mut counts, row)
+                }
+            }
+        }
+    }
+    let saved = Vec.new<str>()
+    let kept = Vec.new<RawFinding>()
+    let matched = 0u64
+    for row in rows {
+        if scope is .Some(spans) {
+            if !in_changed_lines(spans, row.file, row.line) { continue }
+        }
+        if pragma_suppresses(row) {
+            suppressed.push(Suppression {
+                file: row.file.clone(), line: row.line, hazard: row.kind.code(),
+                severity: raw_finding_severity(row), reason: row.reason.clone(),
+            })
+        } else if consume_baseline(mut counts, row) {
+            matched += 1
+        } else {
+            if !options.write_path.is_empty() { saved.push(fingerprint(row)) }
+            kept.push(row.clone())
+        }
+    }
+    if !options.write_path.is_empty() {
+        saved.sort()
+        let data = std.json.encode_pretty(BaselineFile { schema: BASELINE_SCHEMA.clone(), fingerprints: saved })
+        try {
+            std.sys.write_text(options.write_path, "$data\n")?
+        } catch {
+            std.sys.IoError { kind, .. } => fail std.sys.IoError { path: "--write-baseline: ${options.write_path}", kind },
+        }
+    }
+    rows = kept
+    matched
+}

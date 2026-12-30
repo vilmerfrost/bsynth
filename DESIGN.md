@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automatically in pure Blood `0.0.26+`** by exploring 10,000–100,000+ deterministic adversarial schedules (virtual clock jumps, partial-write crashes, concurrent lock claims, handoff races, duplicate queue deliveries), **shrinking any broken invariant to a minimal 3–5 step deterministic reproducer + replay seed**, and packaging a ready-to-fix agent brief (for `gpt-6.3-astra` overnight PR synthesis).
+Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automatically in pure Blood `0.0.28+`** by exploring 10,000–100,000+ deterministic adversarial schedules (virtual clock jumps, partial-write crashes, concurrent lock claims, handoff races, duplicate queue deliveries), **shrinking any broken invariant to a minimal 3–5 step deterministic reproducer + replay seed**, and packaging a ready-to-fix agent brief (for `gpt-6.3-astra` overnight PR synthesis).
 
 ---
 

@@ -1,0 +1,145 @@
+namespace bsynth
+
+// Use the same flag parser and command handlers as the binary, including exit policy.
+priv fn gate_output(argv: Vec<str>, expected: u8) -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let args = parse_args(argv)?
+    provide { std.sys.Stdio.Capture } {
+        let rc = if args.sub == "scan" { cmd_scan(args) } else { cmd_pr_check(args) }
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if rc != expected {
+            let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+            return .Err("${args.sub}: expected exit $expected, got $rc. $err $out")
+        }
+        .Ok(out)
+    }
+}
+
+priv fn gate_report(argv: Vec<str>, expected: u8) -> Result<PrCheckReport, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let out = gate_output(argv, expected)?
+    let report = std.json.decode<PrCheckReport>(out) ?? { return .Err("invalid pr-check JSON: $out") }
+    .Ok(report)
+}
+
+priv fn torture_18_dirty_pr() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    for verb in ["rev-parse", "merge-base", "symbolic-ref", "config", "show-ref", "for-each-ref", "rev-list"] {
+        if git_read_args(".", [verb.clone()]) != ["-C", ".", verb.clone()] { return .Err("extra Git options on $verb") }
+    }
+    for verb in ["diff", "status", "ls-files"] {
+        if git_read_args(".", [verb.clone()]) != ["-c", "core.quotepath=false", "-C", ".", verb.clone()] {
+            return .Err("missing pathname settings on $verb")
+        }
+    }
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-dirty-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        let path = dir.join("tracked.py")?
+        std.sys.write_text(path, "x = 0\n")?
+        let _ = tt_commit_all(repo, "clean")?
+        let hazard = "def save(state_path, d):\n    state_path.write_text(d)\n"
+        std.sys.write_text(path, hazard)?
+        let args: Vec<str> = ["pr-check", "--repo", repo.clone(), "--base", "main", "--json"]
+        let dirty = gate_report(args, 1)?
+        if !dirty.include_dirty || dirty.high_hazards != 1 || dirty.files_scanned != 1 { return .Err("unstaged edit missed") }
+        let committed = gate_report(["pr-check", "--repo", repo.clone(), "--base", "main", "--committed-only", "--json"], 0)?
+        let text = gate_output(["pr-check", "--repo", repo.clone(), "--base", "main", "--committed-only"], 0)?
+        if committed.files_scanned != 0 || committed.warnings.is_empty() || !text.contains("WARNING:") {
+            return .Err("silent committed-only pass")
+        }
+        let _ = tt_git(repo, ["add", "tracked.py"])?
+        std.sys.write_text(path, "x = 0\n")?
+        let partial = gate_report(args, 0)?
+        if partial.warnings.is_empty() { return .Err("staged and working versions differed silently") }
+        std.sys.write_text(path, hazard)?
+        std.sys.write_text(dir.join("new -> café.py")?, hazard)?
+        let both = gate_report(args, 1)?
+        if both.files_scanned != 2 || both.high_hazards != 2 { return .Err("staged or untracked file missed") }
+        let _ = tt_git(repo, ["checkout", "-qb", "feature"])?
+        let _ = tt_git(repo, ["commit", "-qm", "tracked hazard"])?
+        std.sys.write_text(path, "# edited twice\n$hazard")?
+        let mixed = gate_report(args, 1)?
+        if mixed.files_scanned != 2 || mixed.high_hazards != 2 || mixed.changed_files_total != 2 {
+            return .Err("committed and dirty paths were not combined once")
+        }
+        .Ok("Git arguments, unstaged, staged and untracked hazards, committed-only warnings and overlapping paths")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}"),
+    }
+}
+
+priv fn torture_19_baseline() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-baseline-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        let path = dir.join("state.py")?
+        let saved = dir.join(".bsynth-baseline.json")?
+        let write = "    state_path.write_text('fixture value')\n"
+        let source = "def save(state_path):\n$write$write"
+        std.sys.write_text(path, source)?
+        let _ = tt_commit_all(repo, "existing hazards")?
+        let _ = gate_output(["scan", "--repo", repo.clone(), "--max-findings", "1", "--write-baseline", saved.clone()], 1)?
+        let raw = std.sys.Fs.read_text(saved)?
+        let snapshot = std.json.decode<BaselineFile>(raw)?
+        if snapshot.fingerprints.len() != 2 || snapshot.fingerprints[0] != snapshot.fingerprints[1]
+            || raw.contains("state.py") || raw.contains("save") || raw.contains("fixture value") || raw.contains("line\"") {
+            return .Err("baseline contains source data or lost a duplicate beyond the cap")
+        }
+        let shifted = "# header\n$source"
+        std.sys.write_text(path, shifted)?
+        let scan_args: Vec<str> = ["scan", "--repo", repo.clone(), "--baseline", saved.clone(), "--json"]
+        let clean = std.json.decode<ScanReport>(gate_output(scan_args, 0)?)?
+        if clean.baselined_count != 2 || clean.total_hazards != 0 || !format_scan_text(clean).contains("baselined_count") {
+            return .Err("line shifts invalidated known findings")
+        }
+        let args: Vec<str> = ["pr-check", "--repo", repo.clone(), "--base", "HEAD", "--baseline", saved.clone(), "--fail-on", "high", "--json"]
+        let known = gate_report(args, 0)?
+        if known.baselined_count != 2 || known.status != "PASS" || !format_pr_check_text(known).contains("baselined_count") {
+            return .Err("scan baseline did not transfer to pr-check")
+        }
+        std.sys.write_text(path, "$shifted$write")?
+        let extra = gate_report(args, 1)?
+        if extra.baselined_count != 2 || extra.high_hazards != 1 || extra.findings.len() != 1 || extra.shown_findings != 1 {
+            return .Err("extra write in the same function escaped the gate")
+        }
+        let _ = gate_output(scan_args, 1)?
+        let _ = gate_output(["pr-check", "--repo", repo.clone(), "--base", "HEAD", "--changed-lines-only", "--baseline", saved.clone()], 1)?
+        std.sys.write_text(path, shifted.replace("save(", "publish("))?
+        if gate_report(args, 1)?.baselined_count != 0 { return .Err("renamed function inherited a baseline") }
+        let _ = gate_output(["pr-check", "--repo", repo.clone(), "--base", "HEAD", "--write-baseline", saved.clone()], 1)?
+        let _ = gate_output(scan_args, 0)?
+        std.sys.write_text(saved, "{}")?
+        let _ = gate_output(args, 2)?
+        let _ = gate_output(scan_args, 2)?
+        .Ok("Digest-only snapshots, duplicate counts, shifted lines, changed hunks, new functions and invalid input")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}"),
+        std.json.Bad { .. } | std.Malformed { .. } => .Err("invalid snapshot or report"),
+    }
+}
+
+test "torture_18_dirty_pr_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = torture_18_dirty_pr()
+        if result is .Err(why) { dbg(why.clone()) }
+        assert result is .Ok(_)
+    }
+}
+
+test "torture_19_baseline_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = torture_19_baseline()
+        if result is .Err(why) { dbg(why.clone()) }
+        assert result is .Ok(_)
+    }
+}

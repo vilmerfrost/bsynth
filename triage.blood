@@ -87,12 +87,13 @@ priv fn pr_line_spans(root: str, cfg: PrCheckConfig) -> Vec<ChangedSpan>
     }
     let spans = parse_spans(patch.stdout)
     if cfg.include_dirty {
-        let extra = run_git_readonly(root, ["ls-files", "--others", "--exclude-standard"])
+        let extra = run_git_readonly(root, ["ls-files", "-z", "--others", "--exclude-standard"])
         if !extra.ok {
             fail std.sys.IoError { path: extra.stderr, kind: .Other { code: 1i32 } }
         }
-        for path in extra.stdout.lines() {
-            spans.push(ChangedSpan { file: strip_surrounding_quotes(path), first: 1, count: std.u64.MAX })
+        for path in extra.stdout.split("\0") {
+            if path.is_empty() { continue }
+            spans.push(ChangedSpan { file: path.clone(), first: 1, count: std.u64.MAX })
         }
     }
     spans
