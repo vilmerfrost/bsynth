@@ -151,6 +151,8 @@ Commands (`bsynth COMMAND --help` lists flags, an example and exit codes):
   models         list the built-in models
   torture-check  bsynth's own proofs
 
+Scope (--repo): omitted, '.', '$$PWD', or an external absolute workspace path resolves Git root (unless --subdir-only), while an explicit subdirectory inside the repo (e.g. --repo src) stays scoped to that subdirectory.
+
 ${HELP_SEVERITY.trim_start()}
 
 ${HELP_EXIT.trim_start()}
