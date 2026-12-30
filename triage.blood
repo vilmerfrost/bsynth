@@ -29,36 +29,81 @@ priv fn count_chars_at_least(s: str, min_chars: u64) -> bool {
     false
 }
 
-/// Checks optional `expires:YYYY-MM-DD` / `expires=YYYY-MM-DD` / `until:YYYY-MM-DD` / `until=YYYY-MM-DD`
-/// tag in a suppression reason. Returns `.Some(error_msg)` if malformed or expired.
-priv fn check_suppression_expiry(reason: str, today: Option<std.time.Date>) -> Option<str> {
+/// Validates optional `expires:YYYY-MM-DD` / `expires=YYYY-MM-DD` / `until:YYYY-MM-DD` / `until=YYYY-MM-DD`
+/// tags across the entire reason string, rejecting malformed, expired, or duplicate/conflicting tags,
+/// and returns the remaining justification text with all expiry tokens stripped.
+priv fn validate_and_strip_expiry_tags(reason: str, today: Option<std.time.Date>) -> Result<str, str> {
     let low = to_ascii_lower(reason)
-    for tag in ["expires:", "expires=", "until:", "until="] {
-        if find_substr(low, tag) is .Some(pos) {
-            let start = pos + tag.len()
-            let end = start
-            while end < reason.len() {
-                let b = reason.byte(end)
-                if b == 32u8 || b == 9u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 93u8 { break }
-                end = end + 1u64
+    let n = reason.len()
+    let cleaned = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let tag_count: u64 = 0u64
+
+    while i < n {
+        let matched_len: u64 = 0u64
+        let b0 = low.byte(i)
+        let left_ok = i == 0u64 || !is_ident_byte(low.byte(i - 1u64))
+        if left_ok && (b0 == 101u8 || b0 == 117u8) {
+            let tail = low[i..n]
+            if tail.starts_with("expires:") || tail.starts_with("expires=") {
+                matched_len = 8u64
+            } else if tail.starts_with("until:") || tail.starts_with("until=") {
+                matched_len = 6u64
             }
-            let raw_date = reason[start..end].trim()
+        }
+        if matched_len > 0u64 {
+            let val_start = i + matched_len
+            let val_end = val_start
+            while val_end < n {
+                let b = reason.byte(val_end)
+                if b == 32u8 || b == 9u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 93u8 { break }
+                val_end = val_end + 1u64
+            }
+            let raw_date = reason[val_start..val_end].trim()
             let parsed: Option<std.time.Date> = try {
                 .Some(std.time.parse_date(raw_date)?)
             } catch {
                 std.Malformed { .. } => .None,
             }
             let .Some(exp) = parsed else {
-                return .Some("invalid suppression expiry date '${raw_date}' (expected YYYY-MM-DD)")
+                return .Err("invalid suppression expiry date '${raw_date}' (expected YYYY-MM-DD)")
+            }
+            tag_count = tag_count + 1u64
+            if tag_count > 1u64 {
+                return .Err("duplicate or conflicting suppression expiry tags are not allowed")
             }
             if today is .Some(now) {
                 if exp < now {
-                    return .Some("suppression expired on ${raw_date}")
+                    return .Err("suppression expired on ${raw_date}")
                 }
             }
+            cleaned.push_byte(32u8)
+            i = val_end
+            continue
         }
+        cleaned.push_byte(reason.byte(i))
+        i = i + 1u64
     }
-    .None
+
+    let raw_clean = try {
+        cleaned.to_str()?
+    } catch {
+        std.Malformed { .. } => { return .Err("invalid UTF-8 in suppression reason") },
+    }
+    // Strip empty wrapper punctuation left behind by `(expires:YYYY-MM-DD)` or `, expires:...`.
+    let stripped = raw_clean
+        .replace("()", "")
+        .replace("( )", "")
+        .replace("[]", "")
+        .replace("[ ]", "")
+        .trim()
+    while stripped.starts_with(",") || stripped.starts_with(";") || stripped.starts_with("-") {
+        stripped = stripped[1..stripped.len()].trim()
+    }
+    while stripped.ends_with(",") || stripped.ends_with(";") || stripped.ends_with("-") {
+        stripped = stripped[0..(stripped.len() - 1u64)].trim()
+    }
+    .Ok(stripped)
 }
 
 priv enum PragmaParse {
@@ -74,11 +119,12 @@ priv fn parse_pragma_in_comment(comment: str, prefix: str, today: Option<std.tim
         return .Invalid { problem: "missing ': <reason>' after '${prefix}' (need >= 8 characters)" }
     }
     let reason = rest[1..rest.len()].trim()
-    if !count_chars_at_least(reason, 8u64) {
-        return .Invalid { problem: "suppression reason must be at least 8 characters after '${prefix}:'" }
+    let justification = match validate_and_strip_expiry_tags(reason, today) {
+        .Ok(j) => j,
+        .Err(err) => { return .Invalid { problem: err } },
     }
-    if check_suppression_expiry(reason, today) is .Some(err) {
-        return .Invalid { problem: err }
+    if !count_chars_at_least(justification, 8u64) {
+        return .Invalid { problem: "suppression reason must be at least 8 characters after '${prefix}:' (excluding expires/until tags)" }
     }
     .Valid { reason }
 }

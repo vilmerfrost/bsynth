@@ -86,10 +86,10 @@ fn torture_14_answers_agents_can_act_on() -> Result<str, str>
         let dirty_text = format_pr_check_text(dirty)
         expect(mut checks, "dirty diff label", dirty_text.contains("diff=main...HEAD (+dirty) |"))
         let state = verdict(dirty.findings, "state.py")
-        expect(mut checks, "state writer: $state", state.starts_with("HIGH ") && state.contains("os.replace(f.name, state_path)") && dirty.should_fail)
-        expect(mut checks, "fix line in text", dirty_text.contains("   fix    : f = open(str(state_path)"))
+        expect(mut checks, "state writer: $state", state.starts_with("HIGH ") && state.contains("os.replace(tmp, state_path)") && state.contains("O_NOFOLLOW") && dirty.should_fail)
+        expect(mut checks, "fix line in text", dirty_text.contains("   fix    : tmp = str(state_path) + \".tmp\"; fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, \"O_NOFOLLOW\", 0), 0o600); f = os.fdopen(fd, \"w\")"))
         let sarif = format_pr_check_sarif(dirty)
-        expect(mut checks, "fix in SARIF", sarif.contains("Suggested fix: f = open(str(state_path)"))
+        expect(mut checks, "fix in SARIF", sarif.contains("Suggested fix: tmp = str(state_path)") && sarif.contains("os.O_WRONLY | os.O_CREAT | os.O_EXCL"))
 
         // Each language gets a fix in its own words, on one line.
         put(repo, "blob.py", "def save_state(p, b):\n    p.write_bytes(b)\n")?
@@ -101,7 +101,7 @@ fn torture_14_answers_agents_can_act_on() -> Result<str, str>
         put(repo, ".github/workflows/deploy.yml", "on: push\njobs:\n  a:\n    steps:\n      - run: terraform apply -auto-approve\n")?
         put(repo, "main.bicep", "module app 'app.bicep' = {\n  name: 'app'\n  mode: 'Complete'\n}\n")?
         let many = run_pr_check(cfg)?.findings
-        for (file, want) in [("blob.py", "open(str(p) + \".tmp\", \"wb\")"), ("store.go", "os.CreateTemp(filepath.Dir(\"state.json\")"), ("store.ts", "fs.openSync(\"state.json\" + \".tmp\""), ("store.rs", "sync_all()"), ("lease.py", "token"), ("db.py", "PRAGMA busy_timeout=5000;"), (".github/workflows/deploy.yml", "concurrency: { group:"), ("main.bicep", "mode: 'Incremental'")] {
+        for (file, want) in [("blob.py", "os.fdopen(fd, \"wb\")"), ("store.go", "os.CreateTemp(filepath.Dir(\"state.json\")"), ("store.ts", "fs.openSync(\"state.json\" + \".tmp\""), ("store.rs", "sync_all()"), ("lease.py", "token"), ("db.py", "PRAGMA busy_timeout=5000;"), (".github/workflows/deploy.yml", "concurrency: { group:"), ("main.bicep", "mode: 'Incremental'")] {
             let got = verdict(many, file)
             expect(mut checks, "fix for $file: $got", got.contains(want))
         }

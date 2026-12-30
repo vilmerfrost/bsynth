@@ -262,6 +262,7 @@ priv struct RawFinding {
     confidence: str = "",
     reason: str = "",
     fingerprint: str = "",
+    fn_body_hash: str = "",
     baseline_status: str = "new",
     lang: Option<SourceLang> = .None,
     file: str,
@@ -1539,6 +1540,9 @@ priv fn is_state_like(lower_text: str) -> bool {
         ".yml",
         ".db",
         "state",
+        "store",
+        "settings",
+        "persist",
         "lock",
         "receipt",
         "config",
@@ -3236,6 +3240,8 @@ priv fn analyze_fn_block(
                 .None => false,
             }
             let prev_is_temp_open = idx > 0u64 && is_temp_target(lows[idx - 1u64])
+            let chained_save_write = (low.contains(").write_text(") || low.contains(").write_bytes("))
+                && (fn_lower == "save" || fn_lower.starts_with("save_") || fn_lower.starts_with("write_") || fn_lower.starts_with("persist"))
             if !is_safe_atomic_call(low)
                 && !is_temp_target(low)
                 && !prev_is_temp_open
@@ -3244,7 +3250,7 @@ priv fn analyze_fn_block(
                 && !(is_atomic_helper && !rename_indices.is_empty())
                 && !followed_by_rename
                 && !in_temp_staging
-                && (is_state_like(low) || is_state_like(fn_lower))
+                && (is_state_like(low) || is_state_like(fn_lower) || chained_save_write)
                 && !synced.contains(idx)
             {
                 let target_e = extract_line_target_expr(code, lang)
@@ -4663,6 +4669,7 @@ priv fn analyze_file_blocks(
     let file_is_sqlite = file_has_sqlite_context(file_lower)
     let file_has_bt = has_sqlite_busy_timeout(file_lower)
     for blk in blocks {
+        let before = raw_findings.len()
         analyze_fn_block(
             rel_file,
             lang,
@@ -4674,6 +4681,12 @@ priv fn analyze_file_blocks(
             file_lower,
             mut raw_findings,
         )
+        if raw_findings.len() > before {
+            let fn_hash = compute_fn_context_hash(blk)
+            for ri in before..raw_findings.len() {
+                raw_findings[ri].fn_body_hash = fn_hash.clone()
+            }
+        }
     }
 }
 
@@ -5310,6 +5323,21 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     let skips = Vec.new<SkipReason>()
     collect_repo_files(effective_root, "", rules, cfg.include_tests, 0u64, mut rel_files, mut skips)
     rel_files.sort()
+
+    // When --subdir-only narrows a Git repo scan, count scannable repo files outside the subdir
+    // in `skips` (so text output and JSON `coverage.excluded` accurately reflect excluded sibling files).
+    if cfg.subdir_only && !subdir_prefix.is_empty() {
+        let repo_files = Vec.new<str>()
+        let repo_skips = Vec.new<SkipReason>()
+        let repo_rules = load_gitignore(git_root)
+        collect_repo_files(git_root, "", repo_rules, cfg.include_tests, 0u64, mut repo_files, mut repo_skips)
+        repo_files.sort()
+        for rf in repo_files {
+            if !rf.starts_with(subdir_prefix) {
+                count_skip(mut skips, "outside --subdir-only scope", rf)
+            }
+        }
+    }
 
     let today = today_utc_date()
     let chunk = if rel_files.len() >= 64u64 {

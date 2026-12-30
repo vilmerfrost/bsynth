@@ -162,15 +162,25 @@ fn state_write_severity(rel_file: str, fn_lower: str, line_lower: str) -> str {
 /// The file expression in the flagged line, or `path` when it is not a plain name or literal.
 priv fn fix_target(snippet: str) -> str {
     let found = ""
-    for call in [".write_text(", ".write_bytes(", ".unlink(", ".mkdir(", ".touch("] {
-        if found.is_empty() && find_substr(snippet, call) is .Some(at) {
-            found = extract_receiver_before(snippet, at)
-        }
-    }
-    for call in ["writeFileSync(", "writeFile(", "os.WriteFile(", "ioutil.WriteFile(", "fs::write(", "write_direct(", "os.open(", "open(", "mkdirSync(", "unlinkSync(", "os.makedirs(", "os.mkdir(", "os.unlink(", "os.remove(", "os.Remove(", "os.Mkdir(", "remove_file(", "create_dir("] {
+    // Match module/function calls before `.unlink(` / `.mkdir(` so `os.unlink(lock)` yields `lock`, never `os`!
+    for call in ["writeFileSync(", "writeFile(", "os.WriteFile(", "ioutil.WriteFile(", "fs::write(", "write_direct(", "os.open(", "io.open(", "builtins.open(", "os.makedirs(", "os.mkdir(", "os.unlink(", "os.remove(", "os.Remove(", "os.Mkdir(", "mkdirSync(", "unlinkSync(", "remove_file(", "create_dir("] {
         if !found.is_empty() { break }
         if find_substr(snippet, call) is .Some(at) {
             let open = at + call.len()
+            found = extract_first_arg_expr(snippet, open - 1)
+            let quoted = open < snippet.len() && (snippet.byte(open) == '"' || snippet.byte(open) == '\'')
+            if quoted && !found.is_empty() && !found.starts_with("\"") { found = "\"$found\"" }
+        }
+    }
+    for call in [".write_text(", ".write_bytes(", ".unlink(", ".mkdir(", ".touch("] {
+        if found.is_empty() && find_substr(snippet, call) is .Some(at) {
+            let recv = extract_receiver_before(snippet, at)
+            if !recv.is_empty() && !is_module_receiver_name(recv) { found = recv }
+        }
+    }
+    if found.is_empty() {
+        if find_substr(snippet, "open(") is .Some(at) {
+            let open = at + 5u64
             found = extract_first_arg_expr(snippet, open - 1)
             let quoted = open < snippet.len() && (snippet.byte(open) == '"' || snippet.byte(open) == '\'')
             if quoted && !found.is_empty() && !found.starts_with("\"") { found = "\"$found\"" }
@@ -187,7 +197,7 @@ priv fn fix_target(snippet: str) -> str {
 
 priv fn fix_atomic_write(lang: SourceLang, t: str) -> str {
     match lang {
-        .Python => "f = open(str($t) + \".tmp\", \"w\"); f.write(data); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(f.name, $t)  # symlink-safe: os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600) + fsync + os.replace",
+        .Python => "tmp = str($t) + \".tmp\"; fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, \"O_NOFOLLOW\", 0), 0o600); f = os.fdopen(fd, \"w\"); f.write(data); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(tmp, $t)",
         .JsTs | .Vue => "const fd = fs.openSync($t + \".tmp\", fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); fs.writeSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd); fs.renameSync($t + \".tmp\", $t)",
         .Blood => "std.sys.Fs.write($t, data)?  // atomic O_NOFOLLOW temp file, fsync and rename in one call",
         .Go => "f, err := os.CreateTemp(filepath.Dir($t), \".tmp-*\"); f.Write(data); f.Sync(); f.Close(); os.Rename(f.Name(), $t)  // O_EXCL temp + Sync + atomic Rename",

@@ -652,14 +652,14 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         max_findings: cfg.max_findings,
         include_tests: if !cfg.files.is_empty() { true } else { cfg.include_tests },
     }
-    let scan_rep = if cfg.include_dirty || !cfg.files.is_empty() {
+    let scan_rep = if cfg.include_dirty {
         let rules = if !cfg.files.is_empty() { [] } else { load_gitignore(root) }
         scan_scoped_files(scan_cfg, changed, scope, rules, |rel| {
             let full = if rel.starts_with("/") { rel.clone() } else { std.path.join(root, rel) }
             read_bounded_source(full)
         })?
     } else {
-        let rules = parse_ignore_rules(committed_source(root, oid, ".gitignore") ?? "")
+        let rules = if !cfg.files.is_empty() { [] } else { parse_ignore_rules(committed_source(root, oid, ".gitignore") ?? "") }
         scan_scoped_files(scan_cfg, changed, scope, rules, |rel| committed_source(root, oid, rel))?
     }
 

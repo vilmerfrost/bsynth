@@ -198,6 +198,24 @@ priv fn target_matches_line(code: str, target: str) -> bool {
     false
 }
 
+/// True when `word` appears in `hay` bounded by non-identifier characters.
+priv fn has_ident_word(hay: str, word: str) -> bool {
+    let wlen = word.len()
+    let hlen = hay.len()
+    if wlen == 0u64 || wlen > hlen { return false }
+    let pos: u64 = 0u64
+    while pos + wlen <= hlen {
+        let .Some(off) = find_substr(hay[pos..hlen], word) else { return false }
+        let at = pos + off
+        let left_ok = at == 0u64 || !is_ident_byte(hay.byte(at - 1u64))
+        let right = at + wlen
+        let right_ok = right >= hlen || !is_ident_byte(hay.byte(right))
+        if left_ok && right_ok { return true }
+        pos = at + 1u64
+    }
+    false
+}
+
 /// True when an expression/path clearly refers to a lock file (excluding `clock`, `block`, `flock`, `unlock`).
 priv fn is_lock_target_expr(expr_lower: str) -> bool {
     let cleaned = expr_lower
@@ -221,7 +239,7 @@ priv fn is_lock_target_expr(expr_lower: str) -> bool {
         "/lock",
         "\"lock\"",
         "'lock'",
-    ]) || cleaned == "lock"
+    ]) || has_ident_word(cleaned, "lock")
 }
 
 /// True when the function verifies lock-file inode identity before unlinking (`fstat` + `lstat`/`stat`,
@@ -326,16 +344,30 @@ priv fn is_non_exclusive_lock_open(code: str, lang: SourceLang) -> bool {
     }
 }
 
+priv fn is_module_receiver_name(recv: str) -> bool {
+    let low = to_ascii_lower(recv)
+    low == "os"
+        || low == "io"
+        || low == "_io"
+        || low == "builtins"
+        || low == "fs"
+        || low == "fsp"
+        || low == "fs.promises"
+        || low == "nodefs"
+        || low == "nodefs.promises"
+        || low == "pathlib"
+        || low == "shutil"
+        || low == "std.sys.fs"
+        || low == "std::fs"
+}
+
 priv fn extract_line_target_expr(code: str, lang: SourceLang) -> str {
     let stripped = strip_string_literals(code)
-    for call in [".write_text(", ".write_bytes(", ".unlink(", ".touch(", ".mkdir(", ".rmdir(", ".open("] {
-        if find_substr(stripped, call) is .Some(pos) {
-            let r = extract_receiver_before(code, pos)
-            if !r.is_empty() { return r }
-        }
-    }
+    // Check module/function calls FIRST so `os.open(lock, ...)` and `os.unlink(lock)` extract the first
+    // argument (`lock`) instead of matching `.open(` / `.unlink(` and returning the module receiver `os`!
     for call in [
-        "os.open(", "open(", "os.unlink(", "os.remove(", "os.replace(", "os.rename(",
+        "os.open(", "io.open(", "builtins.open(", "os.unlink(", "os.remove(", "os.replace(", "os.rename(",
+        "os.mkdir(", "os.makedirs(", "os.rmdir(",
         "writeFileSync(", "writeFile(", "openSync(", "unlinkSync(", "rmSync(", "renameSync(",
         "os.OpenFile(", "os.Create(", "os.WriteFile(", "os.Remove(", "os.Rename(",
         "File::create(", "fs::write(", "fs::remove_file(", "fs::rename(",
@@ -343,6 +375,18 @@ priv fn extract_line_target_expr(code: str, lang: SourceLang) -> str {
     ] {
         if find_substr(stripped, call) is .Some(pos) {
             let arg = extract_first_arg_expr(code, pos + call.len() - 1u64)
+            if !arg.is_empty() { return arg }
+        }
+    }
+    for call in [".write_text(", ".write_bytes(", ".unlink(", ".touch(", ".mkdir(", ".rmdir(", ".open("] {
+        if find_substr(stripped, call) is .Some(pos) {
+            let r = extract_receiver_before(code, pos)
+            if !r.is_empty() && !is_module_receiver_name(r) { return r }
+        }
+    }
+    if find_substr(stripped, "open(") is .Some(pos) {
+        if pos == 0u64 || (!is_ident_byte(stripped.byte(pos - 1u64)) && stripped.byte(pos - 1u64) != 46u8) {
+            let arg = extract_first_arg_expr(code, pos + 4u64)
             if !arg.is_empty() { return arg }
         }
     }
@@ -431,8 +475,28 @@ priv fn detect_lock_file_race_line(
         }
     }
 
+    let body_code_low = to_ascii_lower(stripped_body(blk.lines))
+    let uses_flock = has_any_marker(body_code_low, [
+        "fcntl.flock",
+        "fcntl.lockf",
+        ".flock(",
+        " flock(",
+        "\tflock(",
+        "syscall.flock(",
+        "unix.flock(",
+        "lock_exclusive(",
+        "try_lock_exclusive(",
+        "fs.lock(",
+        "fs.with_lock(",
+        "fs.lock_path(",
+        "lock_ex",
+        "msvcrt.locking",
+        "portalocker.",
+    ])
+
     // Case B: Direct `os.open(lock, O_CREAT | ...)` or `os.OpenFile(lock, O_CREATE | ...)` without `O_EXCL` and without `flock`.
-    if line_is_lock && !has_lock {
+    // Check `uses_flock` rather than `has_lock` so a function named `def acquire_lock(lock):` is never misread as locked!
+    if line_is_lock && !uses_flock {
         let raw_creat_no_excl = (lang == .Python && stripped.contains("os.open(") && code.contains("O_CREAT") && !code.contains("O_EXCL"))
             || (lang == .Go && stripped.contains("os.OpenFile(") && code.contains("O_CREATE") && !code.contains("O_EXCL"))
             || (lang == .Rust && stripped.contains(".create(true)") && !stripped.contains(".create_new(true)"))
@@ -458,17 +522,7 @@ priv fn detect_lock_file_race_line(
     // Case C: macOS/POSIX lock-file unlink race (unlinking a lock file while using flock, in a lock lifecycle
     // function, or unlink-then-create on a lock file, without fstat/lstat inode verification).
     if line_is_lock && is_unlink_or_remove_line(stripped) && !fn_has_inode_lock_verify(body_lower) {
-        let uses_flock = has_any_marker(to_ascii_lower(stripped_body(blk.lines)), [
-            "fcntl.flock",
-            "fcntl.lockf",
-            ".flock(",
-            "syscall.flock(",
-            "unix.flock(",
-            "lock_exclusive(",
-            "try_lock_exclusive(",
-            "fs.lock(",
-            "lock_ex",
-        ])
+        let _ = has_lock
         let unlink_then_create = for after in (idx + 1u64)..blk.lines.len() {
             if after > idx + 15u64 { break false }
             let acode = blk.lines[after].code

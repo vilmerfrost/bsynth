@@ -44,12 +44,34 @@ priv struct BaselineSummary {
     pre_existing_count: u64,
 }
 
+/// Normalizes outside-string whitespace runs to single spaces while preserving exact bytes
+/// inside single-, double-, and backtick-quoted string literals.
 priv fn normalize_code_line(raw: str) -> str {
     let trimmed = raw.trim()
     let out = std.bytes.Bytes.with_capacity(trimmed.len())
     let prev_space = false
+    let quote: u8 = 0u8
+    let esc = false
     for i in 0..trimmed.len() {
         let b = trimmed.byte(i)
+        if quote != 0u8 {
+            out.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == quote {
+                quote = 0u8
+            }
+            prev_space = false
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote = b
+            prev_space = false
+            out.push_byte(b)
+            continue
+        }
         if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
             if !prev_space {
                 out.push_byte(32u8)
@@ -67,6 +89,21 @@ priv fn normalize_code_line(raw: str) -> str {
     }
 }
 
+/// Computes a privacy-safe SHA-256 digest of the enclosing function's ordered unique normalized
+/// statements (preserving string-literal whitespace). Unrelated line shifts outside the function
+/// keep the hash identical, while inserting/editing statements inside the function changes it.
+priv fn compute_fn_context_hash(blk: FnBlock) -> str {
+    let unique = Vec.new<str>()
+    for ln in blk.lines {
+        let norm = normalize_code_line(ln.code)
+        if !norm.is_empty() && !unique.contains(norm) {
+            unique.push(norm)
+        }
+    }
+    let payload = std.json.encode(unique)
+    std.enc.hex_32(std.crypto.sha256(payload))
+}
+
 priv fn fingerprint(row: RawFinding) -> str {
     let parts: Vec<str> = [normalize_rel_path(row.file), row.function.clone(), row.kind.code()]
     let identity = std.json.encode(parts)
@@ -79,6 +116,7 @@ priv fn content_fingerprint(row: RawFinding) -> str {
         row.function.clone(),
         row.kind.code(),
         normalize_code_line(row.snippet),
+        row.fn_body_hash.clone(),
     ]
     let identity = std.json.encode(parts)
     std.enc.hex_32(std.crypto.sha256(identity))

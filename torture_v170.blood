@@ -50,6 +50,20 @@ priv fn torture_20_git_root_subdir_and_files() -> Result<str, str>
         if !pr_sub_txt.contains("PASS (scanned=1, excluded=2, omitted=0") {
             return .Err("--subdir-only text missing exact coverage beside PASS: ${pr_sub_txt}")
         }
+        // 3b. scan --subdir-only from `web/` MUST also count excluded repo files outside `web/` in JSON & text!
+        let scan_sub_raw = gate_output(["scan", "--repo", web_dir.clone(), "--subdir-only", "--json"], 0)?
+        let scan_sub = std.json.decode<ScanReport>(scan_sub_raw)?
+        if scan_sub.files_scanned != 1u64 || scan_sub.coverage.excluded != 2u64 || scan_sub.coverage.partial_reason.is_none() {
+            return .Err("scan --subdir-only excluded count mismatch: ${scan_sub_raw}")
+        }
+        let scan_sub_txt = gate_output(["scan", "--repo", web_dir.clone(), "--subdir-only"], 0)?
+        if !scan_sub_txt.contains("PASS (scanned=1, excluded=2, omitted=0") {
+            return .Err("scan --subdir-only text missing excluded=2 beside PASS: ${scan_sub_txt}")
+        }
+        // 3c. pr-check --committed-only --files <path> MUST read committed HEAD blob, not locally-fixed working tree!
+        std.sys.write_text(std.path.join(repo, "backend/store.py"), "def save_ok():\n    return 1\n")?
+        let _ = gate_output(["pr-check", "--repo", repo.clone(), "--base", "main", "--committed-only", "--files", "backend/store.py"], 1)?
+        std.sys.write_text(std.path.join(repo, "backend/store.py"), "def save(state_path, d):\n    state_path.write_text(d)\n")?
         // 4. Repeatable --files scans exact requested files; missing file exits 2!
         let files_raw = gate_output(["scan", "--repo", repo.clone(), "--files", "backend/store.py", "--files", "config/bin/sync_tool", "--json"], 1)?
         let files_rep = std.json.decode<ScanReport>(files_raw)?
@@ -210,6 +224,31 @@ priv fn torture_23_baseline_v2_confidence_suppressions() -> Result<str, str>
             return .Err("--strict did not fail on pre_existing findings: ${format_scan_json(strict_rep)}")
         }
 
+        // Edit enclosing function body (inserting a statement inside save_state without editing the hazard line itself!)
+        // AND alter string-literal whitespace in write_timings -> BOTH must classify as changed_function (exit 1)!
+        let body_mutated = shifted.replace(
+            "def save_state(state_path, d):\n    state_path.write_text(d)\n",
+            "def save_state(state_path, d):\n    state_path = state_path.with_name(\"other.json\")\n    state_path.write_text(d)\n",
+        )
+        std.sys.write_text(app, body_mutated)?
+        let body_diff = std.json.decode<ScanReport>(gate_output(["scan", "--repo", repo.clone(), "--baseline", base_file.clone(), "--json"], 1)?)?
+        if body_diff.changed_function_hazards != 1u64 || body_diff.pre_existing_hazards != 1u64 || body_diff.new_hazards != 0u64 {
+            return .Err("inserting statement in function did not classify as changed_function: ${format_scan_json(body_diff)}")
+        }
+
+        // String-literal whitespace change in a baseline-matched function must also classify as changed_function!
+        let ws_file = dir.join("ws.py")?
+        let ws_base = dir.join(".bsynth-ws-baseline.json")?
+        std.sys.write_text(ws_file, "def save_ws(state_path):\n    state_path.write_text('a  b')\n")?
+        let _ = gate_output(["scan", "--repo", ws_file.clone(), "--write-baseline", ws_base.clone()], 1)?
+        std.sys.write_text(ws_file, "def save_ws(state_path):\n    state_path.write_text('a b')\n")?
+        let ws_diff = std.json.decode<ScanReport>(gate_output(["scan", "--repo", ws_file.clone(), "--baseline", ws_base.clone(), "--json"], 1)?)?
+        if ws_diff.changed_function_hazards != 1u64 || ws_diff.pre_existing_hazards != 0u64 {
+            return .Err("string-literal whitespace change did not classify as changed_function: ${format_scan_json(ws_diff)}")
+        }
+        std.sys.Fs.remove(ws_file)?
+        std.sys.Fs.remove(ws_base)?
+
         // Edit hazard statement inside save_state -> classified as changed_function and fails baseline mode!
         // Plus add a brand-new function -> classified as new!
         let mutated = shifted.replace("state_path.write_text(d)", "state_path.write_text(str(d))")
@@ -220,11 +259,14 @@ priv fn torture_23_baseline_v2_confidence_suppressions() -> Result<str, str>
             return .Err("expected 1 pre_existing + 1 changed_function + 1 new: ${format_scan_json(diff_rep)}")
         }
 
-        // Strict suppression validation: expired date, short reason, CRITICAL rejection, valid block suppression!
+        // Strict suppression validation: expired date, short reason, expiry-only without reason,
+        // duplicate/conflicting expires tags, CRITICAL rejection, valid block suppression!
         let sup_file = dir.join("sup.py")?
         let sup_src = "import time\ndef f(state_path, lock_path, d):\n"
         sup_src.push("    state_path.write_text(d)  # bsynth-ok: short\n")
         sup_src.push("    state_path.write_text(d)  # bsynth-ok: temporary waiver expires:2020-01-01\n")
+        sup_src.push("    state_path.write_text(d)  # bsynth-ok: expires:2099-12-01\n")
+        sup_src.push("    state_path.write_text(d)  # bsynth-ok: guarded by caller expires:2099-12-01 expires:2020-01-01\n")
         sup_src.push("    # bsynth-ok-start: serialized by outer flock\n")
         sup_src.push("    state_path.write_text(d)\n")
         sup_src.push("    # bsynth-ok-end\n")
@@ -232,7 +274,7 @@ priv fn torture_23_baseline_v2_confidence_suppressions() -> Result<str, str>
         sup_src.push("        lock_path.unlink()  # bsynth-ok: cannot suppress critical\n")
         std.sys.write_text(sup_file, sup_src)?
         let sup_rep = std.json.decode<ScanReport>(gate_output(["scan", "--repo", sup_file.clone(), "--json"], 1)?)?
-        if sup_rep.suppressed_count != 1u64 || sup_rep.invalid_suppressions_count != 3u64 || sup_rep.total_hazards != 3u64 {
+        if sup_rep.suppressed_count != 1u64 || sup_rep.invalid_suppressions_count != 5u64 || sup_rep.total_hazards != 5u64 {
             return .Err("strict suppression audit mismatch: ${format_scan_json(sup_rep)}")
         }
         .Ok("Separated new/changed_function/pre_existing, enforced --strict, exposed severity+confidence & audited expired/short/CRITICAL suppressions")
@@ -250,8 +292,8 @@ priv fn torture_24_nested_receivers_evidence_and_t1741_lock_race() -> Result<str
         defer std.r#test.TempDir.close_quiet(move dir)
         let repo = dir.path()
         bsafe.fixture.write_fixture_tree(repo, [
-            ("nested_py.py", "import os\nfrom pathlib import Path\n\ndef nested_write(self, data):\n    (self.dir / 'state.json').write_text(data)\n\ndef nested_lock_check(base):\n    if not os.path.exists(os.path.join(base, 'app.lock')):\n        open(os.path.join(base, 'app.lock'), 'w').write('1')\n\ndef path_wrap_lock(lock_file):\n    if not Path(lock_file).exists():\n        open(lock_file, 'w').write('1')\n"),
-            ("flock_unlink.py", "import fcntl, os\n\ndef bad_flock_release(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)\n    fcntl.flock(fd, fcntl.LOCK_EX)\n    os.unlink(lock_path)\n    os.close(fd)\n\ndef safe_flock_release(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n    fcntl.flock(fd, fcntl.LOCK_EX)\n    if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:\n        os.unlink(lock_path)\n    os.close(fd)\n\ndef safe_excl_lock(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)\n    os.close(fd)\n"),
+            ("nested_py.py", "import os\nfrom pathlib import Path\n\ndef nested_write(self, data):\n    (self.dir / 'state.json').write_text(data)\n\ndef save(d):\n    get_store().path().write_text(d)\n\ndef nested_lock_check(base):\n    if not os.path.exists(os.path.join(base, 'app.lock')):\n        open(os.path.join(base, 'app.lock'), 'w').write('1')\n\ndef path_wrap_lock(lock_file):\n    if not Path(lock_file).exists():\n        open(lock_file, 'w').write('1')\n"),
+            ("flock_unlink.py", "import fcntl, os\n\ndef acquire_lock(lock):\n    fd = os.open(lock, os.O_CREAT | os.O_WRONLY, 0o600)\n    return fd\n\ndef bad_flock_release(lock):\n    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)\n    fcntl.flock(fd, fcntl.LOCK_EX)\n    os.unlink(lock)\n    os.close(fd)\n\ndef safe_flock_release(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n    fcntl.flock(fd, fcntl.LOCK_EX)\n    if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:\n        os.unlink(lock_path)\n    os.close(fd)\n\ndef safe_excl_lock(lock_path):\n    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)\n    os.close(fd)\n"),
             ("nested_ts.ts", "import * as fs from 'node:fs'\nimport * as path from 'node:path'\nexport function badLock(dir: string) {\n  if (!fs.existsSync(path.join(dir, 'run.lock'))) {\n    fs.writeFileSync(path.join(dir, 'run.lock'), '1')\n  }\n}\nexport function safeCustomAdapter(adapter: any, p: string, d: string) {\n  return adapter.getClient().writeFile(p, d)\n}\n"),
             ("lock_go.go", "package lk\nimport \"os\"\nfunc BadLock(lockPath string) error {\n  _, err := os.OpenFile(lockPath, os.O_CREATE|os.O_WRONLY, 0600)\n  return err\n}\n"),
         ])?
@@ -259,6 +301,8 @@ priv fn torture_24_nested_receivers_evidence_and_t1741_lock_race() -> Result<str
         let rep = scan_repo(ScanConfig { repo_path: repo.clone(), prove: true, max_findings: 50, include_tests: false })?
         let lock_races: u64 = 0u64
         let saw_nested_write = false
+        let saw_chained_save = false
+        let saw_os_open_lock = false
         let saw_flock_unlink = false
         let saw_ts_lock = false
         let saw_go_lock = false
@@ -269,6 +313,9 @@ priv fn torture_24_nested_receivers_evidence_and_t1741_lock_race() -> Result<str
             if f.evidence.exception_path.is_empty() || f.evidence.detail.is_empty() {
                 return .Err("missing concrete evidence on ${f.file}:${f.line}")
             }
+            if f.suggested_fix.contains("os.unlink(os)") || f.evidence.lock_path == "os" {
+                return .Err("extracted module receiver `os` instead of lock arg on ${f.file}:${f.line}: ${f.suggested_fix}")
+            }
             if !f.suggested_fix.contains("O_NOFOLLOW") && !f.suggested_fix.contains("st_ino") && !f.suggested_fix.contains("SameFile") {
                 return .Err("fix suggestion not symlink/inode-safe on ${f.file}:${f.line}: ${f.suggested_fix}")
             }
@@ -278,15 +325,34 @@ priv fn torture_24_nested_receivers_evidence_and_t1741_lock_race() -> Result<str
                     return .Err("LOCK_FILE_RACE missing evidence.lock_path on ${f.file}:${f.line}")
                 }
             }
-            if f.file == "nested_py.py" && f.function == "nested_write" && f.hazard == "NON_ATOMIC_STATE_WRITE" { saw_nested_write = true }
-            if f.file == "flock_unlink.py" && f.function == "bad_flock_release" && f.hazard == "LOCK_FILE_RACE" { saw_flock_unlink = true }
+            if f.file == "nested_py.py" && f.function == "nested_write" && f.hazard == "NON_ATOMIC_STATE_WRITE" {
+                if !f.suggested_fix.contains("os.fdopen(fd") || !f.suggested_fix.contains("getattr(os, \"O_NOFOLLOW\", 0)") {
+                    return .Err("Python suggested_fix not real O_NOFOLLOW code: ${f.suggested_fix}")
+                }
+                saw_nested_write = true
+            }
+            if f.file == "nested_py.py" && f.function == "save" && f.hazard == "NON_ATOMIC_STATE_WRITE" {
+                saw_chained_save = true
+            }
+            if f.file == "flock_unlink.py" && f.function == "acquire_lock" && f.hazard == "LOCK_FILE_RACE" {
+                if f.evidence.lock_path != "lock" {
+                    return .Err("acquire_lock expected lock_path=='lock', got '${f.evidence.lock_path}'")
+                }
+                saw_os_open_lock = true
+            }
+            if f.file == "flock_unlink.py" && f.function == "bad_flock_release" && f.hazard == "LOCK_FILE_RACE" {
+                if f.evidence.lock_path != "lock" || !f.suggested_fix.contains("os.unlink(lock)") {
+                    return .Err("bad_flock_release expected lock_path=='lock' and os.unlink(lock): ${f.evidence.lock_path} / ${f.suggested_fix}")
+                }
+                saw_flock_unlink = true
+            }
             if f.file == "nested_ts.ts" && f.function == "badLock" && f.hazard == "LOCK_FILE_RACE" { saw_ts_lock = true }
             if f.file == "lock_go.go" && f.function == "BadLock" && f.hazard == "LOCK_FILE_RACE" { saw_go_lock = true }
         }
-        if lock_races != 5u64 || !saw_nested_write || !saw_flock_unlink || !saw_ts_lock || !saw_go_lock {
-            return .Err("T1741/nested-receiver matrix mismatch (lock_races=${lock_races}, nested=${saw_nested_write}, flock=${saw_flock_unlink}, ts=${saw_ts_lock}, go=${saw_go_lock}): ${format_scan_text(rep)}")
+        if lock_races != 6u64 || !saw_nested_write || !saw_chained_save || !saw_os_open_lock || !saw_flock_unlink || !saw_ts_lock || !saw_go_lock {
+            return .Err("T1741/nested-receiver matrix mismatch (lock_races=${lock_races}, nested=${saw_nested_write}, chained=${saw_chained_save}, os_open=${saw_os_open_lock}, flock=${saw_flock_unlink}, ts=${saw_ts_lock}, go=${saw_go_lock}): ${format_scan_text(rep)}")
         }
-        .Ok("Nested receivers, O_NOFOLLOW fixes, concrete evidence & 5/5 T1741 lock-file races caught across Py/TS/Go with 0 FPs on safe_flock_release/safe_excl_lock/safeCustomAdapter")
+        .Ok("Nested receivers, chained save(), real O_NOFOLLOW Python fixes, exact lock_path extraction & 6/6 T1741 lock-file races caught across Py/TS/Go with 0 FPs")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
