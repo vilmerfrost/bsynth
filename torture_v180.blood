@@ -14,7 +14,7 @@ namespace bsynth
 priv fn t25_f58_fixtures() -> Vec<(str, str)> {
     let bad_tab_ts = "export function saveIdentity(user: any) {\n  localStorage.setItem('currentUser', JSON.stringify(user))\n}\n"
     let bad_tab_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nexport async function syncTenant() {\n  const raw = localStorage.getItem('active_tenant')\n  const resp = await fetch('/api/me')\n  return { raw, resp }\n}\n</script>\n"
-    let clean_tab_ts = "window.addEventListener('storage', (e) => { if (e.key === 'currentUser') reload() })\nexport function saveIdentity(user: any) {\n  localStorage.setItem('currentUser', JSON.stringify(user))\n}\nexport function saveTheme() {\n  localStorage.setItem('theme', 'dark')\n}\n"
+    let clean_tab_ts = "window.addEventListener(\n  'storage',\n  (e) => { if (e.key === 'currentUser') reload() }\n)\nexport function saveIdentity(user: any) {\n  localStorage.setItem('currentUser', JSON.stringify(user))\n}\nexport function saveTheme() {\n  localStorage.setItem('theme', 'dark')\n  localStorage.setItem('userTheme', 'dark')\n  localStorage.setItem('userPrefs', '{}')\n}\n"
     let clean_tab_bc = "const bc = new BroadcastChannel('auth-sync')\nexport function saveSession(tok: string) {\n  localStorage.setItem('session_token', tok)\n  bc.postMessage({ type: 'sync' })\n}\n"
     let clean_tab_comments = "// localStorage.setItem('currentUser', 'x')\n/* localStorage.setItem('auth_token', 'y') */\nexport const doc = 'localStorage.setItem(\"session_id\", \"z\")'\nexport function setPrefs() {\n  localStorage.setItem('sidebar_collapsed', 'true')\n}\n"
 
@@ -27,7 +27,7 @@ priv fn t25_f58_fixtures() -> Vec<(str, str)> {
     let bad_sql_file = "UPDATE orders SET status = 'completed' WHERE id = $1;\n"
     let bad_sql_py = "def mark_refunded(cursor, pid):\n    cursor.execute(\"UPDATE payments SET status = 'refunded' WHERE id = %s\", (pid,))\n"
     let bad_sql_ts = "export async function failJob(db: any, jobId: string) {\n  await db.query(`UPDATE jobs SET state = 'failed' WHERE id = $1`, [jobId])\n}\n"
-    let clean_sql_file = "-- UPDATE orders SET status = 'completed' WHERE id = $1;\nUPDATE orders SET status = 'completed' WHERE id = $1 AND status IN ('pending', 'processing');\nUPDATE jobs SET state = 'failed' WHERE id = $1 AND state = 'running';\nUPDATE payments SET status = 'refunded' WHERE id = $1 AND status != 'cancelled' AND version = $2;\nUPDATE users SET display_name = $1 WHERE id = $2;\n"
+    let clean_sql_file = "-- UPDATE orders SET status = 'completed' WHERE id = $1;\nSELECT 'UPDATE orders SET status = 0 WHERE id = 4';\nUPDATE orders SET status = 'completed' WHERE id = $1 AND status IN ('pending', 'processing');\nUPDATE jobs SET state = 'failed' WHERE id = $1 AND state = 'running';\nUPDATE payments SET status = 'refunded' WHERE id = $1 AND status != 'cancelled' AND version = $2;\nUPDATE users SET display_name = $1 WHERE id = $2;\n"
     let clean_sql_py = "def safe_mark(cursor, logger, oid):\n    # cursor.execute(\"UPDATE orders SET status = 'completed' WHERE id = %s\", (oid,))\n    logger.info(\"Never run UPDATE orders SET status = 'completed' WHERE id = 1\")\n    cursor.execute(\"UPDATE orders SET status = 'completed' WHERE id = %s AND status = 'running'\", (oid,))\n"
 
     let bad_flaky_py = "import time, asyncio\ndef test_slow_worker():\n    time.sleep(0.5)\n    assert True == False or worker_ready()\nasync def test_async_poll():\n    await asyncio.sleep(0.2)\n    assert job_done()\n"
@@ -172,6 +172,7 @@ priv fn t26_f60_fixtures() -> Vec<(str, str)> {
     clean_blood.push("}\n\n")
     clean_blood.push("pub fn clean_resolve_repo(repo_path: str, venv_python: str) {\n")
     clean_blood.push("    let _r = std.sys.Fs.resolve(repo_path)\n")
+    clean_blood.push("    let _ex = canonicalize(std.path.join(repo_path, \"python_examples\"))\n")
     clean_blood.push("    let _st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(venv_python))\n")
     clean_blood.push("}\n\n")
     clean_blood.push("pub fn clean_atomic_state(state_path: str, data: Vec<u8>) {\n")
@@ -272,7 +273,7 @@ priv fn t26_verify_index_and_handle(dir_path: str) -> Result<str, str>
     let handle_rep = rep.clone()
     handle_rep.repo = "/Users/exampleuser/private-workspace"
     if !handle_rep.findings.is_empty() {
-        handle_rep.findings[0].snippet = "api_key=${fake_tok}"
+        handle_rep.findings[0].snippet = "api_key=${fake_tok} path=/Users/exampleuser/docs /home/exampleuser/docs"
     }
     let env_line = format_scan_handle_json(handle_rep, view.tree_hash().to_owned(), "trace-v180-ok")
     let decoded = try {
@@ -293,7 +294,7 @@ priv fn t26_verify_index_and_handle(dir_path: str) -> Result<str, str>
     if env_line.contains(fake_tok) || decoded.payload_json.contains(fake_tok) {
         return .Err("V04 HandleEnvelope leaked secret token!")
     }
-    if env_line.contains("/Users/exampleuser") || decoded.summary.contains("/Users/exampleuser") {
+    if env_line.contains("/Users/exampleuser") || decoded.summary.contains("/Users/exampleuser") || decoded.payload_json.contains("/Users/exampleuser") || decoded.payload_json.contains("/home/exampleuser") {
         return .Err("V04 HandleEnvelope leaked home path!")
     }
 
@@ -400,4 +401,362 @@ test "torture_26_f60_blood_detectors_handle_and_perf_in_unit_test" {
         if r is .Err(why) { dbg(why.clone()) }
         assert r is .Ok(_)
     }
+}
+
+// ============================================================================
+// Dedicated v1.8.0 Cross-Model QA Regression Tests (Blockers #1-#9 + Help Nit)
+// ============================================================================
+
+test "v180_qa_regression_1_handle_home_path_leak_scan_and_pr_check" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa1-handle-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mac_home = "/Users/sampleqa/docs"
+        let lin_home = "/home/sampleqa/docs"
+        let win_home = "C:\\\\Users\\\\sampleqa\\\\docs"
+        let src = "export function saveDirs() {\n  localStorage.setItem('user', '${mac_home}')\n  localStorage.setItem('session_id', '${lin_home}')\n  localStorage.setItem('auth_token', '${win_home}')\n}\n"
+        bsafe.fixture.write_fixture_text(std.path.join(dir.path(), "app.ts"), src)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        assert rep.total_hazards >= 3u64
+
+        // Verify scan --handle scrubs home paths inside payload.findings[].snippet and everywhere else.
+        let scan_env_line = format_scan_handle_json(rep, "", "trace-qa1")
+        let scan_dec = bsafe.handle.decode_envelope(scan_env_line)?
+        assert !scan_env_line.contains("/Users/sampleqa")
+        assert !scan_env_line.contains("/home/sampleqa")
+        assert !scan_env_line.contains("Users\\\\sampleqa")
+        assert !scan_dec.payload_json.contains("/Users/sampleqa")
+        assert !scan_dec.payload_json.contains("/home/sampleqa")
+        assert !scan_dec.payload_json.contains("Users\\sampleqa")
+        assert scan_dec.payload_json.contains("[HOME]")
+
+        // Verify pr-check --handle scrubs home paths identically.
+        let pr_rep = PrCheckReport {
+            schema_version: "bsynth.pr_check.v1",
+            status: "FAIL",
+            bypassed: false,
+            repo: "/Users/sampleqa/workspace",
+            base: "main",
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: true,
+            prove: false,
+            fail_on: "high",
+            changed_files_total: 1u64,
+            files_scanned: 1u64,
+            files_skipped: 0u64,
+            lines_scanned: 5u64,
+            elapsed_ms: 1.0,
+            total_hazards: rep.total_hazards,
+            critical_hazards: rep.critical_hazards,
+            high_hazards: rep.high_hazards,
+            shown_findings: rep.shown_findings,
+            should_fail: true,
+            changed_files: ["app.ts"],
+            counts_by_class: rep.counts_by_class.clone(),
+            findings: rep.findings.clone(),
+        }
+        let pr_env_line = format_pr_check_handle_json(pr_rep, "", "trace-qa1-pr")
+        let pr_dec = bsafe.handle.decode_envelope(pr_env_line)?
+        assert !pr_env_line.contains("/Users/sampleqa")
+        assert !pr_env_line.contains("/home/sampleqa")
+        assert !pr_env_line.contains("Users\\\\sampleqa")
+        assert !pr_dec.payload_json.contains("/Users/sampleqa")
+        assert !pr_dec.payload_json.contains("/home/sampleqa")
+        assert !pr_dec.payload_json.contains("Users\\sampleqa")
+        assert pr_dec.payload_json.contains("[HOME]")
+    }
+}
+
+test "v180_qa_regression_2_multiline_storage_listener_and_string_immunity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa2-tab-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_multiline = "window.addEventListener(\n  'storage',\n  (e) => { if (e.key === 'currentUser') reload() }\n)\nexport function saveUser(u: any) {\n  localStorage.setItem('currentUser', JSON.stringify(u))\n}\n"
+        let bad_fake_string = "const hint = \"window.addEventListener('storage', sync)\"\nexport function saveUser(u: any) {\n  localStorage.setItem('currentUser', JSON.stringify(u))\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_multiline.ts", clean_multiline),
+            ("bad_fake_string.ts", bad_fake_string),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_clean = false
+        let hit_bad = false
+        for f in rep.findings {
+            if f.file == "clean_multiline.ts" && f.hazard == "MULTI_TAB_IDENTITY_RACE" { hit_clean = true }
+            if f.file == "bad_fake_string.ts" && f.hazard == "MULTI_TAB_IDENTITY_RACE" { hit_bad = true }
+        }
+        assert !hit_clean
+        assert hit_bad
+    }
+}
+
+test "v180_qa_regression_3_ui_preference_keys_excluded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa3-prefs-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_prefs = "export function saveUiPrefs() {\n"
+        clean_prefs.push("  localStorage.setItem('userTheme', 'dark')\n")
+        clean_prefs.push("  localStorage.setItem('user_theme', 'light')\n")
+        clean_prefs.push("  localStorage.setItem('userPrefs', '{}')\n")
+        clean_prefs.push("  localStorage.setItem('account_pref_density', 'compact')\n")
+        clean_prefs.push("  localStorage.setItem('userLayout', 'grid')\n")
+        clean_prefs.push("  localStorage.setItem('userSidebar', 'open')\n")
+        clean_prefs.push("  localStorage.setItem('userLocale', 'en-US')\n")
+        clean_prefs.push("  localStorage.setItem('userLang', 'sv')\n")
+        clean_prefs.push("  localStorage.setItem('userFont', 'mono')\n")
+        clean_prefs.push("  localStorage.setItem('userColor', 'blue')\n")
+        clean_prefs.push("  localStorage.setItem('userMode', 'dark')\n")
+        clean_prefs.push("}\n")
+        let bad_real_id = "export function saveAuth(tok: string) {\n  localStorage.setItem('user_id', tok)\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_prefs.ts", clean_prefs),
+            ("bad_real_id.ts", bad_real_id),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_clean = false
+        let hit_bad = false
+        for f in rep.findings {
+            if f.file == "clean_prefs.ts" && f.hazard == "MULTI_TAB_IDENTITY_RACE" { hit_clean = true }
+            if f.file == "bad_real_id.ts" && f.hazard == "MULTI_TAB_IDENTITY_RACE" { hit_bad = true }
+        }
+        assert !hit_clean
+        assert hit_bad
+    }
+}
+
+test "v180_qa_regression_4_cancelled_state_commit_logging_vs_guard" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa4-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_log_aborted = "export async function loadCart(setCart: any) {\n  const controller = new AbortController()\n  const result = await fetch('/api/cart')\n  console.log(controller.signal.aborted)\n  setCart(result)\n}\n"
+        let clean_if_return = "export async function loadCartSafe(setCart: any) {\n  const controller = new AbortController()\n  const result = await fetch('/api/cart')\n  if (controller.signal.aborted) return\n  setCart(result)\n}\n"
+        let clean_if_block = "export async function loadCartBlock(setCart: any) {\n  const controller = new AbortController()\n  const result = await fetch('/api/cart')\n  if (!controller.signal.aborted) {\n    setCart(result)\n  }\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_log_aborted.ts", bad_log_aborted),
+            ("clean_if_return.ts", clean_if_return),
+            ("clean_if_block.ts", clean_if_block),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_bad = false
+        let hit_clean = false
+        for f in rep.findings {
+            if f.file == "bad_log_aborted.ts" && f.hazard == "CANCELLED_STATE_COMMIT" { hit_bad = true }
+            if (f.file == "clean_if_return.ts" || f.file == "clean_if_block.ts") && f.hazard == "CANCELLED_STATE_COMMIT" { hit_clean = true }
+        }
+        assert hit_bad
+        assert !hit_clean
+    }
+}
+
+test "v180_qa_regression_5_sql_strings_semicolons_and_newlines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa5-sql-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_select_str = "SELECT 'UPDATE orders SET status = 0 WHERE id = 4';\n"
+        let bad_two_stmts = "UPDATE orders SET status = 'done' WHERE id = 1; SELECT * FROM orders WHERE status = 'open';\n"
+        let bad_newline = "UPDATE\n  orders\nSET status = 'done'\nWHERE id = 1;\n"
+        let bad_py_multiline = "def update_order(cursor, oid):\n    cursor.execute(\"\"\"\n        UPDATE\n        orders\n        SET status = 'done'\n        WHERE id = %s\n    \"\"\", (oid,))\n"
+        let clean_py_select = "def show_hint(cursor):\n    cursor.execute(\"SELECT 'UPDATE orders SET status = 0 WHERE id = 4'\")\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_select_str.sql", clean_select_str),
+            ("bad_two_stmts.sql", bad_two_stmts),
+            ("bad_newline.sql", bad_newline),
+            ("bad_py_multiline.py", bad_py_multiline),
+            ("clean_py_select.py", clean_py_select),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_clean = false
+        let hit_two = false
+        let hit_nl = false
+        let hit_py_ml = false
+        let hit_py_clean = false
+        for f in rep.findings {
+            if f.file == "clean_select_str.sql" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { hit_clean = true }
+            if f.file == "bad_two_stmts.sql" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { hit_two = true }
+            if f.file == "bad_newline.sql" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { hit_nl = true }
+            if f.file == "bad_py_multiline.py" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { hit_py_ml = true }
+            if f.file == "clean_py_select.py" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { hit_py_clean = true }
+        }
+        assert !hit_clean
+        assert hit_two
+        assert hit_nl
+        assert hit_py_ml
+        assert !hit_py_clean
+    }
+}
+
+test "v180_qa_regression_6_flaky_timer_per_fn_and_timer_only_monkeypatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa6-flaky-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_sibling_env = "import time\n"
+        bad_sibling_env.push("def test_env_only(monkeypatch):\n")
+        bad_sibling_env.push("    monkeypatch.setenv('APP_ENV', 'test')\n")
+        bad_sibling_env.push("    assert True != False\n\n")
+        bad_sibling_env.push("def test_flaky_sleep():\n")
+        bad_sibling_env.push("    time.sleep(0.5)\n")
+        bad_sibling_env.push("    assert worker_ready() == expected\n")
+
+        let bad_same_fn_env = "import time\n"
+        bad_same_fn_env.push("def test_flaky_with_setenv(monkeypatch):\n")
+        bad_same_fn_env.push("    monkeypatch.setenv('MODE', 'ci')\n")
+        bad_same_fn_env.push("    time.sleep(0.2)\n")
+        bad_same_fn_env.push("    assert worker_ready() == expected\n")
+
+        let clean_timer_patch = "import time\n"
+        clean_timer_patch.push("def test_mocked_sleep(monkeypatch):\n")
+        clean_timer_patch.push("    monkeypatch.setattr(time, 'sleep', lambda _: None)\n")
+        clean_timer_patch.push("    time.sleep(0.5)\n")
+        clean_timer_patch.push("    assert worker_ready() == expected\n")
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("tests/test_bad_sibling.py", bad_sibling_env),
+            ("tests/test_bad_setenv.py", bad_same_fn_env),
+            ("tests/test_clean_mock.py", clean_timer_patch),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: true,
+        })?
+        let hit_sibling = false
+        let hit_setenv = false
+        let hit_clean = false
+        for f in rep.findings {
+            if f.file == "tests/test_bad_sibling.py" && f.hazard == "FLAKY_TIMER_TEST" { hit_sibling = true }
+            if f.file == "tests/test_bad_setenv.py" && f.hazard == "FLAKY_TIMER_TEST" { hit_setenv = true }
+            if f.file == "tests/test_clean_mock.py" && f.hazard == "FLAKY_TIMER_TEST" { hit_clean = true }
+        }
+        assert hit_sibling
+        assert hit_setenv
+        assert !hit_clean
+    }
+}
+
+test "v180_qa_regression_7_blood_pgid_comment_and_string_immunity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa7-pgid-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_comment = "namespace qa7\npub fn run_with_timeout(cmd: str, timeout_ms: u64) {\n    let child = std.sys.Process.spawn(cmd)\n    if elapsed > timeout_ms { child.kill() }\n    // TODO implement killpg()\n}\n"
+        let bad_string = "namespace qa7s\npub fn run_with_timeout_str(cmd: str, timeout_ms: u64) {\n    let child = std.sys.Process.spawn(cmd)\n    let note = \"TODO implement killpg()\"\n    if elapsed > timeout_ms { child.kill() }\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_comment.blood", bad_comment),
+            ("bad_string.blood", bad_string),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_comment = false
+        let hit_string = false
+        for f in rep.findings {
+            if f.file == "bad_comment.blood" && f.hazard == "BLOOD_PGID_CLEANUP" { hit_comment = true }
+            if f.file == "bad_string.blood" && f.hazard == "BLOOD_PGID_CLEANUP" { hit_string = true }
+        }
+        assert hit_comment
+        assert hit_string
+    }
+}
+
+test "v180_qa_regression_8_blood_symlink_exec_escape_dirs_vs_interpreters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa8-sym-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_dirs = "namespace qa8\npub fn open_examples(root: str) -> str {\n    let a = canonicalize(std.path.join(root, \"python_examples\"))\n    let b = canonicalize(std.path.join(root, \"python_docs\"))\n    a\n}\n"
+        let bad_interp = "namespace qa8b\npub fn resolve_interp(root: str) -> str {\n    let p = canonicalize(std.path.join(root, \".venv/bin/python\"))\n    p\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_dirs.blood", clean_dirs),
+            ("bad_interp.blood", bad_interp),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_clean = false
+        let hit_bad = false
+        for f in rep.findings {
+            if f.file == "clean_dirs.blood" && f.hazard == "BLOOD_SYMLINK_EXEC_ESCAPE" { hit_clean = true }
+            if f.file == "bad_interp.blood" && f.hazard == "BLOOD_SYMLINK_EXEC_ESCAPE" { hit_bad = true }
+        }
+        assert !hit_clean
+        assert hit_bad
+    }
+}
+
+test "v180_qa_regression_9_blood_stale_index_pop_return_and_reassigned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa9-idx-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_pop = "namespace qa9a\npub fn bad_forward_pop(mut rows: Vec<i64>) {\n    for i in 0..rows.len() {\n        if rows[i] < 0 { rows.pop() }\n    }\n}\n"
+        let clean_return = "namespace qa9b\npub fn clean_remove_return(mut items: Vec<i64>, target: i64) {\n    for i in 0..items.len() {\n        if items[i] == target {\n            items.remove(i)\n            return\n        }\n    }\n}\n"
+        let clean_break = "namespace qa9c\npub fn clean_remove_break(mut items: Vec<i64>, target: i64) {\n    for i in 0..items.len() {\n        if items[i] == target {\n            items.remove(i)\n            break\n        }\n    }\n}\n"
+        let clean_reassigned = "namespace qa9d\npub fn clean_reassigned_idx(mut items: Vec<i64>) -> i64 {\n    let saved_idx = 2u64\n    items.remove(0u64)\n    saved_idx = 1u64\n    items[saved_idx]\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_pop.blood", bad_pop),
+            ("clean_return.blood", clean_return),
+            ("clean_break.blood", clean_break),
+            ("clean_reassigned.blood", clean_reassigned),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_pop = false
+        let hit_return = false
+        let hit_break = false
+        let hit_reassigned = false
+        for f in rep.findings {
+            if f.file == "bad_pop.blood" && f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { hit_pop = true }
+            if f.file == "clean_return.blood" && f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { hit_return = true }
+            if f.file == "clean_break.blood" && f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { hit_break = true }
+            if f.file == "clean_reassigned.blood" && f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { hit_reassigned = true }
+        }
+        assert hit_pop
+        assert !hit_return
+        assert !hit_break
+        assert !hit_reassigned
+    }
+}
+
+test "v180_qa_regression_10_cli_help_lists_sql_shell_and_abs_repo_rule" {
+    let usage = usage_text()
+    assert usage.contains("SQL")
+    assert usage.contains("Shell")
+    let scan_help = command_help("scan")
+    assert scan_help.contains("external absolute")
+    let pr_help = command_help("pr-check")
+    assert pr_help.contains("external absolute")
 }

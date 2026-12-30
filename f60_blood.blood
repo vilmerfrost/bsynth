@@ -217,11 +217,46 @@ priv fn check_blood_pipe_deadlock(
 // 3. BLOOD_SYMLINK_EXEC_ESCAPE
 // ============================================================================
 
-priv fn f60_is_python_venv_expr(ctx_low: str) -> bool {
-    has_any_marker(ctx_low, [
-        "python", "venv", "virtualenv", "interp", "py_bin", "py_exe", "py_path",
-        "pytest", "btest_python", "sys_executable", "venv_bin", "bin/py",
-    ])
+priv fn f60_has_python_exec_token(ctx_low: str) -> bool {
+    // Reject non-interpreter directory/asset names like `python_examples`, `python_docs`, `python_tests`.
+    if has_any_marker(ctx_low, [
+        "python_examples", "python_docs", "python_tests", "python_fixtures",
+        "python_samples", "python_dir", "python_root", "python_repo",
+        "python_src", "python_pkg", "python_lib", "python_modules",
+        "python_files", "python_project", "python-examples", "python-docs",
+    ]) {
+        return false
+    }
+    if has_any_marker(ctx_low, [
+        "venv", "virtualenv", "venv_bin", "venv_python", "venv_py",
+        "bin/python", "bin\\python", "scripts/python", "scripts\\python",
+        "bin/py", "bin/pytest", "python3", "python2", "python.exe", "pythonw",
+        "python_exe", "python_bin", "python_path", "python_cmd", "python_interp",
+        "py_bin", "py_exe", "py_path", "py_cmd", "py_interp",
+        "btest_python", "sys_executable", "sys.executable",
+        "interpreter", "interp_path", "interp_bin", "interp_exe",
+    ]) {
+        return true
+    }
+    // Exact variable or `_python` identifier suffix (e.g. `canonicalize(python)` or `resolve_python`),
+    // or `"python"` combined with `bin` / `scripts` / `exe` / `interp`.
+    let n = ctx_low.len()
+    let pos: u64 = 0u64
+    while pos + 6u64 <= n {
+        let .Some(rel) = find_substr(ctx_low[pos..n], "python") else { break }
+        let at = pos + rel
+        let after = at + 6u64
+        let right_ok = after >= n || !is_ident_byte(ctx_low.byte(after))
+        if right_ok {
+            let quoted = (at > 0u64 && (ctx_low.byte(at - 1u64) == 34u8 || ctx_low.byte(at - 1u64) == 39u8))
+                && (after < n && (ctx_low.byte(after) == 34u8 || ctx_low.byte(after) == 39u8))
+            if !quoted || has_any_marker(ctx_low, ["bin", "scripts", "exe", "interp", "venv"]) {
+                return true
+            }
+        }
+        pos = at + 1u64
+    }
+    false
 }
 
 priv fn check_blood_symlink_exec_escape(
@@ -230,7 +265,7 @@ priv fn check_blood_symlink_exec_escape(
     mut out: Vec<RawFinding>,
 ) {
     let fn_low = to_ascii_lower(blk.name)
-    let fn_is_py_ctx = f60_is_python_venv_expr(fn_low)
+    let fn_is_py_ctx = f60_has_python_exec_token(fn_low)
 
     for ln in blk.lines {
         let stripped = strip_string_literals(ln.code)
@@ -239,9 +274,11 @@ priv fn check_blood_symlink_exec_escape(
                 if find_substr(ln.code, call) is .Some(pos) {
                     let arg = extract_first_arg_expr(ln.code, pos + call.len() - 1u64)
                     let arg_low = to_ascii_lower(arg)
-                    let line_low = to_ascii_lower(ln.code)
-                    if f60_is_python_venv_expr(arg_low)
-                        || (fn_is_py_ctx && has_any_marker(line_low, ["bin", "exe", "path", "cmd", "python", "venv", "interp"]))
+                    let arg_is_non_exec_dir = has_any_marker(arg_low, [
+                        "examples", "docs", "fixtures", "samples", "tests",
+                    ]) && !has_any_marker(arg_low, ["venv", "bin/python", "python3", "python_exe", "interpreter", "sys.executable"])
+                    if !arg_is_non_exec_dir && (f60_has_python_exec_token(arg_low)
+                        || (fn_is_py_ctx && has_any_marker(arg_low, ["bin", "exe", "path", "cmd", "python", "venv", "interp"])))
                     {
                         let target = if arg.is_empty() { call.clone() } else { redact_secret_snippet(arg) }
                         out.push(RawFinding {
@@ -493,6 +530,59 @@ priv fn f60_extract_let_binding(stripped: str) -> Option<str> {
     .Some(name)
 }
 
+priv fn f60_line_is_return_or_break(code: str) -> bool {
+    let t = code.trim()
+    t == "return" || t == "break"
+        || t.starts_with("return ") || t.starts_with("return;") || t.starts_with("return(")
+        || t.starts_with("break ") || t.starts_with("break;")
+}
+
+priv fn f60_drop_immediately_exits_loop(blk: FnBlock, idx: u64, stripped: str) -> bool {
+    let trimmed = stripped.trim()
+    if trimmed.starts_with("return ") || trimmed.contains("; return") || trimmed.contains("; break")
+        || trimmed.contains(";return") || trimmed.contains(";break")
+    {
+        return true
+    }
+    if idx + 1u64 < blk.lines.len() {
+        let next_s = strip_string_literals(blk.lines[idx + 1u64].code)
+        if f60_line_is_return_or_break(next_s) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn f60_extract_assigned_var(stripped: str) -> Option<str> {
+    let trimmed = stripped.trim()
+    if trimmed.starts_with("let ") || trimmed.starts_with("if ") || trimmed.starts_with("while ") || trimmed.starts_with("for ") {
+        return .None
+    }
+    let n = trimmed.len()
+    let end: u64 = 0u64
+    while end < n && is_ident_byte(trimmed.byte(end)) { end += 1u64 }
+    if end == 0u64 { return .None }
+    let name = trimmed[0..end].clone()
+    let rest = trimmed[end..n].trim()
+    if rest.starts_with("+=") || rest.starts_with("-=") || rest.starts_with("*=") || rest.starts_with("/=") {
+        return .Some(name)
+    }
+    if rest.starts_with("=") && !rest.starts_with("==") && !rest.starts_with("=>") {
+        return .Some(name)
+    }
+    .None
+}
+
+priv fn f60_upsert_line_entry(mut list: Vec<(str, u64)>, name: str, line_no: u64) {
+    for i in 0..list.len() {
+        if list[i].0 == name {
+            list[i] = (name.clone(), line_no)
+            return
+        }
+    }
+    list.push((name.clone(), line_no))
+}
+
 priv fn check_blood_stale_index_after_drop(
     rel_file: str,
     blk: FnBlock,
@@ -503,7 +593,7 @@ priv fn check_blood_stale_index_after_drop(
     // Active forward-index loops: `(depth_before, idx_var, col_hint, start_line_idx)`
     let fwd_loops = Vec.new<(i64, str, str, u64)>()
 
-    // Case A: Mutating/removing elements from a collection during forward-index iteration.
+    // Case A: Mutating/removing elements from a collection during forward-index iteration (including `.pop()`).
     for idx in 0..n {
         let ln = blk.lines[idx]
         let stripped = strip_string_literals(ln.code)
@@ -518,36 +608,34 @@ priv fn check_blood_stale_index_after_drop(
         if !fwd_loops.is_empty() {
             let (_, ivar, col_hint, loop_start) = fwd_loops[fwd_loops.len() - 1u64]
             if f60_find_collection_drop(stripped) is .Some((recv, meth)) {
-                if meth != "pop" {
-                    let loop_body = ""
-                    let j = loop_start
-                    while j < n && j < loop_start + 60u64 {
-                        loop_body.push(strip_string_literals(blk.lines[j].code))
-                        loop_body.push("\n")
-                        j += 1u64
-                    }
-                    let indexed_in_loop = (!col_hint.is_empty() && recv == col_hint)
-                        || loop_body.contains("${recv}[")
-                        || meth == "swap_remove"
-                    let adjusts_idx = loop_body.contains("${ivar} -= 1")
-                        || loop_body.contains("${ivar} = ${ivar} - 1")
-                        || (loop_body.contains("else {") && loop_body.contains("${ivar} += 1"))
-                        || loop_body.contains("break")
-                    if indexed_in_loop && !adjusts_idx {
-                        out.push(RawFinding {
-                            kind: .BloodStaleIndexAfterDrop,
-                            severity: "HIGH",
-                            confidence: "high",
-                            file: rel_file.clone(),
-                            line: ln.line_no,
-                            function: blk.name.clone(),
-                            detail: "Mutates collection `${recv}.${meth}(...)` during forward-index loop over `${ivar}` in `${blk.name}` — shifts indices, skips elements, or traps out-of-bounds",
-                            snippet: redact_secret_snippet(ln.raw),
-                            evidence_target: "${recv}.${meth}",
-                            evidence_exception: "collection drop shifts remaining indices during forward-index iteration",
-                        })
-                        return
-                    }
+                let loop_body = ""
+                let j = loop_start
+                while j < n && j < loop_start + 60u64 {
+                    loop_body.push(strip_string_literals(blk.lines[j].code))
+                    loop_body.push("\n")
+                    j += 1u64
+                }
+                let indexed_in_loop = (!col_hint.is_empty() && recv == col_hint)
+                    || loop_body.contains("${recv}[")
+                    || meth == "swap_remove"
+                let adjusts_idx = loop_body.contains("${ivar} -= 1")
+                    || loop_body.contains("${ivar} = ${ivar} - 1")
+                    || (loop_body.contains("else {") && loop_body.contains("${ivar} += 1"))
+                    || f60_drop_immediately_exits_loop(blk, idx, stripped)
+                if indexed_in_loop && !adjusts_idx {
+                    out.push(RawFinding {
+                        kind: .BloodStaleIndexAfterDrop,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: "Mutates collection `${recv}.${meth}(...)` during forward-index loop over `${ivar}` in `${blk.name}` — shifts indices, skips elements, or traps out-of-bounds",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: "${recv}.${meth}",
+                        evidence_exception: "collection drop shifts remaining indices during forward-index iteration",
+                    })
+                    return
                 }
             }
         }
@@ -558,37 +646,19 @@ priv fn check_blood_stale_index_after_drop(
         }
     }
 
-    // Case B: Holding a cached index variable across `remove`/`swap_remove`/`pop`, then indexing `col[cached_idx]`.
-    let cached_indices = Vec.new<str>()
+    // Case B: Holding a cached index variable across `remove`/`swap_remove`/`pop`, then indexing `col[cached_idx]`
+    // without reassigning/recomputing the index after the drop.
+    let cached_indices = Vec.new<(str, u64)>()
     let dropped_cols = Vec.new<(str, u64)>()
     for idx in 0..n {
         let ln = blk.lines[idx]
         let stripped = strip_string_literals(ln.code)
 
-        if f60_find_collection_drop(stripped) is .Some((recv, _)) {
-            if !cached_indices.is_empty() {
-                dropped_cols.push((recv, ln.line_no))
-            }
-            continue
-        }
-
-        if f60_extract_let_binding(stripped) is .Some(var_name) {
-            let vlow = to_ascii_lower(var_name)
-            if vlow == "idx" || vlow == "pos" || vlow == "slot" || vlow.ends_with("_idx")
-                || vlow.ends_with("_index") || vlow.ends_with("_pos") || vlow.starts_with("saved_")
-                || vlow.starts_with("cached_") || vlow.starts_with("target_idx")
-            {
-                if !cached_indices.contains(var_name) {
-                    cached_indices.push(var_name)
-                }
-            }
-        }
-
-        // After a drop on `col`, check if `col[cached_idx]` is indexed without a bounds check.
+        // Check for stale `col[cname]` use before updating any reassignment on this line.
         if !dropped_cols.is_empty() {
             for (col, drop_line) in dropped_cols {
-                for cname in cached_indices {
-                    if stripped.contains("${col}[${cname}]") {
+                for (cname, def_line) in cached_indices {
+                    if def_line < drop_line && stripped.contains("${col}[${cname}]") {
                         let guarded = stripped.contains("${cname} < ${col}.len()")
                             || (idx > 0u64 && strip_string_literals(blk.lines[idx - 1u64].code).contains("${cname} < ${col}.len()"))
                         if !guarded {
@@ -610,6 +680,28 @@ priv fn check_blood_stale_index_after_drop(
                 }
             }
         }
+
+        if f60_find_collection_drop(stripped) is .Some((recv, _)) {
+            if !cached_indices.is_empty() {
+                f60_upsert_line_entry(mut dropped_cols, recv, ln.line_no)
+            }
+        }
+
+        if f60_extract_let_binding(stripped) is .Some(var_name) {
+            let vlow = to_ascii_lower(var_name)
+            if vlow == "idx" || vlow == "pos" || vlow == "slot" || vlow.ends_with("_idx")
+                || vlow.ends_with("_index") || vlow.ends_with("_pos") || vlow.starts_with("saved_")
+                || vlow.starts_with("cached_") || vlow.starts_with("target_idx")
+            {
+                f60_upsert_line_entry(mut cached_indices, var_name, ln.line_no)
+            }
+        } else if f60_extract_assigned_var(stripped) is .Some(var_name) {
+            for ci in 0..cached_indices.len() {
+                if cached_indices[ci].0 == var_name {
+                    cached_indices[ci] = (var_name.clone(), ln.line_no)
+                }
+            }
+        }
     }
 }
 
@@ -621,7 +713,15 @@ priv fn analyze_blood_systems_hazards(
     mut out: Vec<RawFinding>,
 ) {
     if !f60_blood_might_have_hazard(raw_text) { return }
-    let file_low = to_ascii_lower(raw_text)
+    // Build file-level code view with ALL comments and string literals stripped so `// TODO killpg()`
+    // or `"killpg()"` can never suppress `BLOOD_PGID_CLEANUP`.
+    let file_low = ""
+    for blk in blocks {
+        for ln in blk.lines {
+            file_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+            file_low.push("\n")
+        }
+    }
     for blk in blocks {
         let before = out.len()
         check_blood_pgid_cleanup(rel_file, blk, file_low, mut out)

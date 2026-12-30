@@ -121,14 +121,55 @@ priv fn now_epoch_ms() -> u64 needs { std.sys.Clock } {
     if ns > 0i64 { ns.to_u64() / 1000000u64 } else { 0u64 }
 }
 
+priv fn scrub_handle_text(s: str) -> str {
+    bsafe.handle.strip_home_paths(bsafe.redact.redact(bsafe.handle.strip_home_paths(s)))
+}
+
+priv fn scrub_handle_json_value(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null | .Bool { .. } | .Number { .. } => out.push_str(v.encode()),
+        .Str { value } => out.push_str(std.json.encode(scrub_handle_text(value))),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                scrub_handle_json_value(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(std.json.encode(scrub_handle_text(keys[i])))
+                out.push_byte(':')
+                scrub_handle_json_value(values[i], mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Scrubs all macOS/Linux/Windows home paths and secrets recursively across every JSON string value.
+priv fn scrub_handle_payload_json(raw_json: str) -> str {
+    try {
+        let val = std.json.Value.parse(raw_json)?
+        let out = std.bytes.Bytes.with_capacity(raw_json.len())
+        scrub_handle_json_value(val, mut out)
+        std.bytes.Bytes.into_str_lossy(move out)
+    } catch {
+        std.json.Bad { .. } => scrub_handle_text(raw_json),
+    }
+}
+
 priv fn sanitize_coverage_for_handle(cov: bsafe.coverage.ScopeCoverage) -> bsafe.coverage.ScopeCoverage {
     let partial: Option<str> = match cov.partial_reason {
-        .Some(r) => .Some(bsafe.handle.strip_home_paths(r)),
+        .Some(r) => .Some(scrub_handle_text(r)),
         .None => .None,
     }
     bsafe.coverage.ScopeCoverage {
-        requested_scope: bsafe.handle.strip_home_paths(cov.requested_scope),
-        effective_scope: bsafe.handle.strip_home_paths(cov.effective_scope),
+        requested_scope: scrub_handle_text(cov.requested_scope),
+        effective_scope: scrub_handle_text(cov.effective_scope),
         scanned: cov.scanned,
         excluded: cov.excluded,
         omitted: cov.omitted,
@@ -198,10 +239,10 @@ pub fn format_scan_handle_json(r: ScanReport, index_tree: str, trace_id: str) ->
     let safe_trace = if is_safe_handle_name(trace_id) { trace_id.clone() } else { "" }
 
     let sanitized = r.clone()
-    sanitized.repo = bsafe.handle.strip_home_paths(sanitized.repo)
+    sanitized.repo = scrub_handle_text(sanitized.repo)
     sanitized.coverage = sanitize_coverage_for_handle(sanitized.coverage)
-    let payload_json = scan_json_payload(sanitized)
-    let summary = bsafe.handle.strip_home_paths(
+    let payload_json = scrub_handle_payload_json(scan_json_payload(sanitized))
+    let summary = scrub_handle_text(
         "bsynth scan: ${r.total_hazards} hazard(s) (${r.critical_hazards} critical, ${r.high_hazards} high, ${r.medium_hazards} medium, ${r.low_hazards} low) across ${r.files_scanned} file(s)"
     )
     let env = bsafe.handle.HandleEnvelope {
@@ -215,7 +256,7 @@ pub fn format_scan_handle_json(r: ScanReport, index_tree: str, trace_id: str) ->
         summary,
         payload_json,
     }
-    let fallback = "{\"schema_version\":\"bsynth.scan.v1\",\"files_scanned\":${r.files_scanned},\"total_hazards\":${r.total_hazards},\"truncated\":true}"
+    let fallback = scrub_handle_payload_json("{\"schema_version\":\"bsynth.scan.v1\",\"files_scanned\":${r.files_scanned},\"total_hazards\":${r.total_hazards},\"truncated\":true}")
     encode_handle_or_fallback(env, fallback)
 }
 
@@ -243,10 +284,10 @@ pub fn format_pr_check_handle_json(r: PrCheckReport, index_tree: str, trace_id: 
     let safe_trace = if is_safe_handle_name(trace_id) { trace_id.clone() } else { "" }
 
     let sanitized = r.clone()
-    sanitized.repo = bsafe.handle.strip_home_paths(sanitized.repo)
+    sanitized.repo = scrub_handle_text(sanitized.repo)
     sanitized.coverage = sanitize_coverage_for_handle(sanitized.coverage)
-    let payload_json = pr_json_payload(sanitized)
-    let summary = bsafe.handle.strip_home_paths(
+    let payload_json = scrub_handle_payload_json(pr_json_payload(sanitized))
+    let summary = scrub_handle_text(
         "bsynth pr-check (${r.status}): ${r.total_hazards} hazard(s) across ${r.files_scanned} changed file(s)"
     )
     let env = bsafe.handle.HandleEnvelope {
@@ -260,6 +301,6 @@ pub fn format_pr_check_handle_json(r: PrCheckReport, index_tree: str, trace_id: 
         summary,
         payload_json,
     }
-    let fallback = "{\"schema_version\":\"bsynth.pr_check.v1\",\"status\":${std.json.encode(r.status)},\"files_scanned\":${r.files_scanned},\"total_hazards\":${r.total_hazards},\"truncated\":true}"
+    let fallback = scrub_handle_payload_json("{\"schema_version\":\"bsynth.pr_check.v1\",\"status\":${std.json.encode(r.status)},\"files_scanned\":${r.files_scanned},\"total_hazards\":${r.total_hazards},\"truncated\":true}")
     encode_handle_or_fallback(env, fallback)
 }

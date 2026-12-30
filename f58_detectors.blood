@@ -44,8 +44,8 @@ priv fn f58_might_have_hazard(text: str, lang: SourceLang, rel_file: str) -> boo
             {
                 return true
             }
-            if (text.contains("UPDATE ") || text.contains("update ") || text.contains("UPDATE\n") || text.contains("update\n"))
-                && (text.contains("SET ") || text.contains("set ") || text.contains("SET\n") || text.contains("set\n"))
+            if (text.contains("UPDATE") || text.contains("update") || text.contains("Update"))
+                && (text.contains("SET") || text.contains("set") || text.contains("Set"))
             {
                 return true
             }
@@ -59,8 +59,8 @@ priv fn f58_might_have_hazard(text: str, lang: SourceLang, rel_file: str) -> boo
         },
         .Python => {
             if text.contains("async def ") && text.contains("await ") { return true }
-            if (text.contains("UPDATE ") || text.contains("update ") || text.contains("UPDATE\n") || text.contains("update\n"))
-                && (text.contains("SET ") || text.contains("set ") || text.contains("SET\n") || text.contains("set\n"))
+            if (text.contains("UPDATE") || text.contains("update") || text.contains("Update"))
+                && (text.contains("SET") || text.contains("set") || text.contains("Set"))
             {
                 return true
             }
@@ -72,8 +72,8 @@ priv fn f58_might_have_hazard(text: str, lang: SourceLang, rel_file: str) -> boo
             false
         },
         .Go | .Rust | .Blood => {
-            (text.contains("UPDATE ") || text.contains("update ") || text.contains("UPDATE\n") || text.contains("update\n"))
-                && (text.contains("SET ") || text.contains("set ") || text.contains("SET\n") || text.contains("set\n"))
+            (text.contains("UPDATE") || text.contains("update") || text.contains("Update"))
+                && (text.contains("SET") || text.contains("set") || text.contains("Set"))
         },
         .GhWorkflow | .Bicep | .Shell => false,
     }
@@ -91,6 +91,7 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
     let out = Vec.new<SourceLine>()
     let in_blk = false
     let in_py_triple: u8 = 0u8
+    let in_mid_triple: u8 = 0u8
     let line_no: u64 = 0u64
 
     for raw_ln in eff_text.lines() {
@@ -100,6 +101,14 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
             if in_py_triple != 0u8 {
                 let delim = if in_py_triple == 34u8 { "\"\"\"" } else { "'''" }
                 if trimmed.contains(delim) { in_py_triple = 0u8 }
+                continue
+            }
+            if in_mid_triple != 0u8 {
+                let delim = if in_mid_triple == 34u8 { "\"\"\"" } else { "'''" }
+                if trimmed.contains(delim) { in_mid_triple = 0u8 }
+                if !trimmed.is_empty() {
+                    out.push(SourceLine { line_no, indent: indent_width(raw_ln), code: trimmed.clone(), raw: trimmed })
+                }
                 continue
             }
             if trimmed.starts_with("\"\"\"") {
@@ -113,6 +122,13 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
                 continue
             }
             let code = strip_line_comment(raw_ln, .Python).trim()
+            if find_substr(code, "\"\"\"") is .Some(tp) {
+                let after = code[(tp + 3u64)..code.len()]
+                if !after.contains("\"\"\"") { in_mid_triple = 34u8 }
+            } else if find_substr(code, "'''") is .Some(tp) {
+                let after = code[(tp + 3u64)..code.len()]
+                if !after.contains("'''") { in_mid_triple = 39u8 }
+            }
             if !code.is_empty() {
                 out.push(SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() })
             }
@@ -155,34 +171,199 @@ priv fn f58_strip_sql_line_comment(line: str) -> str {
 // 1. MULTI_TAB_IDENTITY_RACE (JS / TS / Vue)
 // ============================================================================
 
+priv fn f58_split_key_tokens(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) {
+            if cur.len() > 0u64 {
+                out.push(std.bytes.Bytes.into_str_lossy(move cur))
+                cur = std.bytes.Bytes.new()
+            }
+            continue
+        }
+        if cur.len() > 0u64 && std.text.is_ascii_upper(b) {
+            let prev = raw.byte(i - 1u64)
+            let next_lower = i + 1u64 < n && std.text.is_ascii_lower(raw.byte(i + 1u64))
+            if std.text.is_ascii_lower(prev) || (std.text.is_ascii_upper(prev) && next_lower) {
+                out.push(std.bytes.Bytes.into_str_lossy(move cur))
+                cur = std.bytes.Bytes.new()
+            }
+        }
+        cur.push_byte(std.text.ascii_lower(b))
+    }
+    if cur.len() > 0u64 {
+        out.push(std.bytes.Bytes.into_str_lossy(move cur))
+    }
+    out
+}
+
 priv fn f58_is_identity_storage_key(key_raw: str) -> bool {
-    let low = to_ascii_lower(key_raw)
+    let trimmed = key_raw.trim()
+    while trimmed.len() >= 2u64
+        && ((trimmed.starts_with("'") && trimmed.ends_with("'"))
+            || (trimmed.starts_with("\"") && trimmed.ends_with("\""))
+            || (trimmed.starts_with("`") && trimmed.ends_with("`")))
+    {
+        trimmed = trimmed[1..(trimmed.len() - 1u64)].trim()
+    }
+    let low = to_ascii_lower(trimmed)
     if low.is_empty() { return false }
-    // Benign UI preference keys never represent cross-tab auth/tenant identity.
-    for benign in ["theme", "dark_mode", "darkmode", "sidebar", "collapsed", "locale", "language", "i18n", "sort", "filter", "columns", "draft", "zoom", "volume", "panel", "layout", "onboarding", "dismissed", "cookie_consent", "fontsize", "font_size"] {
-        if low.contains(benign) && !has_any_marker(low, ["user", "auth", "session", "tenant", "token", "account", "identity", "org"]) {
-            return false
+
+    let tokens = f58_split_key_tokens(trimmed)
+
+    // Always exclude UI preference keys (even when prefixed like `userTheme`, `userPrefs`, `accountLayout`).
+    for tok in tokens {
+        for pref_tok in [
+            "theme", "themes", "pref", "prefs", "preference", "preferences",
+            "layout", "layouts", "sidebar", "locale", "locales",
+            "lang", "language", "languages", "i18n",
+            "font", "fonts", "fontsize",
+            "color", "colors", "colour", "colours", "palette",
+            "mode", "darkmode", "lightmode",
+            "collapsed", "sort", "filter", "columns", "draft", "zoom",
+            "volume", "panel", "onboarding", "dismissed", "consent", "density",
+        ] {
+            if tok == pref_tok { return false }
         }
     }
+    if has_any_marker(low, [
+        "theme", "sidebar", "layout", "locale", "fontsize", "font_size",
+        "darkmode", "dark_mode", "lightmode", "light_mode",
+        "color", "colour", "cookie_consent",
+    ]) {
+        return false
+    }
+    if (low.contains("pref") && !low.contains("prefix"))
+        || low.ends_with("lang") || low.ends_with("language")
+        || low.ends_with("font") || low.ends_with("mode")
+    {
+        return false
+    }
+
+    // Match real identity/auth/session/tenant/account keys by token or known compound.
+    let has_org = false
+    let has_id_or_active = false
+    for tok in tokens {
+        if tok == "org" { has_org = true }
+        if tok == "id" || tok == "active" || tok == "current" { has_id_or_active = true }
+        for id_tok in [
+            "user", "users", "userid", "currentuser",
+            "session", "sessionid", "auth",
+            "tenant", "tenantid", "activetenant",
+            "account", "accountid", "identity", "profile",
+            "token", "jwt", "bearer",
+            "orgid", "organization", "workspace",
+            "actor", "principal", "role", "uid",
+            "login", "loggedin", "impersonate", "impersonated",
+        ] {
+            if tok == id_tok { return true }
+        }
+    }
+    if has_org && has_id_or_active { return true }
     has_any_marker(low, [
-        "user", "session", "auth", "tenant", "account", "identity", "profile",
-        "token", "jwt", "bearer", "org_id", "orgid", "organization", "workspace",
-        "actor", "principal", "role", "uid", "userid", "user_id", "tenant_id",
-        "tenantid", "session_id", "sessionid", "current_user", "currentuser",
-        "active_tenant", "activetenant", "logged_in", "loggedin", "login",
+        "currentuser", "activetenant", "sessionid", "sessiontoken",
+        "authtoken", "userid", "tenantid", "accountid", "orgid",
+        "userprofile", "authuser", "loggedin",
     ])
 }
 
-priv fn f58_has_cross_tab_guard(slines: Vec<SourceLine>) -> bool {
-    let full = ""
-    for ln in slines {
-        full.push(to_ascii_lower(ln.code))
-        full.push("\n")
+priv fn f58_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn f58_ascii_eq_at(s: str, at: u64, lower_lit: str) -> bool {
+    let n = lower_lit.len()
+    if at + n > s.len() { return false }
+    for k in 0..n {
+        if std.text.ascii_lower(s.byte(at + k)) != lower_lit.byte(k) { return false }
     }
-    if has_any_marker(full, [
-        "addeventlistener('storage'",
-        "addeventlistener(\"storage\"",
-        "addeventlistener(`storage`",
+    true
+}
+
+priv fn f58_has_cross_tab_guard(slines: Vec<SourceLine>) -> bool {
+    let joined = ""
+    for ln in slines {
+        joined.push(ln.code)
+        joined.push("\n")
+    }
+    let n = joined.len()
+    let code_only = std.bytes.Bytes.with_capacity(n)
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let esc = false
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = joined.byte(i)
+        if esc {
+            esc = false
+            code_only.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq || in_bt) {
+            esc = true
+            code_only.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+        if b == 39u8 && !in_dq && !in_bt {
+            in_sq = !in_sq
+            code_only.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 34u8 && !in_sq && !in_bt {
+            in_dq = !in_dq
+            code_only.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 96u8 && !in_sq && !in_dq {
+            in_bt = !in_bt
+            code_only.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if in_sq || in_dq || in_bt {
+            code_only.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+
+        // Match real `addEventListener(<ws/newlines> 'storage' | "storage" | `storage`, ...)` outside strings.
+        if (b == 97u8 || b == 65u8)
+            && (i == 0u64 || !is_ident_byte(joined.byte(i - 1u64)))
+            && f58_ascii_eq_at(joined, i, "addeventlistener")
+        {
+            let k = i + 16u64
+            while k < n && f58_is_ws_byte(joined.byte(k)) { k += 1u64 }
+            if k < n && joined.byte(k) == 40u8 {
+                k += 1u64
+                while k < n && f58_is_ws_byte(joined.byte(k)) { k += 1u64 }
+                if k < n {
+                    let q = joined.byte(k)
+                    if (q == 39u8 || q == 34u8 || q == 96u8)
+                        && k + 8u64 < n
+                        && f58_ascii_eq_at(joined, k + 1u64, "storage")
+                        && joined.byte(k + 8u64) == q
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+
+        code_only.push_byte(std.text.ascii_lower(b))
+        i += 1u64
+    }
+
+    let code_low = std.bytes.Bytes.into_str_lossy(move code_only)
+    if has_any_marker(code_low, [
         "window.onstorage",
         "onstorage =",
         "onstorage=",
@@ -192,8 +373,8 @@ priv fn f58_has_cross_tab_guard(slines: Vec<SourceLine>) -> bool {
     ]) {
         return true
     }
-    // Version / tab-token verification alongside localStorage.
-    if has_any_marker(full, [
+    // Version / tab-token verification alongside localStorage (in real code, never inside strings).
+    if has_any_marker(code_low, [
         "tabtoken", "tab_token", "tabid", "tab_id", "sessionversion", "session_version",
         "authversion", "auth_version", "identityversion", "identity_version",
         "storageversion", "storage_version", "synctabs", "sync_tabs",
@@ -320,54 +501,95 @@ priv fn analyze_multi_tab_identity_race(
 // 2. CANCELLED_STATE_COMMIT (Vue / TS / JS / Python)
 // ============================================================================
 
-priv fn f58_js_line_has_cancel_check(stripped_low: str) -> bool {
-    if has_any_marker(stripped_low, [
+priv fn f58_js_has_cancel_cond(stripped_low: str) -> bool {
+    has_any_marker(stripped_low, [
         ".aborted",
         "isaborted",
         "signal?.aborted",
-        "if (cancelled",
-        "if (!cancelled",
-        "if (canceled",
-        "if (!canceled",
-        "if (isunmounted",
-        "if (!isunmounted",
-        "if (unmounted",
-        "if (!unmounted",
-        "if (disposed",
-        "if (!disposed",
-        "if (isdisposed",
-        "if (!isdisposed",
-        "if (active",
-        "if (!active",
-        "if (isactive",
-        "if (!isactive",
-        "if (mounted",
-        "if (!mounted",
-        "if (ismounted",
-        "if (!ismounted",
-        "if (ignore",
-        "if (!ignore",
-        "if (ignored",
-        "if (!ignored",
-        "if (stale",
-        "if (!stale",
-        "if (isstale",
-        "if (!isstale",
-        "if (this.disposed",
-        "if (this.unmounted",
-        "cancelled ?",
-        "!cancelled &&",
-        "active &&",
-        "mounted &&",
-        "!ignore &&",
-        "!signal.aborted",
-    ]) {
-        return true
+        "cancelled",
+        "canceled",
+        "isunmounted",
+        "unmounted",
+        "disposed",
+        "isdisposed",
+        "isactive",
+        "ismounted",
+        "active",
+        "mounted",
+        "ignore",
+        "ignored",
+        "stale",
+        "isstale",
+        "!== reqseq",
+        "!== seq",
+        "!== requestid",
+        "!== reqid",
+        "!== latestid",
+        "!== currentid",
+        "!== seqref",
+        "=== reqseq",
+        "=== seq",
+        "=== requestid",
+        "=== reqid",
+        "=== latestid",
+        "=== currentid",
+        "=== seqref",
+    ])
+}
+
+priv fn f58_js_is_if_cond_line(trimmed_low: str) -> bool {
+    trimmed_low.starts_with("if (")
+        || trimmed_low.starts_with("if(")
+        || trimmed_low.starts_with("else if (")
+        || trimmed_low.starts_with("else if(")
+}
+
+priv fn f58_js_line_has_exit_stmt(trimmed_low: str) -> bool {
+    trimmed_low == "return" || trimmed_low == "return;"
+        || trimmed_low == "break" || trimmed_low == "break;"
+        || trimmed_low == "continue" || trimmed_low == "continue;"
+        || trimmed_low.starts_with("return ")
+        || trimmed_low.starts_with("throw ")
+        || trimmed_low.starts_with("break ")
+        || trimmed_low.starts_with("continue ")
+        || has_any_marker(trimmed_low, [") return", "){ return", ") { return", "; return", ") break", ") { break", "; break", ") throw ", ") { throw ", "; throw "])
+}
+
+priv fn f58_js_is_early_exit_guard(blk_lines: Vec<SourceLine>, idx: u64) -> bool {
+    let low = to_ascii_lower(web_strip_strings(blk_lines[idx].code)).trim()
+    if low.contains("throwifaborted(") { return true }
+    if !f58_js_is_if_cond_line(low) || !f58_js_has_cancel_cond(low) { return false }
+    if f58_js_line_has_exit_stmt(low) { return true }
+    let (d0, saw_open) = count_braces_outside_strings(blk_lines[idx].code)
+    let n = blk_lines.len()
+    if !saw_open {
+        if idx + 1u64 < n {
+            let next_low = to_ascii_lower(web_strip_strings(blk_lines[idx + 1u64].code)).trim()
+            return f58_js_line_has_exit_stmt(next_low)
+        }
+        return false
     }
-    if has_any_marker(stripped_low, ["!== reqseq", "!== seq", "!== requestid", "!== reqid", "!== latestid", "!== currentid", "!== seqref"]) {
-        return true
+    let depth = d0
+    let j = idx + 1u64
+    while j < n && j <= idx + 6u64 && depth > 0i64 {
+        let jlow = to_ascii_lower(web_strip_strings(blk_lines[j].code)).trim()
+        if f58_js_line_has_exit_stmt(jlow) { return true }
+        let (dj, _) = count_braces_outside_strings(blk_lines[j].code)
+        depth = depth + dj
+        j += 1u64
     }
     false
+}
+
+priv fn f58_js_is_guarded_commit_line(trimmed_low: str) -> bool {
+    if trimmed_low.starts_with("console.") || trimmed_low.starts_with("logger.") {
+        return false
+    }
+    if !f58_js_has_cancel_cond(trimmed_low) { return false }
+    f58_js_is_if_cond_line(trimmed_low)
+        || trimmed_low.contains("&&")
+        || trimmed_low.contains(" ? ")
+        || trimmed_low.contains("?")
 }
 
 priv fn f58_js_line_has_state_commit(stripped: str) -> bool {
@@ -429,26 +651,52 @@ priv fn f58_check_js_cancellable_block(
     let saw_signal_fetch = false
     let checked_after_await = false
     let cleanup_brace_depth: i64 = 0i64
+    let blk_brace_depth: i64 = 0i64
+    let guarded_until_depth: Option<i64> = .None
+    let guard_next_line = false
 
-    for ln in blk_lines {
+    for idx in 0..blk_lines.len() {
+        let ln = blk_lines[idx]
         let stripped = web_strip_strings(ln.code)
         let low = to_ascii_lower(stripped)
+        let trimmed_low = low.trim()
+        let (d, _) = count_braces_outside_strings(ln.code)
+
         if cleanup_brace_depth > 0i64 {
-            let (d, _) = count_braces_outside_strings(ln.code)
             cleanup_brace_depth = cleanup_brace_depth + d
             if cleanup_brace_depth < 0i64 { cleanup_brace_depth = 0i64 }
+            blk_brace_depth = blk_brace_depth + d
             continue
         }
         if low.contains("return () =>") || low.contains("return ()=>") || low.contains("return function")
             || low.contains("oncleanup(") || low.contains("onwatchercleanup(") || low.contains("onunmounted(")
         {
-            let (d, _) = count_braces_outside_strings(ln.code)
             if d > 0i64 { cleanup_brace_depth = d }
+            blk_brace_depth = blk_brace_depth + d
             continue
         }
-        if f58_js_line_has_cancel_check(low) {
-            checked_after_await = true
+
+        let line_guarded = guard_next_line
+        guard_next_line = false
+        let in_guarded_block = match guarded_until_depth {
+            .Some(gd) => blk_brace_depth > gd,
+            .None => false,
         }
+
+        if f58_js_is_early_exit_guard(blk_lines, idx) {
+            checked_after_await = true
+            line_guarded = true
+        } else if f58_js_is_guarded_commit_line(trimmed_low) {
+            line_guarded = true
+            if f58_js_is_if_cond_line(trimmed_low) {
+                if d > 0i64 && guarded_until_depth.is_none() {
+                    guarded_until_depth = .Some(blk_brace_depth)
+                } else if d == 0i64 && !f58_js_line_has_state_commit(stripped) {
+                    guard_next_line = true
+                }
+            }
+        }
+
         if low.contains("await ") {
             if f58_js_await_passes_signal(low) {
                 saw_signal_fetch = true
@@ -457,13 +705,12 @@ priv fn f58_check_js_cancellable_block(
                 ()
             } else {
                 saw_unguarded_await = true
-                // A check on the same line as `if (!cancelled) setUser(await r.json())` guards that commit!
-                if !f58_js_line_has_cancel_check(low) {
+                if !line_guarded && !in_guarded_block {
                     checked_after_await = false
                 }
             }
         }
-        if saw_unguarded_await && !checked_after_await && f58_js_line_has_state_commit(stripped) {
+        if saw_unguarded_await && !checked_after_await && !line_guarded && !in_guarded_block && f58_js_line_has_state_commit(stripped) {
             if !reported_lines.contains(ln.line_no) {
                 reported_lines.push(ln.line_no)
                 out.push(RawFinding {
@@ -479,6 +726,13 @@ priv fn f58_check_js_cancellable_block(
                     evidence_exception: "post-await state commit without checking signal.aborted or cancelled flag inside cancellable/effect lifecycle",
                 })
                 return
+            }
+        }
+
+        blk_brace_depth = blk_brace_depth + d
+        if guarded_until_depth is .Some(gd) {
+            if blk_brace_depth <= gd {
+                guarded_until_depth = .None
             }
         }
     }
@@ -572,25 +826,42 @@ priv fn analyze_cancelled_state_commit_py(
 
         let saw_await = false
         let checked_after = false
+        let guard_indent: Option<u64> = .None
         for li in 1..blk.lines.len() {
             let ln = blk.lines[li]
+            if guard_indent is .Some(gi) {
+                if ln.indent <= gi { guard_indent = .None }
+            }
             let stripped = strip_string_literals(ln.code)
-            let low = to_ascii_lower(stripped)
-            if has_any_marker(low, [
+            let low = to_ascii_lower(stripped).trim()
+            let has_py_cancel_cond = has_any_marker(low, [
                 ".is_set()", ".aborted", ".cancelled()", ".is_cancelled",
-                "if cancelled", "if not cancelled", "if canceled", "if not canceled",
-                "if cancel_event", "if stop_event", "if abort_event", "if cancel_token",
-            ]) {
-                checked_after = true
+                "cancelled", "canceled", "cancel_event", "stop_event",
+                "abort_event", "cancel_token",
+            ])
+            let is_py_if = low.starts_with("if ") || low.starts_with("elif ")
+            if is_py_if && has_py_cancel_cond {
+                let same_line_exit = has_any_marker(low, [": return", ": break", ": raise", ": continue"])
+                let next_line_exit = li + 1u64 < blk.lines.len()
+                    && blk.lines[li + 1u64].indent > ln.indent
+                    && {
+                        let nl = to_ascii_lower(strip_string_literals(blk.lines[li + 1u64].code)).trim()
+                        nl == "return" || nl.starts_with("return ") || nl == "break" || nl.starts_with("raise ")
+                    }
+                if same_line_exit || next_line_exit {
+                    checked_after = true
+                } else {
+                    guard_indent = .Some(ln.indent)
+                }
             }
             if low.contains("await ") {
                 saw_await = true
-                if !has_any_marker(low, [".is_set()", ".aborted", ".cancelled()"]) {
+                if !(is_py_if && has_py_cancel_cond) && guard_indent.is_none() {
                     checked_after = false
                 }
                 continue
             }
-            if saw_await && !checked_after {
+            if saw_await && !checked_after && guard_indent.is_none() {
                 let commits = has_any_marker(low, ["set_state(", "setstate(", ".value =", ".value="])
                     || (find_substr(stripped, "=") is .Some(eq)
                         && web_is_single_assign_at(stripped, eq)
@@ -732,21 +1003,186 @@ priv fn f58_sql_where_guards_state(where_part: str) -> bool {
     false
 }
 
+priv fn f58_collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_ws = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if f58_is_ws_byte(b) {
+            if !prev_ws {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+priv fn f58_find_sql_word(s: str, word: str) -> Option<u64> {
+    let wlen = word.len()
+    let slen = s.len()
+    if wlen == 0u64 || wlen > slen { return .None }
+    let pos: u64 = 0u64
+    while pos + wlen <= slen {
+        let .Some(rel) = find_substr(s[pos..slen], word) else { return .None }
+        let at = pos + rel
+        let after = at + wlen
+        let left_ok = at == 0u64 || !is_ident_byte(s.byte(at - 1u64))
+        let right_ok = after >= slen || !is_ident_byte(s.byte(after))
+        if left_ok && right_ok { return .Some(at) }
+        pos = at + 1u64
+    }
+    .None
+}
+
+/// Masks single-quoted SQL string literal contents with spaces and splits strictly on `;` outside quotes.
+priv fn f58_mask_and_split_sql(sql: str) -> Vec<str> {
+    let stmts = Vec.new<str>()
+    let cur = std.bytes.Bytes.with_capacity(sql.len())
+    let in_sq = false
+    let in_dq = false
+    let n = sql.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = sql.byte(i)
+        if in_sq {
+            if b == 92u8 && i + 1u64 < n {
+                cur.push_byte(32u8)
+                cur.push_byte(32u8)
+                i += 2u64
+                continue
+            }
+            if b == 39u8 {
+                if i + 1u64 < n && sql.byte(i + 1u64) == 39u8 {
+                    cur.push_byte(32u8)
+                    cur.push_byte(32u8)
+                    i += 2u64
+                    continue
+                }
+                in_sq = false
+                cur.push_byte(39u8)
+                i += 1u64
+                continue
+            }
+            cur.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if b == 34u8 {
+                if i + 1u64 < n && sql.byte(i + 1u64) == 34u8 {
+                    cur.push_byte(34u8)
+                    cur.push_byte(34u8)
+                    i += 2u64
+                    continue
+                }
+                in_dq = false
+            }
+            cur.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_sq = true
+            cur.push_byte(39u8)
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_dq = true
+            cur.push_byte(34u8)
+            i += 1u64
+            continue
+        }
+        if b == 59u8 {
+            let s = std.bytes.Bytes.into_str_lossy(move cur).trim()
+            if !s.is_empty() { stmts.push(s) }
+            cur = std.bytes.Bytes.new()
+            i += 1u64
+            continue
+        }
+        cur.push_byte(b)
+        i += 1u64
+    }
+    let tail = std.bytes.Bytes.into_str_lossy(move cur).trim()
+    if !tail.is_empty() { stmts.push(tail) }
+    stmts
+}
+
+/// Extracts inner SQL text from host-language string literals (`"""`, `'''`, `"`, `'`, `` ` ``).
+priv fn f58_extract_embedded_sql_fragments(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    let found_any = false
+    while i < n {
+        let b = raw.byte(i)
+        let is_triple_dq = b == 34u8 && i + 2u64 < n && raw.byte(i + 1u64) == 34u8 && raw.byte(i + 2u64) == 34u8
+        let is_triple_sq = b == 39u8 && i + 2u64 < n && raw.byte(i + 1u64) == 39u8 && raw.byte(i + 2u64) == 39u8
+        if is_triple_dq || is_triple_sq {
+            let q = b
+            if found_any { out.push_byte(32u8) }
+            found_any = true
+            i += 3u64
+            while i < n {
+                if raw.byte(i) == 92u8 && i + 1u64 < n {
+                    out.push_byte(raw.byte(i + 1u64))
+                    i += 2u64
+                    continue
+                }
+                if raw.byte(i) == q && i + 2u64 < n && raw.byte(i + 1u64) == q && raw.byte(i + 2u64) == q {
+                    i += 3u64
+                    break
+                }
+                out.push_byte(raw.byte(i))
+                i += 1u64
+            }
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let q = b
+            if found_any { out.push_byte(32u8) }
+            found_any = true
+            i += 1u64
+            while i < n {
+                if raw.byte(i) == 92u8 && i + 1u64 < n {
+                    out.push_byte(raw.byte(i + 1u64))
+                    i += 2u64
+                    continue
+                }
+                if raw.byte(i) == q {
+                    i += 1u64
+                    break
+                }
+                out.push_byte(raw.byte(i))
+                i += 1u64
+            }
+            continue
+        }
+        i += 1u64
+    }
+    if found_any { std.bytes.Bytes.into_str_lossy(move out) } else { raw.clone() }
+}
+
 priv fn f58_check_sql_statement(
     rel_file: str,
     line_no: u64,
     fn_name: str,
     raw_snippet: str,
-    stmt_text: str,
+    masked_stmt: str,
     mut out: Vec<RawFinding>,
 ) {
-    let low = to_ascii_lower(stmt_text).replace("\t", " ").replace("\n", " ")
-    let .Some(up_pos) = find_substr(low, "update ") else { return }
-    let after_up = low[up_pos..low.len()]
-    let .Some(set_pos) = find_substr(after_up, " set ") else { return }
-    let after_set = after_up[(set_pos + 5u64)..after_up.len()]
-    let (set_part, where_part): (str, str) = match find_substr(after_set, " where ") {
-        .Some(wp) => (after_set[0..wp].clone(), after_set[(wp + 7u64)..after_set.len()].clone()),
+    let norm = f58_collapse_ws(to_ascii_lower(masked_stmt))
+    let .Some(up_pos) = f58_find_sql_word(norm, "update") else { return }
+    let after_up = norm[up_pos..norm.len()]
+    let .Some(set_pos) = f58_find_sql_word(after_up, "set") else { return }
+    if set_pos <= 6u64 { return }
+    let after_set = after_up[(set_pos + 3u64)..after_up.len()].trim()
+    let (set_part, where_part): (str, str) = match f58_find_sql_word(after_set, "where") {
+        .Some(wp) => (after_set[0..wp].trim(), after_set[(wp + 5u64)..after_set.len()].trim()),
         .None => (after_set.clone(), ""),
     }
     if !f58_sql_set_updates_status(set_part) { return }
@@ -768,6 +1204,100 @@ priv fn f58_check_sql_statement(
     })
 }
 
+priv fn f58_analyze_raw_sql_file(
+    rel_file: str,
+    slines: Vec<SourceLine>,
+    mut out: Vec<RawFinding>,
+) {
+    let cur = std.bytes.Bytes.new()
+    let stmt_line: u64 = 0u64
+    let stmt_raw = ""
+    let in_sq = false
+    let in_dq = false
+
+    for ln in slines {
+        let code = ln.code
+        let n = code.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b = code.byte(i)
+            if in_sq {
+                if b == 92u8 && i + 1u64 < n {
+                    cur.push_byte(32u8)
+                    cur.push_byte(32u8)
+                    i += 2u64
+                    continue
+                }
+                if b == 39u8 {
+                    if i + 1u64 < n && code.byte(i + 1u64) == 39u8 {
+                        cur.push_byte(32u8)
+                        cur.push_byte(32u8)
+                        i += 2u64
+                        continue
+                    }
+                    in_sq = false
+                    cur.push_byte(39u8)
+                    i += 1u64
+                    continue
+                }
+                cur.push_byte(32u8)
+                i += 1u64
+                continue
+            }
+            if in_dq {
+                if b == 34u8 {
+                    if i + 1u64 < n && code.byte(i + 1u64) == 34u8 {
+                        cur.push_byte(34u8)
+                        cur.push_byte(34u8)
+                        i += 2u64
+                        continue
+                    }
+                    in_dq = false
+                }
+                cur.push_byte(b)
+                i += 1u64
+                continue
+            }
+            if b == 39u8 {
+                if stmt_line == 0u64 { stmt_line = ln.line_no; stmt_raw = ln.raw.clone() }
+                in_sq = true
+                cur.push_byte(39u8)
+                i += 1u64
+                continue
+            }
+            if b == 34u8 {
+                if stmt_line == 0u64 { stmt_line = ln.line_no; stmt_raw = ln.raw.clone() }
+                in_dq = true
+                cur.push_byte(34u8)
+                i += 1u64
+                continue
+            }
+            if b == 59u8 {
+                let s = std.bytes.Bytes.into_str_lossy(move cur).trim()
+                if !s.is_empty() && stmt_line > 0u64 {
+                    f58_check_sql_statement(rel_file, stmt_line, "<sql>", stmt_raw, s, mut out)
+                }
+                cur = std.bytes.Bytes.new()
+                stmt_line = 0u64
+                stmt_raw = ""
+                i += 1u64
+                continue
+            }
+            if !f58_is_ws_byte(b) && stmt_line == 0u64 {
+                stmt_line = ln.line_no
+                stmt_raw = ln.raw.clone()
+            }
+            cur.push_byte(b)
+            i += 1u64
+        }
+        cur.push_byte(32u8)
+    }
+    let tail = std.bytes.Bytes.into_str_lossy(move cur).trim()
+    if !tail.is_empty() && stmt_line > 0u64 {
+        f58_check_sql_statement(rel_file, stmt_line, "<sql>", stmt_raw, tail, mut out)
+    }
+}
+
 priv fn analyze_non_terminal_sql_update(
     rel_file: str,
     lang: SourceLang,
@@ -776,65 +1306,85 @@ priv fn analyze_non_terminal_sql_update(
 ) {
     let slines = f58_clean_lines(raw_text, lang)
     if slines.is_empty() { return }
-    let fn_name = if lang == .Sql { "<sql>" } else { "<module>" }
+    if lang == .Sql {
+        f58_analyze_raw_sql_file(rel_file, slines, mut out)
+        return
+    }
+    let fn_name = "<module>"
     let n = slines.len()
     let i: u64 = 0u64
 
     while i < n {
         let ln = slines[i]
-        if lang != .Sql {
-            if detect_fn_header(ln.code, lang) is .Some(nm) {
-                fn_name = nm
-            } else if (lang == .JsTs || lang == .Vue) {
-                if web_detect_async_fn_header(ln.code) is .Some(nm) { fn_name = nm }
-            }
+        if detect_fn_header(ln.code, lang) is .Some(nm) {
+            fn_name = nm
+        } else if lang == .JsTs || lang == .Vue {
+            if web_detect_async_fn_header(ln.code) is .Some(nm) { fn_name = nm }
         }
         let low = to_ascii_lower(ln.code)
-        if lang != .Sql && f58_sql_is_log_or_doc_line(low) {
+        if f58_sql_is_log_or_doc_line(low) {
             i += 1u64
             continue
         }
-        let has_update = low.contains("update ")
-            && (lang == .Sql || low.contains("\"") || low.contains("'") || low.contains("`"))
-        if !has_update {
+        if f58_find_sql_word(low, "update").is_none() {
             i += 1u64
             continue
         }
 
-        // Gather SQL statement lines (up to 15 lines until `;` or closing call/block).
-        let buf = ln.code.clone()
-        let prev_ctx = if i > 0u64 { to_ascii_lower(slines[i - 1u64].code) } else { "" }
-        let single_line_done = lang != .Sql
-            && (ln.code.ends_with(";") || ln.code.ends_with(")") || ln.code.ends_with(");")
-                || (ln.code.ends_with("\"") && !ln.code.ends_with("\"\"\""))
-                || (ln.code.ends_with("'") && !ln.code.ends_with("'''")))
+        // Include up to 2 preceding lines when a multiline string/call opened before `UPDATE`.
+        let prev_ctx = ""
+        let back_start = i
+        if !ln.code.contains("\"") && !ln.code.contains("'") && !ln.code.contains("`") {
+            let k = i
+            while k > 0u64 && i - k < 2u64 {
+                k -= 1u64
+                let pc = slines[k].code
+                if pc.contains("\"\"\"") || pc.contains("'''") || pc.contains("`") || pc.contains("(") {
+                    back_start = k
+                    break
+                }
+            }
+        }
+        if back_start > 0u64 {
+            prev_ctx = to_ascii_lower(slines[back_start - 1u64].code)
+        }
+
+        let buf = ""
+        for p in back_start..(i + 1u64) {
+            if !buf.is_empty() { buf.push("\n") }
+            buf.push(slines[p].code)
+        }
+        let single_line_done = ln.code.ends_with(");")
+            || (ln.code.ends_with(")") && (ln.code.contains("\"") || ln.code.contains("'") || ln.code.contains("`")))
+            || (ln.code.ends_with("\"") && !ln.code.ends_with("\"\"\""))
+            || (ln.code.ends_with("'") && !ln.code.ends_with("'''"))
         let j = i + 1u64
         while !single_line_done && j < n && j < i + 15u64 {
             let cur = slines[j].code
             let cur_low = to_ascii_lower(cur)
             if cur_low.starts_with("def ") || cur_low.starts_with("async def ")
                 || cur_low.starts_with("function ") || cur_low.starts_with("pub fn ")
-                || cur_low.starts_with("fn ") || cur_low.starts_with("update ")
+                || cur_low.starts_with("fn ")
             {
                 break
             }
-            buf.push(" ")
+            buf.push("\n")
             buf.push(cur)
             j += 1u64
-            if cur.contains(";") { break }
-            if lang != .Sql && (cur.ends_with(")") || cur.ends_with(");") || cur.ends_with("`") || cur.ends_with("\"\"\"") || cur.ends_with("'''")) {
+            if cur.ends_with(")") || cur.ends_with(");") || cur.ends_with("`") || cur.ends_with("\"\"\"") || cur.ends_with("'''") {
                 break
             }
         }
-        let stripped_ctx = if lang == .Sql {
-            ""
-        } else if lang == .JsTs || lang == .Vue {
+        let stripped_ctx = if lang == .JsTs || lang == .Vue {
             "${to_ascii_lower(web_strip_strings(prev_ctx))} ${to_ascii_lower(web_strip_strings(buf))}"
         } else {
             "${to_ascii_lower(strip_string_literals(prev_ctx))} ${to_ascii_lower(strip_string_literals(buf))}"
         }
-        if lang == .Sql || f58_sql_has_exec_context(stripped_ctx) {
-            f58_check_sql_statement(rel_file, ln.line_no, fn_name, ln.raw, buf, mut out)
+        if f58_sql_has_exec_context(stripped_ctx) {
+            let extracted = f58_extract_embedded_sql_fragments(buf)
+            for stmt in f58_mask_and_split_sql(extracted) {
+                f58_check_sql_statement(rel_file, ln.line_no, fn_name, ln.raw, stmt, mut out)
+            }
         }
         i = j
     }
@@ -849,46 +1399,69 @@ priv fn f58_is_zero_sleep_call(code: str, call_pos: u64, call_len: u64) -> bool 
     arg == "0" || arg == "0.0" || arg == "0u64"
 }
 
-priv fn f58_block_has_fake_clock_or_deadline(low: str) -> bool {
-    has_any_marker(low, [
+/// True when a line configures fake timers or explicitly patches a sleep/time/clock target
+/// (NEVER matches `monkeypatch.setenv` or non-timer patches).
+priv fn f58_line_mocks_timer(code: str, is_js: bool) -> bool {
+    let low = to_ascii_lower(code)
+    let stripped_low = to_ascii_lower(if is_js { web_strip_strings(code) } else { strip_string_literals(code) })
+    if has_any_marker(stripped_low, [
         "usefaketimers", "advancetimersbytime", "runalltimers",
-        "monkeypatch", "freezegun", "freeze_time", "time_machine",
-        "mock.patch", "@patch(", "mocker.patch", "fakeclock", "fake_clock",
-        "detclock", "clock.test", "deadline", "monotonic(", "perf_counter(",
-        "wait_for(", "waitfor(", "asyncio.event", "threading.event", ".wait(",
+        "freezegun", "freeze_time", "time_machine",
+        "fakeclock", "fake_clock", "detclock", "clock.test",
+    ]) {
+        return true
+    }
+    let is_patch = has_any_marker(stripped_low, [
+        "monkeypatch.setattr(", "mock.patch(", "mock.patch.object(",
+        "@patch(", "@patch.object(", "mocker.patch(", "mocker.patch.object(",
     ])
+    if is_patch && has_any_marker(low, [
+        "sleep", "time", "clock", "monotonic", "perf_counter", "timer",
+    ]) {
+        return true
+    }
+    false
 }
 
-priv fn analyze_flaky_timer_test(
+priv fn f58_lines_have_timer_guard(lines: Vec<SourceLine>, is_js: bool) -> bool {
+    for ln in lines {
+        if f58_line_mocks_timer(ln.code, is_js) { return true }
+        let stripped_low = to_ascii_lower(if is_js { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) })
+        if has_any_marker(stripped_low, [
+            "deadline", "monotonic(", "perf_counter(",
+            "wait_for(", "waitfor(", "asyncio.event", "threading.event", ".wait(",
+        ]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn f58_lines_have_assert_or_poll(lines: Vec<SourceLine>, is_js: bool) -> bool {
+    for ln in lines {
+        let stripped_low = to_ascii_lower(if is_js { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) })
+        if has_any_marker(stripped_low, [
+            "assert ", "assertequal", "asserttrue", "assertfalse", "assertin",
+            "expect(", ".tobe(", ".toequal(", "tohavebeencalled", "while ", "for ",
+        ]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn f58_check_flaky_timer_block(
     rel_file: str,
     lang: SourceLang,
-    raw_text: str,
+    fn_name: str,
+    blk_lines: Vec<SourceLine>,
     mut out: Vec<RawFinding>,
 ) {
-    if !is_test_file_for_f58(rel_file) { return }
-    if lang != .Python && lang != .JsTs { return }
-    let slines = f58_clean_lines(raw_text, lang)
-    if slines.is_empty() { return }
-
-    let file_low = ""
-    for ln in slines {
-        file_low.push(to_ascii_lower(strip_string_literals(ln.code)))
-        file_low.push("\n")
-    }
-    if f58_block_has_fake_clock_or_deadline(file_low) { return }
-
-    let has_assert_or_poll = has_any_marker(file_low, [
-        "assert ", "assertequal", "asserttrue", "assertfalse", "assertin",
-        "expect(", ".tobe(", ".toequal(", "tohavebeencalled", "while ", "for ",
-    ])
-    if !has_assert_or_poll { return }
-
-    let fn_name = "<test>"
-    for ln in slines {
-        if detect_fn_header(ln.code, lang) is .Some(nm) {
-            fn_name = nm
-        }
-        let stripped = if lang == .JsTs { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
+    let is_js = lang == .JsTs
+    if f58_lines_have_timer_guard(blk_lines, is_js) { return }
+    if !f58_lines_have_assert_or_poll(blk_lines, is_js) { return }
+    for ln in blk_lines {
+        let stripped = if is_js { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
         let matched_call = ""
         if lang == .Python {
             if find_substr(stripped, "time.sleep(") is .Some(pos) && !f58_is_zero_sleep_call(ln.code, pos, 11u64) {
@@ -909,11 +1482,135 @@ priv fn analyze_flaky_timer_test(
                 file: rel_file.clone(),
                 line: ln.line_no,
                 function: fn_name.clone(),
-                detail: "Test uses real wall-clock `${matched_call}(...)` paired with assertions/polling without fake-clock mocking (`vi.useFakeTimers`, `monkeypatch`, `freezegun`) or a bounded `deadline`",
+                detail: "Test uses real wall-clock `${matched_call}(...)` paired with assertions/polling without fake-clock mocking (`vi.useFakeTimers`, `monkeypatch.setattr` on sleep/time, `freezegun`) or a bounded `deadline`",
                 snippet: redact_secret_snippet(ln.raw),
                 evidence_target: matched_call,
                 evidence_exception: "wall-clock sleep/timer in test causes CI flakiness under CPU load",
             })
+        }
+    }
+}
+
+priv fn analyze_flaky_timer_test(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !is_test_file_for_f58(rel_file) { return }
+    if lang != .Python && lang != .JsTs { return }
+    let slines = f58_clean_lines(raw_text, lang)
+    if slines.is_empty() { return }
+    let n = slines.len()
+
+    if lang == .Python {
+        // File-level fake-timer check (only module-level freezegun / time_machine, never sibling monkeypatch).
+        let file_top = Vec.new<SourceLine>()
+        let in_fn = false
+        let fn_indent: u64 = 0u64
+        for idx in 0..n {
+            let ln = slines[idx]
+            if in_fn && ln.indent <= fn_indent && !ln.code.starts_with("@") {
+                in_fn = false
+            }
+            if ln.code.starts_with("def ") || ln.code.starts_with("async def ") {
+                in_fn = true
+                fn_indent = ln.indent
+            } else if !in_fn && !ln.code.starts_with("@") {
+                file_top.push(ln.clone())
+            }
+        }
+        for tln in file_top {
+            let low = to_ascii_lower(strip_string_literals(tln.code))
+            if has_any_marker(low, ["freezegun", "freeze_time", "time_machine"]) {
+                return
+            }
+        }
+
+        // Scope per enclosing Python function (including decorators immediately above it).
+        let i: u64 = 0u64
+        while i < n {
+            let ln = slines[i]
+            if ln.code.starts_with("def ") || ln.code.starts_with("async def ") {
+                let fn_name = detect_fn_header(ln.code, .Python) ?? "<test>"
+                let def_indent = ln.indent
+                let blk = Vec.new<SourceLine>()
+                let d = i
+                while d > 0u64 && slines[d - 1u64].indent == def_indent && slines[d - 1u64].code.starts_with("@") {
+                    d -= 1u64
+                }
+                for di in d..(i + 1u64) { blk.push(slines[di].clone()) }
+                let j = i + 1u64
+                while j < n && slines[j].indent > def_indent {
+                    blk.push(slines[j].clone())
+                    j += 1u64
+                }
+                f58_check_flaky_timer_block(rel_file, lang, fn_name, blk, mut out)
+                i = j
+                continue
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    // JS/TS: check file-level / beforeEach `useFakeTimers`, otherwise scope per `test(...)` / `it(...)` block.
+    let i: u64 = 0u64
+    let test_blocks = Vec.new<(str, Vec<SourceLine>)>()
+    let top_lines = Vec.new<SourceLine>()
+    let in_before_each = false
+    let before_depth: i64 = 0i64
+
+    while i < n {
+        let stripped = web_strip_strings(slines[i].code)
+        let low = to_ascii_lower(stripped).trim()
+        if in_before_each {
+            top_lines.push(slines[i].clone())
+            before_depth = before_depth + count_parens_outside_strings(slines[i].code)
+            if before_depth <= 0i64 { in_before_each = false }
+            i += 1u64
+            continue
+        }
+        if low.starts_with("beforeeach(") || low.starts_with("beforeall(") {
+            top_lines.push(slines[i].clone())
+            before_depth = count_parens_outside_strings(slines[i].code)
+            if before_depth > 0i64 { in_before_each = true }
+            i += 1u64
+            continue
+        }
+        let is_test_blk = low.starts_with("test(") || low.starts_with("it(")
+            || low.starts_with("test.only(") || low.starts_with("it.only(")
+        if is_test_blk {
+            let blk = Vec.new<SourceLine>()
+            let depth: i64 = 0i64
+            let j = i
+            while j < n && j < i + 120u64 {
+                blk.push(slines[j].clone())
+                depth = depth + count_parens_outside_strings(slines[j].code)
+                if depth <= 0i64 && j >= i { break }
+                j += 1u64
+            }
+            let end_idx = if j < n { j } else { n - 1u64 }
+            let nm = detect_fn_header(slines[i].code, .JsTs) ?? "<test>"
+            test_blocks.push((nm, blk))
+            i = end_idx + 1u64
+            continue
+        }
+        top_lines.push(slines[i].clone())
+        i += 1u64
+    }
+
+    for tln in top_lines {
+        let low = to_ascii_lower(web_strip_strings(tln.code))
+        if has_any_marker(low, ["usefaketimers", "advancetimersbytime", "runalltimers"]) {
+            return
+        }
+    }
+    if test_blocks.is_empty() {
+        f58_check_flaky_timer_block(rel_file, lang, "<test>", slines, mut out)
+    } else {
+        for (nm, blk) in test_blocks {
+            f58_check_flaky_timer_block(rel_file, lang, nm, blk, mut out)
         }
     }
 }
