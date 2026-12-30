@@ -38,6 +38,60 @@ priv fn find_git_root_fs(dir: str) -> (str, str) needs { std.sys.Fs } {
     (dir.clone(), "")
 }
 
+/// True when `raw` refers to the current directory (omitted, `.`, `./`, etc.).
+priv fn is_dot_repo_arg(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s == "." { return true }
+    let norm = std.path.normalize(s)
+    norm == "." || norm.is_empty()
+}
+
+/// True when `raw` is an absolute filesystem path (POSIX `/` or drive prefix).
+priv fn is_abs_repo_arg(raw: str) -> bool {
+    let s = raw.trim()
+    if s.starts_with("/") { return true }
+    s.len() >= 2u64 && s.byte(1) == 58u8
+}
+
+/// True when resolved `path` equals `root` or lies strictly inside `root`.
+priv fn is_path_within(path: str, root: str) -> bool {
+    if path.is_empty() || root.is_empty() { return false }
+    if path == root { return true }
+    let prefix = if root.ends_with("/") { root } else { "${root}/" }
+    path.starts_with(prefix)
+}
+
+/// Inputs for deciding whether `--repo` explicitly targeted a subdirectory of a Git repository.
+priv struct SubdirScopeInput {
+    raw_repo: str,
+    resolved_target: str,
+    git_root: str,
+    subdir_prefix: str,
+}
+
+/// Decides whether `--repo <raw_repo>` explicitly targeted a subdirectory of `git_root`
+/// rather than invoking from the current directory (`.` / omitted / `$PWD`) or an
+/// external absolute workspace path (such as IDE/MCP callers outside the repo).
+priv fn is_explicit_subdir_scope_with_cwd(input: SubdirScopeInput, cwd_resolved: Option<str>) -> bool {
+    if input.subdir_prefix.is_empty() { return false }
+    if is_dot_repo_arg(input.raw_repo) { return false }
+    if !is_abs_repo_arg(input.raw_repo) {
+        return true
+    }
+    let .Some(cwd) = cwd_resolved else { return false }
+    is_path_within(cwd, input.git_root) && input.resolved_target != cwd
+}
+
+priv fn is_explicit_subdir_scope(input: SubdirScopeInput) -> bool needs { std.sys.Fs } {
+    if input.subdir_prefix.is_empty() || is_dot_repo_arg(input.raw_repo) { return false }
+    let cwd_resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(".")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    is_explicit_subdir_scope_with_cwd(input, cwd_resolved)
+}
+
 /// True when `base` has no file extension (e.g. `config/bin/sync_tool`), eligible for shebang sniffing.
 priv fn is_extensionless_name(base: str) -> bool {
     !base.is_empty() && !base.starts_with(".") && !base.contains(".")
@@ -346,4 +400,36 @@ priv fn resolve_explicit_files(repo_root: str, raw_files: Vec<str>) -> Result<Ve
         }
     }
     .Ok(out)
+}
+
+test "explicit subdir repo scope resolution matrix" {
+    let root = "/work/repo"
+    let web = "/work/repo/web"
+    let src = "/work/repo/src"
+    // At Git root or outside Git (empty prefix): never narrow
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "src", resolved_target: root.clone(), git_root: root.clone(), subdir_prefix: "" }, .Some(root.clone()))
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: ".", resolved_target: root.clone(), git_root: root.clone(), subdir_prefix: "" }, .Some(root.clone()))
+    // Implicit / dot args from inside a subdirectory: resolve Git root
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "", resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .Some(web.clone()))
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: ".", resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .Some(web.clone()))
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "./", resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .Some(web.clone()))
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: ".//", resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .Some(web.clone()))
+    // Explicit non-dot relative subdirectory: honor explicit subdirectory scope
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "src", resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some(root.clone()))
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "src/", resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some(root.clone()))
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "./src", resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some(root.clone()))
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "src/.", resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some(root.clone()))
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "../src", resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some(web.clone()))
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: "../repo/src", resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some("/work/other"))
+    // Absolute subdirectory path:
+    // - cwd IS that subdirectory (`--repo "$PWD"`): resolve Git root
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: web.clone(), resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .Some(web.clone()))
+    // - cwd is outside the repo (IDE/MCP/external caller) or unavailable: resolve Git root
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: web.clone(), resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .Some("/other"))
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: web.clone(), resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .None)
+    // - prefix collision (`/work/repo-other` is NOT inside `/work/repo`): resolve Git root
+    assert !is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: web.clone(), resolved_target: web.clone(), git_root: root.clone(), subdir_prefix: "web/" }, .Some("/work/repo-other"))
+    // - cwd is inside the same repo at root or sibling: honor explicit subdirectory scope
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: src.clone(), resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some(root.clone()))
+    assert is_explicit_subdir_scope_with_cwd(SubdirScopeInput { raw_repo: src.clone(), resolved_target: src.clone(), git_root: root.clone(), subdir_prefix: "src/" }, .Some(web.clone()))
 }

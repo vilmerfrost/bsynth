@@ -605,6 +605,13 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
 
     let resolved_input = std.sys.Fs.resolve(cfg.repo_path)?
     let (root, prefix) = repo_top_and_prefix(resolved_input)?
+    let explicit_subdir = !cfg.subdir_only && is_explicit_subdir_scope(SubdirScopeInput {
+        raw_repo: cfg.repo_path.clone(),
+        resolved_target: resolved_input.clone(),
+        git_root: root.clone(),
+        subdir_prefix: prefix.clone(),
+    })
+    let narrow_subdir = (cfg.subdir_only || explicit_subdir) && !prefix.is_empty()
     let .Some(oid) = git_commit_oid(root, cfg.head_ref) else {
         fail std.sys.IoError { path: cfg.head_ref.clone(), kind: .Other { code: 1i32 } }
     }
@@ -618,7 +625,7 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         }
     } else {
         for file in collect_pr_changed_files(root, resolved_base, oid, cfg.include_dirty, mut warnings)? {
-            if cfg.subdir_only && !prefix.is_empty() {
+            if narrow_subdir {
                 if file.starts_with(prefix) {
                     changed.push(file.clone())
                 } else {
@@ -645,7 +652,7 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     } else { .None }
     let scan_cfg = ScanConfig {
         baseline: cfg.baseline.clone(),
-        subdir_only: cfg.subdir_only,
+        subdir_only: narrow_subdir,
         files: cfg.files.clone(),
         repo_path: root.clone(),
         prove: cfg.prove,
@@ -688,6 +695,8 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         (lbl.clone(), lbl, .None)
     } else if cfg.subdir_only && !prefix.is_empty() {
         (root.clone(), resolved_input.clone(), .Some("restricted to subdirectory (--subdir-only): ${prefix}"))
+    } else if explicit_subdir && !prefix.is_empty() {
+        (resolved_input.clone(), resolved_input.clone(), .Some("explicit subdirectory scope"))
     } else if !cfg.include_dirty && !warnings.is_empty() {
         (root.clone(), root.clone(), .Some("committed-only: uncommitted working-tree changes excluded"))
     } else {
@@ -696,7 +705,7 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     let cov = build_scope_coverage(req_scope, eff_scope, scan_rep.files_scanned, scan_rep.skipped_reasons, outside_subdir, 0u64, partial_opt)
 
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
-    let reported_repo = if !cfg.subdir_only && !prefix.is_empty() {
+    let reported_repo = if !narrow_subdir && !prefix.is_empty() {
         root.clone()
     } else {
         cfg.repo_path.clone()

@@ -7,6 +7,139 @@ namespace bsynth
 //   23. Content-based baseline fingerprints (new / changed_function / pre_existing), --strict, severity vs confidence & strict bsynth-ok validation
 //   24. Nested receiver parsing, symlink-safe fixes, concrete FindingEvidence & T1741 macOS/POSIX lock-file race detector
 
+/// Runs the compiled `bsynth` binary in a real working directory `cwd` and verifies exit code.
+priv fn tt_run_self_cli(exe: str, argv: Vec<str>, cwd: str, expected: u8) -> Result<str, str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.Command {
+        program: exe.clone(),
+        args: argv.clone(),
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30000000000u64,
+    }
+    let (rc, stdout, stderr) = try {
+        let out = std.sys.Process.run(cmd)?
+        (0u8, out.stdout, out.stderr)
+    } catch {
+        std.sys.Nonzero { output } => {
+            let code = match output.status {
+                .Code { code } => code,
+                _ => 255u8,
+            }
+            (code, output.stdout, output.stderr)
+        },
+        std.sys.IoError { path, kind } => {
+            return .Err("spawn ${exe} in ${cwd} failed (${kind.message()}): ${path}")
+        },
+    }
+    if rc != expected {
+        return .Err("cli in ${cwd} expected exit ${expected}, got ${rc}: ${stderr} ${stdout}")
+    }
+    .Ok(stdout)
+}
+
+/// Returns the current executable path when running inside `bsynth torture-check`.
+priv fn current_bsynth_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] != "torture-check" { return .None }
+    let .Some(raw_bytes) = std.os.argv0_bytes() else { return .None }
+    let raw = try {
+        raw_bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => { return .None },
+    }
+    if raw.is_empty() { return .None }
+    if raw.contains("/") {
+        let abs = try { std.sys.Fs.resolve(raw)? } catch { std.sys.IoError { .. } => raw.clone() }
+        return .Some(abs)
+    }
+    .Some(raw)
+}
+
+priv struct CliCwdFixture {
+    exe: str,
+    repo: str,
+    web_dir: str,
+    backend_dir: str,
+}
+
+/// Exercises real working-directory behavior via subprocesses:
+/// - `cd web && bsynth scan` / `--repo .` / `--repo "$PWD"` / `pr-check` resolve Git root
+/// - `cd web && bsynth scan --subdir-only` narrows to `web/`
+/// - `cd repo && bsynth scan --repo web` (`web/`, `./web`, abs `web_dir`, `backend`) honors explicit subdir
+priv fn torture_20_cli_cwd_matrix(fx: CliCwdFixture) -> Result<(), str>
+    needs { std.sys.Process }
+{
+    try {
+        // 1. From inside `web/`: omitted `--repo`, `--repo .`, and `--repo "$PWD"` MUST resolve Git root!
+        let root_argvs: Vec<Vec<str>> = [
+            ["scan", "--json"],
+            ["scan", "--repo", ".", "--json"],
+            ["scan", "--repo", "./", "--json"],
+            ["scan", "--repo", fx.web_dir.clone(), "--json"],
+        ]
+        for argv in root_argvs {
+            let raw = tt_run_self_cli(fx.exe, argv, fx.web_dir, 1u8)?
+            let rep = std.json.decode<ScanReport>(raw)?
+            if rep.files_scanned != 3u64 || rep.total_hazards != 2u64 {
+                return .Err("cd web && bsynth scan missed Git root files: ${raw}")
+            }
+        }
+        let pr_cwd_raw = tt_run_self_cli(fx.exe, ["pr-check", "--base", "main", "--json"], fx.web_dir, 1u8)?
+        let pr_cwd = std.json.decode<PrCheckReport>(pr_cwd_raw)?
+        if pr_cwd.files_scanned != 3u64 || pr_cwd.total_hazards != 2u64 {
+            return .Err("cd web && bsynth pr-check missed Git root files: ${pr_cwd_raw}")
+        }
+        let sub_flag_raw = tt_run_self_cli(fx.exe, ["scan", "--subdir-only", "--json"], fx.web_dir, 0u8)?
+        let sub_flag = std.json.decode<ScanReport>(sub_flag_raw)?
+        if sub_flag.files_scanned != 1u64 || sub_flag.coverage.excluded != 2u64 || sub_flag.coverage.partial_reason.is_none() {
+            return .Err("cd web && bsynth scan --subdir-only mismatch: ${sub_flag_raw}")
+        }
+
+        // 2. From repo root: explicit `--repo web`, `web/`, `./web`, and abs `web_dir` MUST honor `web/`!
+        for target in ["web", "web/", "./web", fx.web_dir.clone()] {
+            let raw = tt_run_self_cli(fx.exe, ["scan", "--repo", target.clone(), "--json"], fx.repo, 0u8)?
+            let rep = std.json.decode<ScanReport>(raw)?
+            if rep.files_scanned != 1u64 || rep.total_hazards != 0u64 ||
+                rep.coverage.excluded != 2u64 || rep.coverage.partial_reason != .Some("explicit subdirectory scope")
+            {
+                return .Err("cd repo && bsynth scan --repo ${target} mismatch: ${raw}")
+            }
+        }
+        let exp_txt = tt_run_self_cli(fx.exe, ["scan", "--repo", "web"], fx.repo, 0u8)?
+        if !exp_txt.contains("PASS (scanned=1, excluded=2, omitted=0, partial=explicit subdirectory scope)") {
+            return .Err("cd repo && bsynth scan --repo web text mismatch: ${exp_txt}")
+        }
+        let exp_back_raw = tt_run_self_cli(fx.exe, ["scan", "--repo", "backend", "--json"], fx.repo, 1u8)?
+        let exp_back = std.json.decode<ScanReport>(exp_back_raw)?
+        if exp_back.files_scanned != 1u64 || exp_back.total_hazards != 1u64 ||
+            exp_back.coverage.excluded != 2u64 || exp_back.coverage.partial_reason != .Some("explicit subdirectory scope")
+        {
+            return .Err("cd repo && bsynth scan --repo backend mismatch: ${exp_back_raw}")
+        }
+        let exp_pr_raw = tt_run_self_cli(fx.exe, ["pr-check", "--repo", "web", "--base", "main", "--json"], fx.repo, 0u8)?
+        let exp_pr = std.json.decode<PrCheckReport>(exp_pr_raw)?
+        if exp_pr.files_scanned != 1u64 || exp_pr.total_hazards != 0u64 ||
+            exp_pr.coverage.excluded != 2u64 || exp_pr.coverage.partial_reason != .Some("explicit subdirectory scope")
+        {
+            return .Err("cd repo && bsynth pr-check --repo web mismatch: ${exp_pr_raw}")
+        }
+        // 3. From sibling `backend/`: relative `--repo ../web` MUST honor explicit `web/`!
+        let sib_raw = tt_run_self_cli(fx.exe, ["scan", "--repo", "../web", "--json"], fx.backend_dir, 0u8)?
+        let sib = std.json.decode<ScanReport>(sib_raw)?
+        if sib.files_scanned != 1u64 || sib.coverage.excluded != 2u64 ||
+            sib.coverage.partial_reason != .Some("explicit subdirectory scope")
+        {
+            return .Err("cd backend && bsynth scan --repo ../web mismatch: ${sib_raw}")
+        }
+        .Ok(())
+    } catch {
+        std.json.Bad { .. } => .Err("JSON decode failed in cwd matrix"),
+    }
+}
+
 priv fn torture_20_git_root_subdir_and_files() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
@@ -29,16 +162,57 @@ priv fn torture_20_git_root_subdir_and_files() -> Result<str, str>
         let _ = tt_commit_all(repo, "add backend and extensionless script hazards")?
 
         let web_dir = std.path.join(repo, "web")
-        // 1. pr-check invoked from `web/` MUST resolve Git root and catch BOTH backend/store.py & config/bin/sync_tool!
+        let backend_dir = std.path.join(repo, "backend")
+        // 1. pr-check invoked with external absolute `web/` path MUST resolve Git root and catch BOTH backend/store.py & config/bin/sync_tool!
         let pr_full = gate_report(["pr-check", "--repo", web_dir.clone(), "--base", "main", "--json"], 1)?
         if pr_full.files_scanned != 3u64 || pr_full.total_hazards != 2u64 {
             return .Err("pr-check from web/ missed backend/shebang files: scanned=${pr_full.files_scanned} hazards=${pr_full.total_hazards}")
         }
-        // 2. scan invoked from `web/` MUST also resolve Git root by default!
+        // 2. scan invoked with external absolute `web/` path MUST also resolve Git root by default!
         let scan_full_raw = gate_output(["scan", "--repo", web_dir.clone(), "--json"], 1)?
         let scan_full = std.json.decode<ScanReport>(scan_full_raw)?
         if scan_full.files_scanned != 3u64 || scan_full.total_hazards != 2u64 {
             return .Err("scan from web/ missed backend/shebang files: scanned=${scan_full.files_scanned} hazards=${scan_full.total_hazards}")
+        }
+        // 2b. Explicit non-dot relative subdirectory `--repo <rel>/web` MUST honor explicit subdirectory scope and report excluded sibling files!
+        let cwd_now = std.sys.Fs.resolve(".")?
+        let rel_web = std.path.relative(cwd_now, std.sys.Fs.resolve(web_dir)?)
+        let rel_backend = std.path.relative(cwd_now, std.sys.Fs.resolve(backend_dir)?)
+        if !rel_web.is_empty() && rel_web != "." && !rel_web.starts_with("/") {
+            let exp_scan_raw = gate_output(["scan", "--repo", rel_web.clone(), "--json"], 0)?
+            let exp_scan = std.json.decode<ScanReport>(exp_scan_raw)?
+            if exp_scan.files_scanned != 1u64 || exp_scan.total_hazards != 0u64 ||
+                exp_scan.coverage.excluded != 2u64 || exp_scan.coverage.partial_reason != .Some("explicit subdirectory scope")
+            {
+                return .Err("explicit relative --repo web mismatch: ${exp_scan_raw}")
+            }
+            let exp_scan_txt = gate_output(["scan", "--repo", rel_web.clone()], 0)?
+            if !exp_scan_txt.contains("PASS (scanned=1, excluded=2, omitted=0, partial=explicit subdirectory scope)") {
+                return .Err("explicit relative --repo web text mismatch: ${exp_scan_txt}")
+            }
+            let exp_pr_raw = gate_output(["pr-check", "--repo", rel_web.clone(), "--base", "main", "--json"], 0)?
+            let exp_pr = std.json.decode<PrCheckReport>(exp_pr_raw)?
+            if exp_pr.files_scanned != 1u64 || exp_pr.coverage.excluded != 2u64 ||
+                exp_pr.coverage.partial_reason != .Some("explicit subdirectory scope")
+            {
+                return .Err("explicit relative pr-check --repo web mismatch: ${exp_pr_raw}")
+            }
+            let exp_back_raw = gate_output(["scan", "--repo", rel_backend, "--json"], 1)?
+            let exp_back = std.json.decode<ScanReport>(exp_back_raw)?
+            if exp_back.files_scanned != 1u64 || exp_back.total_hazards != 1u64 ||
+                exp_back.coverage.excluded != 2u64 || exp_back.coverage.partial_reason != .Some("explicit subdirectory scope")
+            {
+                return .Err("explicit relative --repo backend mismatch: ${exp_back_raw}")
+            }
+        }
+        // 2c. When running from the real `bsynth` binary, also verify true `cd web` and `cd repo && --repo src` cwd semantics!
+        if current_bsynth_exe() is .Some(exe) {
+            torture_20_cli_cwd_matrix(CliCwdFixture {
+                exe,
+                repo: repo.clone(),
+                web_dir: web_dir.clone(),
+                backend_dir: backend_dir.clone(),
+            })?
         }
         // 3. Explicit --subdir-only restricts to `web/`, prints PASS WITH exact coverage counts & partial_reason!
         let pr_sub_raw = gate_output(["pr-check", "--repo", web_dir.clone(), "--base", "main", "--subdir-only", "--json"], 0)?

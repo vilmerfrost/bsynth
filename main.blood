@@ -157,8 +157,14 @@ priv fn cmd_scan(args: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
     let explicit_files = Vec.new<str>()
     if !raw_files.is_empty() {
         let resolved_repo = try { std.sys.Fs.resolve(repo_path)? } catch { std.sys.IoError { .. } => repo_path.clone() }
-        let (git_root, _) = find_git_root_fs(resolved_repo)
-        let base_dir = if subdir_only { resolved_repo } else { git_root }
+        let (git_root, subdir_prefix) = find_git_root_fs(resolved_repo)
+        let narrow_subdir = subdir_only || is_explicit_subdir_scope(SubdirScopeInput {
+            raw_repo: repo_path.clone(),
+            resolved_target: resolved_repo.clone(),
+            git_root: git_root.clone(),
+            subdir_prefix: subdir_prefix.clone(),
+        })
+        let base_dir = if narrow_subdir { resolved_repo } else { git_root }
         match resolve_explicit_files(base_dir, raw_files) {
             .Ok(list) => { explicit_files = list },
             .Err(why) => { return refuse("scan: $why") },

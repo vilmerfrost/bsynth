@@ -59,8 +59,9 @@ blood build --release -o bsynth    # needs Blood 0.0.28
 ./bsynth hunt     --model sqlite-wal-buggy                            # explore 10k timelines; exits 1 on violation
 ./bsynth replay   --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # reproduce the shrunk proof deterministically
 ./bsynth brief    --model lock-lease-buggy --seed 0x3f80a3e1d904ee28  # emit agent-ready fix packet
-./bsynth pr-check                                                     # start here: resolves Git root, checks changed + dirty files
-./bsynth pr-check --subdir-only                                       # opt-in: narrow to the current/requested subdirectory (sets partial coverage)
+./bsynth pr-check                                                     # start here: resolves Git root from `.`, checks changed + dirty files
+./bsynth pr-check --subdir-only                                       # opt-in: narrow from `.` to the current subdirectory (sets partial coverage)
+./bsynth scan     --repo src                                          # explicit subdirectory: stays scoped to `src/`, reports excluded sibling files
 ./bsynth scan     --files backend/store.py --files config/bin/sync    # scan explicit paths (repeatable; sniffs Python/shell shebangs)
 ./bsynth scan     --repo /path/to/repo --prove --sarif                # read-only polyglot scan + shrunk proofs (SARIF 2.1.0)
 ./bsynth pr-check --repo . --changed-lines-only --json                # opt-in hunk triage with V01 ScopeCoverage
@@ -80,9 +81,9 @@ blood build --release -o bsynth    # needs Blood 0.0.28
 
 **Version 1.7.0**
 
-### Git root, explicit `--files`, shebangs & V01 coverage
+### Git root, explicit `--repo <subdir>`, `--files`, shebangs & V01 coverage
 
-When `scan` or `pr-check` runs inside a subdirectory of a Git repository (e.g. `web/`), `bsynth` resolves the true Git root by default so backend Python/Go/Rust/Blood files and extensionless scripts are never silently skipped. Pass `--subdir-only` to narrow intentionally to the requested subfolder (which records excluded files and `partial_reason` in coverage). Pass `--files <path,...>` (repeatable) to scan exact files. Extensionless scripts with `#!` shebangs (`#!/usr/bin/env python3`, `#!/usr/bin/python3`, `#!/bin/sh`, `#!/usr/bin/env bash`, etc., such as `config/bin/*`) are sniffed and scanned with the matching Python or Shell detector across `scan`, `pr-check`, and `bsynth mcp`.
+When `scan` or `pr-check` runs with `--repo` omitted or `--repo .` (including `--repo "$PWD"` or an external absolute workspace path) inside a subdirectory of a Git repository (e.g. `cd web && bsynth scan`), `bsynth` resolves the true Git root by default so backend Python/Go/Rust/Blood files and extensionless scripts are never silently skipped; pass `--subdir-only` to narrow intentionally to that subfolder. When you explicitly target a non-`.` subdirectory inside a Git repo (e.g. `bsynth scan --repo src`, `bsynth scan --repo api/`, or `--repo /abs/repo/src` from inside `/abs/repo`), `bsynth` honors that explicit subdirectory target instead of expanding to the full Git root, while accurately counting excluded sibling repo files in `coverage.excluded` and recording `coverage.partial_reason = "explicit subdirectory scope"`. Pass `--files <path,...>` (repeatable) to scan exact files. Extensionless scripts with `#!` shebangs (`#!/usr/bin/env python3`, `#!/usr/bin/python3`, `#!/bin/sh`, `#!/usr/bin/env bash`, etc., such as `config/bin/*`) are sniffed and scanned with the matching Python or Shell detector across `scan`, `pr-check`, and `bsynth mcp`.
 
 Every text report prints exact V01 coverage counts beside `PASS` / `ADVISORY` / `FAIL` (`(scanned=N, excluded=N, omitted=N[, partial=...])`), and `--json` emits canonical `bsafe.coverage.ScopeCoverage` (`coverage.{requested_scope, effective_scope, scanned, excluded, omitted, partial_reason}`) so a partial or zero-file scan never masquerades as a full-repo `PASS`. Use `--quiet` (`-q`) and `--nonzero-only` for crisp agent/CI output.
 

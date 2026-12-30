@@ -5279,8 +5279,9 @@ priv fn scan_files_parallel(root: str, rel_files: Vec<str>, today: Option<std.ti
     }
 }
 
-/// Walk a directory or scan one file. Resolves the true Git root from subdirectories by default
-/// unless `cfg.subdir_only` is true. Supports explicit `cfg.files`.
+/// Walk a directory or scan one file. Resolves the true Git root when invoked with `.` / omitted
+/// `--repo` (or `$PWD` / an external workspace path) unless `cfg.subdir_only` is true, while
+/// honoring an explicit subdirectory `--repo <subdir>` (such as `--repo src`). Supports explicit `cfg.files`.
 pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError }
@@ -5288,15 +5289,21 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     let timer = std.time.Timer.start()
     let resolved = std.sys.Fs.resolve(cfg.repo_path)?
     if !cfg.files.is_empty() {
-        let (git_root, _) = if std.sys.Fs.stat(resolved)?.kind == .Dir {
+        let (git_root, subdir_prefix) = if std.sys.Fs.stat(resolved)?.kind == .Dir {
             find_git_root_fs(resolved)
         } else {
             (resolved.clone(), "")
         }
-        let scan_root = if cfg.subdir_only { resolved.clone() } else { git_root }
+        let narrow_subdir = cfg.subdir_only || is_explicit_subdir_scope(SubdirScopeInput {
+            raw_repo: cfg.repo_path.clone(),
+            resolved_target: resolved.clone(),
+            git_root: git_root.clone(),
+            subdir_prefix: subdir_prefix.clone(),
+        })
+        let scan_root = if narrow_subdir { resolved.clone() } else { git_root }
         let file_cfg = ScanConfig {
             baseline: cfg.baseline.clone(),
-            subdir_only: cfg.subdir_only,
+            subdir_only: narrow_subdir,
             files: cfg.files.clone(),
             repo_path: scan_root.clone(),
             prove: cfg.prove,
@@ -5316,7 +5323,14 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     }
 
     let (git_root, subdir_prefix) = find_git_root_fs(resolved)
-    let effective_root = if cfg.subdir_only || subdir_prefix.is_empty() { resolved.clone() } else { git_root.clone() }
+    let explicit_subdir = !cfg.subdir_only && is_explicit_subdir_scope(SubdirScopeInput {
+        raw_repo: cfg.repo_path.clone(),
+        resolved_target: resolved.clone(),
+        git_root: git_root.clone(),
+        subdir_prefix: subdir_prefix.clone(),
+    })
+    let narrow_subdir = (cfg.subdir_only || explicit_subdir) && !subdir_prefix.is_empty()
+    let effective_root = if narrow_subdir || subdir_prefix.is_empty() { resolved.clone() } else { git_root.clone() }
     let rules = load_gitignore(effective_root)
 
     let rel_files = Vec.new<str>()
@@ -5324,9 +5338,14 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     collect_repo_files(effective_root, "", rules, cfg.include_tests, 0u64, mut rel_files, mut skips)
     rel_files.sort()
 
-    // When --subdir-only narrows a Git repo scan, count scannable repo files outside the subdir
-    // in `skips` (so text output and JSON `coverage.excluded` accurately reflect excluded sibling files).
-    if cfg.subdir_only && !subdir_prefix.is_empty() {
+    // When --subdir-only or an explicit subdirectory narrows a Git repo scan, count scannable repo
+    // files outside the subdir in `skips` (so text output and JSON `coverage.excluded` stay accurate).
+    if narrow_subdir {
+        let outside_reason = if cfg.subdir_only {
+            "outside --subdir-only scope"
+        } else {
+            "outside explicit subdirectory scope"
+        }
         let repo_files = Vec.new<str>()
         let repo_skips = Vec.new<SkipReason>()
         let repo_rules = load_gitignore(git_root)
@@ -5334,7 +5353,7 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
         repo_files.sort()
         for rf in repo_files {
             if !rf.starts_with(subdir_prefix) {
-                count_skip(mut skips, "outside --subdir-only scope", rf)
+                count_skip(mut skips, outside_reason, rf)
             }
         }
     }
@@ -5353,11 +5372,13 @@ pub fn scan_repo(cfg: ScanConfig) -> ScanReport
     let elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
     let (req_scope, eff_scope, partial_opt): (str, str, Option<str>) = if cfg.subdir_only && !subdir_prefix.is_empty() {
         (git_root.clone(), resolved.clone(), .Some("restricted to subdirectory (--subdir-only): ${subdir_prefix}"))
+    } else if explicit_subdir && !subdir_prefix.is_empty() {
+        (resolved.clone(), resolved.clone(), .Some("explicit subdirectory scope"))
     } else {
         (effective_root.clone(), effective_root.clone(), .None)
     }
     let cov = build_scope_coverage(req_scope, eff_scope, chunk.files_scanned, skips, 0u64, 0u64, partial_opt)
-    let reported_repo = if !cfg.subdir_only && !subdir_prefix.is_empty() {
+    let reported_repo = if !narrow_subdir && !subdir_prefix.is_empty() {
         effective_root.clone()
     } else {
         cfg.repo_path.clone()

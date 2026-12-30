@@ -30,11 +30,11 @@ const RUN_LINES: str = """
 fn flag_table(sub: str) -> str {
     match sub {
         "scan" => """
---repo, -r DIR | directory or single source file to check; resolves Git root by default unless --subdir-only is set (default: current directory)
+--repo, -r DIR | directory or single source file to check; omitted or '.' resolves Git root (unless --subdir-only), while an explicit subdirectory (e.g. --repo src) stays scoped to that subdirectory (default: current directory)
 ${FINDING_LINES.trim()}
 """
         "pr-check" => """
---repo, -r DIR | Git repository (resolves Git root from subdirectories by default; add --subdir-only to narrow) (default: current directory)
+--repo, -r DIR | Git repository; omitted or '.' resolves Git root (unless --subdir-only), while an explicit subdirectory (e.g. --repo src) stays scoped to that subdirectory (default: current directory)
 --base REF | override auto-detection (different upstream, gh-merge-base, closer origin or integration branch, then origin/HEAD, main or master)
 --verbose | show all saved skipped-file samples in text (default: counts and up to two short paths per reason)
 --head REF | compare this tip (default HEAD). Other refs use committed files by default
@@ -98,8 +98,8 @@ $REPO_LINE
 /// (use instead of, example)
 fn command_intro(sub: str) -> (str, str) {
     match sub {
-        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Resolves the Git root from subdirectories by default (--subdir-only to narrow), sniffs Python/shell shebangs on extensionless scripts, prints exact coverage counts beside PASS, and reports skipped paths by reason.", "bsynth scan --repo ."),
-        "pr-check" => ("Use this instead of `scan` before a commit or merge: resolves the Git root by default (--subdir-only to narrow), checks changed + working files including extensionless shebang scripts, prints exact coverage counts beside PASS, and supports --baseline / --files.", "bsynth pr-check --base main"),
+        "scan" => ("Use this instead of reading code for lock, crash and race bugs by eye. Omitted or '.' resolves the Git root (--subdir-only to narrow) while an explicit subdirectory (e.g. --repo src) stays scoped to that subdirectory; sniffs Python/shell shebangs on extensionless scripts, prints exact coverage counts beside PASS, and reports skipped paths by reason.", "bsynth scan --repo ."),
+        "pr-check" => ("Use this instead of `scan` before a commit or merge: omitted or '.' resolves the Git root (--subdir-only to narrow) while an explicit subdirectory (e.g. --repo src) stays scoped to that subdirectory; checks changed + working files including extensionless shebang scripts, prints exact coverage counts beside PASS, and supports --baseline / --files.", "bsynth pr-check --base main"),
         "hunt" => ("Use this instead of running a flaky concurrency test in a loop. Tries thousands of timelines on a built-in model.", "bsynth hunt --model lock-lease-buggy --runs 1000"),
         "replay" => ("Runs one failing seed again, step by step, always with the same result.", "bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
         "brief" => ("Prints a failing seed as a task for a coding agent.", "bsynth brief --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
