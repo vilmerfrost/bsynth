@@ -391,7 +391,33 @@ fn suggest_fix(f: RawFinding) -> str {
         .BloodNonAtomicStateWrite => "std.sys.Fs.write_atomic(path, bytes)?  // or write sibling temp file + Fs.rename / Fs.write_durable",
         .BloodLoopFsync => "let buf = std.bytes.Bytes.new(); for item in items { buf.push_str(item) }; std.sys.Fs.write(path, buf)?  // batch writes or use non-fsync Fs.write_atomic inside loop",
         .BloodStaleIndexAfterDrop => "items.retain { x => keep(x) }  // or iterate in reverse (`while i > 0 { i -= 1; ... }`) instead of mutating during forward-index iteration",
+        .SwCacheLeak => "const deleted = await caches.delete(name); if (!deleted) console.error('Failed to purge auth cache', name)  // never silently ignore delete failures on logout",
+        .VueUnboundListener => "onUnmounted(() => { window.removeEventListener(evt, fn); clearInterval(timer); observer.disconnect() })  // or pass { signal: ac.signal } to addEventListener",
+        .VueUnsafeVhtml => "DOMPurify.sanitize(rawHtml)  // sanitize before v-html / innerHTML, or render plain text with {{ ... }} / textContent",
+        .TsUnhandledPromise => "await call().catch((err) => { logger.error(err); throw err })  // await or explicitly log/report/rethrow instead of empty .catch(() => {})",
+        .PyCacheWatermarkRace => "wm = get_watermark(); payload = build_response(); cache.set(key, payload, version=wm)  # read watermark BEFORE building payload",
+        .PySilentExcept => "except SpecificError as exc: logger.warning('handled: %s', exc)  # or narrow with contextlib.suppress(KeyError)",
+        .PyHttpNoTimeout => "requests.get(url, timeout=(5, 15))  # always pass an explicit timeout= to blocking HTTP calls",
+        .PySqlFstringInject => "cursor.execute('SELECT ... WHERE id = %s', (user_id,))  # use parameterized queries instead of f-string/.format/% interpolation",
+        .PyUnguardedBgTask => "task = asyncio.create_task(coro); bg_tasks.add(task); task.add_done_callback(handle_task_done)  # retain reference & log exceptions",
+        .SqlMissingWhere => "DELETE FROM table WHERE id = $1  -- always scope DELETE with an explicit WHERE predicate",
+        .TaintCmdEvalInjection => "subprocess.run([cmd, safe_arg], shell=False)  # use argv list + allowlist; never pass untrusted input to shell=True/eval",
+        .TaintPathTraversal => "target = (BASE_DIR / os.path.basename(name)).resolve(); assert target.is_relative_to(BASE_DIR)",
+        .ResourceLeakUnreleased => "with lock: process()  # or try: ... finally: lock.release() / defer mu.Unlock()",
+        .LockOrderInversion => "acquire lock_a before lock_b in every function (single global lock hierarchy)",
     }
+}
+
+/// Builds progressive drill-down `next_steps` commands for any finding.
+priv fn build_finding_next_steps(rule_id: str, file: str, line: u64) -> Vec<str> {
+    let start_ln = if line > 5u64 { line - 5u64 } else { 1u64 }
+    let end_ln = line + 15u64
+    let safe_file = redact_secret_snippet(file)
+    [
+        "bsynth explain ${rule_id}",
+        "bcode read ${safe_file} --lines ${start_ln}..${end_ln}",
+        "bprove --base main -- <test>",
+    ]
 }
 
 /// The findings of a report as text, the same for `scan` and `pr-check`.
@@ -404,13 +430,27 @@ fn push_findings_text(mut out: str, findings: Vec<ScanFinding>) {
         } else {
             ""
         }
-        out.push("$idx. [${f.severity}/${f.confidence}] ${f.hazard}$status_tag at ${f.file}:${f.line} (fn `${f.function}`)\n")
+        let conf_upper = to_ascii_upper(f.confidence)
+        out.push("$idx. [${f.severity}/${conf_upper}] ${f.hazard}$status_tag at ${f.file}:${f.line} (fn `${f.function}`)\n")
+        out.push("   why    : ${f.detail}\n")
         out.push("   code   : ${f.snippet}\n")
-        out.push("   reason : ${f.detail}\n")
+        if !f.dataflow.is_empty() {
+            out.push("   flow   : ${taint_format_chain_summary(f.dataflow)}\n")
+            for st in f.dataflow {
+                out.push("            [${st.role}] L${st.line} ${st.symbol} — ${st.detail}\n")
+            }
+        }
         if !f.evidence.detail.is_empty() {
             out.push("   evid   : ${f.evidence.detail}\n")
         }
         out.push("   fix    : ${f.suggested_fix}\n")
+        let drill = if !f.follow_ups.is_empty() { f.follow_ups } else { f.next_steps }
+        if !drill.is_empty() {
+            out.push("   Explore deeper:\n")
+            for step in drill {
+                out.push("     - ${step}\n")
+            }
+        }
         if f.proof is .Some(p) {
             out.push("   proof  : ${p.model} -> ${p.invariant} (${p.original_steps} -> ${p.shrunk_steps} steps, seed=${p.seed})\n")
             for st in p.trace {
@@ -423,9 +463,9 @@ fn push_findings_text(mut out: str, findings: Vec<ScanFinding>) {
     }
 }
 
-/// Crisp one-line-per-finding output for `--quiet`.
+/// Crisp one-line-per-finding output for `--quiet` and pre-existing context summaries.
 fn push_findings_quiet(mut out: str, findings: Vec<ScanFinding>) {
     for f in findings {
-        out.push("${f.file}:${f.line} [${f.severity}/${f.confidence}] ${f.hazard} (${f.function}) — ${f.suggested_fix}\n")
+        out.push("${f.file}:${f.line} [${f.severity}/${to_ascii_upper(f.confidence)}] ${f.hazard} (${f.function}) — ${f.suggested_fix}\n")
     }
 }

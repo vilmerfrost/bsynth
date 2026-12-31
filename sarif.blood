@@ -26,6 +26,20 @@ priv fn sarif_rule_name(h: HazardKind) -> str {
         .BloodNonAtomicStateWrite => "BloodNonAtomicStateWrite",
         .BloodLoopFsync => "BloodLoopFsync",
         .BloodStaleIndexAfterDrop => "BloodStaleIndexAfterDrop",
+        .SwCacheLeak => "SwCacheLeak",
+        .VueUnboundListener => "VueUnboundListener",
+        .VueUnsafeVhtml => "VueUnsafeVhtml",
+        .TsUnhandledPromise => "TsUnhandledPromise",
+        .PyCacheWatermarkRace => "PyCacheWatermarkRace",
+        .PySilentExcept => "PySilentExcept",
+        .PyHttpNoTimeout => "PyHttpNoTimeout",
+        .PySqlFstringInject => "PySqlFstringInject",
+        .PyUnguardedBgTask => "PyUnguardedBgTask",
+        .SqlMissingWhere => "SqlMissingWhere",
+        .TaintCmdEvalInjection => "TaintCmdEvalInjection",
+        .TaintPathTraversal => "TaintPathTraversal",
+        .ResourceLeakUnreleased => "ResourceLeakUnreleased",
+        .LockOrderInversion => "LockOrderInversion",
     }
 }
 

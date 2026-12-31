@@ -20,6 +20,7 @@ priv struct WebSpan {
 priv fn web_might_have_async_race(text: str) -> bool {
     if text.contains("watch(")
         || text.contains("watchEffect(")
+        || text.contains("onMounted(")
         || text.contains("useEffect(")
         || text.contains("useLayoutEffect(")
     {
@@ -149,6 +150,9 @@ priv fn web_detect_effect_call(stripped: str) -> Option<str> {
     }
     if web_find_word_call(stripped, "watch", false).is_some() {
         return .Some("watch")
+    }
+    if web_find_word_call(stripped, "onMounted", false).is_some() {
+        return .Some("onMounted")
     }
     if web_find_word_call(stripped, "useEffect", true).is_some() {
         return .Some("useEffect")

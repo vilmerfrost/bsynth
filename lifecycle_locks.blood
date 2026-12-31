@@ -1,0 +1,338 @@
+namespace bsynth
+
+// SOTA Deep Resource-Lifecycle & Lock-Order Inversion Analyzer:
+//   1. RESOURCE_LEAK_UNRELEASED — manual lock/handle acquire without try/finally, defer, or context manager
+//   2. LOCK_ORDER_INVERSION     — cross-function AB/BA lock acquisition cycle (classic deadlock) with full edge trace
+
+priv fn lifecycle_might_have_hazard(text: str, lang: SourceLang) -> bool {
+    match lang {
+        .Python => text.contains(".acquire(") || text.contains("with ") && (text.contains("lock") || text.contains("mutex")),
+        .JsTs | .Vue => text.contains(".acquire(") || text.contains(".lock(") || text.contains("openSync("),
+        .Go => text.contains(".Lock("),
+        .Rust => text.contains(".lock(") || text.contains(".write(") || text.contains(".read("),
+        .Blood => text.contains("Fs.lock(") || text.contains(".acquire(") || text.contains(".lock("),
+        _ => false,
+    }
+}
+
+// ============================================================================
+// 1. RESOURCE_LEAK_UNRELEASED (Lock / FD acquire without finally / defer)
+// ============================================================================
+
+priv fn lc_extract_lock_acquire_target(stripped: str, lang: SourceLang) -> Option<str> {
+    if lang == .Python {
+        if find_substr(stripped, ".acquire(") is .Some(pos) {
+            let recv = extract_receiver_before(stripped, pos)
+            if !recv.is_empty() && !stripped.trim().starts_with("with ") {
+                return .Some(recv)
+            }
+        }
+        return .None
+    }
+    if lang == .JsTs || lang == .Vue {
+        for meth in [".acquire(", ".lock("] {
+            if find_substr(stripped, meth) is .Some(pos) {
+                let recv = extract_receiver_before(stripped, pos)
+                let rlow = to_ascii_lower(recv)
+                if !recv.is_empty() && has_any_marker(rlow, ["lock", "mutex", "sem", "latch", "rwlock"]) {
+                    return .Some(recv)
+                }
+            }
+        }
+        return .None
+    }
+    if lang == .Go {
+        if find_substr(stripped, ".Lock()") is .Some(pos) {
+            let recv = extract_receiver_before(stripped, pos)
+            if !recv.is_empty() { return .Some(recv) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn analyze_resource_leak_unreleased(
+    rel_file: str,
+    lang: SourceLang,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    if lang != .Python && lang != .JsTs && lang != .Vue && lang != .Go { return }
+    for blk in blocks {
+        if blk.lines.len() < 2u64 { continue }
+        let body_low = ""
+        for ln in blk.lines {
+            body_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+            body_low.push("\n")
+        }
+        // If function uses try/finally (Python/JS) or defer Unlock (Go) or returns the lock/guard to caller, safe!
+        if lang == .Python && body_low.contains("finally:") && body_low.contains(".release(") { continue }
+        if (lang == .JsTs || lang == .Vue) && body_low.contains("finally") && (body_low.contains(".release(") || body_low.contains(".unlock(") || body_low.contains("release()")) {
+            continue
+        }
+        if lang == .Go && body_low.contains("defer ") && body_low.contains(".unlock()") { continue }
+        // Exclude wrapper helper functions specifically named acquire/lock (caller owns release)
+        let fn_low = to_ascii_lower(blk.name)
+        if fn_low.starts_with("acquire") || fn_low.starts_with("lock_") || fn_low == "lock" || fn_low == "__enter__" {
+            continue
+        }
+
+        for li in 1..blk.lines.len() {
+            let ln = blk.lines[li]
+            let stripped = if lang == .JsTs || lang == .Vue { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
+            let .Some(lock_name) = lc_extract_lock_acquire_target(stripped, lang) else { continue }
+
+            // Check if a release/unlock happens on a later line WITHOUT `finally:` / `defer` protection
+            let has_unprotected_release = false
+            let has_early_exit_or_call = false
+            for k in (li + 1u64)..blk.lines.len() {
+                let klow = to_ascii_lower(strip_string_literals(blk.lines[k].code))
+                if klow.contains(".release(") || klow.contains(".unlock(") || klow.contains("release()") {
+                    has_unprotected_release = true
+                    break
+                }
+                if klow.contains("(") || klow.contains("return") || klow.contains("raise ") || klow.contains("throw ") {
+                    has_early_exit_or_call = true
+                }
+            }
+            if has_unprotected_release || has_early_exit_or_call {
+                let why = if lang == .Go {
+                    "Acquires lock `${lock_name}.Lock()` in `${blk.name}` without `defer ${lock_name}.Unlock()` — any early return or panic permanently deadlocks future callers"
+                } else {
+                    "Acquires lock `${lock_name}` in `${blk.name}` without `try ... finally` (or `with` context manager) release — any exception or early return permanently leaks the lock and deadlocks callers"
+                }
+                out.push(RawFinding {
+                    kind: .ResourceLeakUnreleased,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: why,
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: lock_name,
+                    evidence_exception: "manual lock acquire without finally/defer/with cleanup leaks lock on exception or early return",
+                })
+                break
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. LOCK_ORDER_INVERSION (Cross-Function AB/BA Deadlock Cycle Detection)
+// ============================================================================
+
+priv struct LockOrderEdge {
+    first_lock: str,
+    second_lock: str,
+    fn_name: str,
+    first_line: u64,
+    second_line: u64,
+    second_raw: str,
+}
+
+priv fn lc_normalize_lock_name(raw: str) -> str {
+    let t = raw.trim()
+    while t.starts_with("self.") { t = t[5..t.len()].trim() }
+    while t.starts_with("this.") { t = t[5..t.len()].trim() }
+    while t.starts_with("&") { t = t[1..t.len()].trim() }
+    if t.ends_with(":") { t = t[0..(t.len() - 1u64)].trim() }
+    if t.ends_with(")") && t.contains("(") { return "" }
+    // Ensure plain lock identifier / field path (no arbitrary expressions)
+    if t.is_empty() || t.len() > 48u64 { return "" }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !is_ident_byte(b) && b != 46u8 { return "" }
+    }
+    let low = to_ascii_lower(t)
+    if !has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"]) {
+        return ""
+    }
+    t
+}
+
+priv fn lc_extract_lock_on_line(stripped: str, lang: SourceLang) -> Option<str> {
+    let trimmed = stripped.trim()
+    if lang == .Python {
+        // `with lock_a:` or `with self.lock_a:` or `async with lock_a:`
+        let rest = if trimmed.starts_with("async with ") {
+            trimmed[11..trimmed.len()].trim()
+        } else if trimmed.starts_with("with ") {
+            trimmed[5..trimmed.len()].trim()
+        } else {
+            ""
+        }
+        if !rest.is_empty() {
+            let clean = rest.split(" as ")[0].trim()
+            if clean.ends_with(":") { clean = clean[0..(clean.len() - 1u64)].trim() }
+            let nm = lc_normalize_lock_name(clean)
+            if !nm.is_empty() { return .Some(nm) }
+        }
+        if find_substr(trimmed, ".acquire(") is .Some(pos) {
+            let nm = lc_normalize_lock_name(extract_receiver_before(trimmed, pos))
+            if !nm.is_empty() { return .Some(nm) }
+        }
+        return .None
+    }
+    if lang == .JsTs || lang == .Vue {
+        for meth in [".acquire(", ".lock("] {
+            if find_substr(trimmed, meth) is .Some(pos) {
+                let nm = lc_normalize_lock_name(extract_receiver_before(trimmed, pos))
+                if !nm.is_empty() { return .Some(nm) }
+            }
+        }
+        return .None
+    }
+    if lang == .Go {
+        for meth in [".Lock()", ".RLock()"] {
+            if find_substr(trimmed, meth) is .Some(pos) {
+                let nm = lc_normalize_lock_name(extract_receiver_before(trimmed, pos))
+                if !nm.is_empty() { return .Some(nm) }
+            }
+        }
+        return .None
+    }
+    if lang == .Rust || lang == .Blood {
+        for meth in [".lock()", ".lock(", ".write()", ".read()"] {
+            if find_substr(trimmed, meth) is .Some(pos) {
+                let nm = lc_normalize_lock_name(extract_receiver_before(trimmed, pos))
+                if !nm.is_empty() { return .Some(nm) }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn lc_extract_unlock_on_line(stripped: str) -> Option<str> {
+    for meth in [".release(", ".unlock(", ".Unlock()", ".RUnlock()"] {
+        if find_substr(stripped, meth) is .Some(pos) {
+            let nm = lc_normalize_lock_name(extract_receiver_before(stripped, pos))
+            if !nm.is_empty() { return .Some(nm) }
+        }
+    }
+    .None
+}
+
+priv fn analyze_lock_order_inversion(
+    rel_file: str,
+    lang: SourceLang,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    let edges = Vec.new<LockOrderEdge>()
+
+    for blk in blocks {
+        if blk.lines.len() < 3u64 { continue }
+        // Stack of currently held locks: `(lock_name, line_no, indent_or_depth)`
+        let held = Vec.new<(str, u64, u64)>()
+        let brace_depth: u64 = 0u64
+
+        for li in 1..blk.lines.len() {
+            let ln = blk.lines[li]
+            let stripped = if lang == .JsTs || lang == .Vue { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
+
+            // Pop `with` locks in Python when indentation drops back to or below the `with` header
+            if lang == .Python {
+                while !held.is_empty() && held[held.len() - 1u64].2 >= ln.indent && held[held.len() - 1u64].2 < 999999u64 {
+                    held.truncate(held.len() - 1u64)
+                }
+            }
+
+            // Explicit unlock pops matching lock from held stack (skip Go `defer mu.Unlock()`, which runs at function return!)
+            if !(lang == .Go && stripped.trim().starts_with("defer ")) {
+                if lc_extract_unlock_on_line(stripped) is .Some(unm) {
+                    let kept = Vec.new<(str, u64, u64)>()
+                    for h in held {
+                        if h.0 != unm { kept.push(h.clone()) }
+                    }
+                    held = kept
+                    continue
+                }
+            }
+
+            if lc_extract_lock_on_line(stripped, lang) is .Some(lnm) {
+                // Record directed edge `(held_lock -> lnm)` for every distinct currently-held lock
+                for (outer_lock, outer_line, _) in held {
+                    if outer_lock != lnm {
+                        edges.push(LockOrderEdge {
+                            first_lock: outer_lock.clone(),
+                            second_lock: lnm.clone(),
+                            fn_name: blk.name.clone(),
+                            first_line: outer_line,
+                            second_line: ln.line_no,
+                            second_raw: ln.raw.clone(),
+                        })
+                    }
+                }
+                let is_py_with = lang == .Python && (stripped.trim().starts_with("with ") || stripped.trim().starts_with("async with "))
+                let scope_key = if is_py_with { ln.indent } else { 999999u64 }
+                held.push((lnm, ln.line_no, scope_key))
+            }
+
+            let (d, _) = count_braces_outside_strings(ln.code)
+            if d > 0i64 { brace_depth = brace_depth + d.to_u64() }
+            else if d < 0i64 && brace_depth >= (-d).to_u64() { brace_depth = brace_depth - (-d).to_u64() }
+        }
+    }
+
+    // Detect AB / BA lock-order inversions across pairs of edges!
+    let reported_pairs = Vec.new<str>()
+    for i in 0..edges.len() {
+        let e1 = edges[i]
+        for j in (i + 1u64)..edges.len() {
+            let e2 = edges[j]
+            if e1.first_lock == e2.second_lock && e1.second_lock == e2.first_lock {
+                let pair_key = if e1.first_lock < e1.second_lock {
+                    "${e1.first_lock}|${e1.second_lock}"
+                } else {
+                    "${e1.second_lock}|${e1.first_lock}"
+                }
+                if reported_pairs.contains(pair_key) { continue }
+                reported_pairs.push(pair_key)
+
+                let chain: Vec<TaintStep> = [
+                    TaintStep {
+                        role: "source",
+                        line: e1.first_line,
+                        symbol: "${e1.fn_name}: ${e1.first_lock} -> ${e1.second_lock}",
+                        detail: "acquires `${e1.first_lock}` (L${e1.first_line}) then `${e1.second_lock}` (L${e1.second_line})",
+                    },
+                    TaintStep {
+                        role: "sink",
+                        line: e2.second_line,
+                        symbol: "${e2.fn_name}: ${e2.first_lock} -> ${e2.second_lock}",
+                        detail: "inverted lock order acquires `${e2.first_lock}` (L${e2.first_line}) then `${e2.second_lock}` (L${e2.second_line})",
+                    },
+                ]
+                out.push(RawFinding {
+                    kind: .LockOrderInversion,
+                    severity: "CRITICAL",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: e2.second_line,
+                    function: e2.fn_name.clone(),
+                    detail: "AB/BA lock-order inversion deadlock: `${e1.fn_name}` acquires `${e1.first_lock}` -> `${e1.second_lock}` (L${e1.first_line}..L${e1.second_line}) while `${e2.fn_name}` acquires `${e2.first_lock}` -> `${e2.second_lock}` (L${e2.first_line}..L${e2.second_line})",
+                    snippet: redact_secret_snippet(e2.second_raw),
+                    evidence_lock: "${e1.first_lock} <-> ${e1.second_lock}",
+                    evidence_exception: "cyclic lock acquisition order causes deterministic ABBA deadlock under concurrency",
+                    dataflow: chain,
+                })
+            }
+        }
+    }
+}
+
+/// Entrypoint for resource lifecycle & lock-order inversion analysis.
+priv fn analyze_lifecycle_and_locks(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    if !lifecycle_might_have_hazard(raw_text, lang) { return }
+    analyze_resource_leak_unreleased(rel_file, lang, blocks, mut out)
+    analyze_lock_order_inversion(rel_file, lang, blocks, mut out)
+}

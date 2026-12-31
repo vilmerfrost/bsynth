@@ -1,0 +1,345 @@
+namespace bsynth
+
+// SOTA Polyglot, Dataflow, Lifecycle & UX Adversarial Torture Suite (#27-#29):
+//   27. Multiline SQL WHERE status guard regression + SOTA Vue/TS/JS & Python/SQL detectors
+//       (SW_CACHE_LEAK, VUE_UNBOUND_LISTENER, VUE_UNSAFE_VHTML, TS_UNHANDLED_PROMISE, onMounted race,
+//       PY_CACHE_WATERMARK_RACE, PY_SILENT_EXCEPT, PY_HTTP_NO_TIMEOUT, PY_SQL_FSTRING_INJECT,
+//       PY_UNGUARDED_BG_TASK, SQL_MISSING_WHERE) with strict zero-FP controls.
+//   28. Structural Taint/Dataflow Tracing (source -> step -> sink across Python/TS/Vue including
+//       same-file passthrough helpers, TAINT_CMD_EVAL_INJECTION, TAINT_PATH_TRAVERSAL, SQLi & XSS)
+//       + Deep Resource Lifecycle & AB/BA Lock-Order Inversion Deadlock Detection.
+//   29. Crisp pr-check changed-hunk vs pre-existing context separation + `bsynth explain <RULE>`
+//       across all 36 rules + progressive drill-down (`Explore deeper:` / `follow_ups[]`) + V04 `--handle`.
+
+// ============================================================================
+// Torture 27: Multiline SQL Guard Regression + SOTA Vue/TS/JS & Python/SQL Matrix
+// ============================================================================
+
+priv fn t27_sota_fixtures() -> Vec<(str, str)> {
+    // 1. Multiline SQL WHERE status guard (false-positive regression + real unguarded multiline catch)
+    let clean_multiline_sql_py = "def complete_job_fstring(cursor, job_id, channel, table_name):\n    cursor.execute(\n        f\"\"\"\n        UPDATE jobs\n        SET status = 'completed',\n            updated_at = NOW()\n        WHERE id = %s\n          AND channel = %s\n          AND (status = 'running' OR status = 'pending')\n        \"\"\",\n        (job_id, channel),\n    )\n\ndef complete_job_plain_triple(cursor, job_id):\n    cursor.execute(\n        \"\"\"\n        UPDATE jobs\n        SET status = 'done',\n            finished_at = CURRENT_TIMESTAMP\n        WHERE id = %s\n          AND \"status\" IN ('running', 'queued')\n        RETURNING status\n        \"\"\",\n        (job_id,),\n    )\n\ndef complete_job_implicit_concat(cursor, order_id):\n    cursor.execute(\n        \"UPDATE orders SET status = 'shipped', updated_at = NOW() \"\n        \"WHERE id = %s AND (status = 'paid' OR status = 'packing')\",\n        (order_id,),\n    )\n"
+    let bad_multiline_sql_py = "def force_complete_job(cursor, job_id):\n    cursor.execute(\n        \"\"\"\n        UPDATE jobs\n        SET status = 'completed',\n            updated_at = NOW()\n        WHERE id = %s\n        RETURNING status\n        \"\"\",\n        (job_id,),\n    )\n"
+
+    // 2. Vue/TS/JS SOTA detectors (positive + clean controls)
+    let bad_sw_ts = "export async function logoutUser() {\n  caches.delete('auth-api-v1').catch(() => {})\n  try {\n    await cache.delete('/api/me')\n  } catch {}\n  caches.delete('user-profile')\n}\n"
+    let clean_sw_ts = "export async function logoutSafe(logger: any, map: Map<string, string>) {\n  const ok = await caches.delete('auth-api-v1')\n  if (!ok) logger.error('cache delete failed')\n  map.delete('ephemeral')\n  // caches.delete('auth').catch(() => {})\n}\n"
+
+    let bad_vue_lifecycle = "<template><div v-html=\"rawBio\"></div></template>\n<script setup lang=\"ts\">\nimport { ref, onMounted } from 'vue'\nconst rawBio = ref('')\nconst items = ref([])\nonMounted(async () => {\n  window.addEventListener('resize', () => {})\n  setInterval(() => {}, 5000)\n  const ro = new ResizeObserver(() => {})\n  ro.observe(document.body)\n  const r = await fetch('/api/items')\n  items.value = await r.json()\n})\n</script>\n"
+    let clean_vue_lifecycle = "<template>\n  <!-- v-html=\"rawBio\" -->\n  <div v-html=\"safeBio\"></div>\n  <span v-html=\"'<b>static</b>'\"></span>\n</template>\n<script setup lang=\"ts\">\nimport { ref, onMounted, onUnmounted } from 'vue'\nimport DOMPurify from 'dompurify'\nconst safeBio = DOMPurify.sanitize(rawInput)\nconst items = ref([])\nconst ac = new AbortController()\nlet timer: any = null\nlet ro: ResizeObserver | null = null\nconst onResize = () => {}\nonMounted(async () => {\n  window.addEventListener('resize', onResize, { signal: ac.signal })\n  timer = setInterval(() => {}, 5000)\n  ro = new ResizeObserver(() => {})\n  const r = await fetch('/api/items', { signal: ac.signal })\n  items.value = await r.json()\n})\nonUnmounted(() => {\n  ac.abort()\n  clearInterval(timer)\n  ro?.disconnect()\n})\n</script>\n"
+
+    let bad_ts_dom_promise = "export async function syncAccount(el: HTMLElement, userHtml: string) {\n  el.innerHTML = userHtml\n  saveProfile().catch(() => {})\n  fetch('/api/audit-log', { method: 'POST' })\n}\n"
+    let clean_ts_dom_promise = "export async function syncAccountSafe(el: HTMLElement, userHtml: string, logger: any) {\n  el.innerHTML = ''\n  el.innerHTML = DOMPurify.sanitize(userHtml)\n  await saveProfile().catch((err) => { logger.error(err); throw err })\n  await fetch('/api/audit-log', { method: 'POST' })\n  navigator.clipboard.writeText('copied').catch(() => {})\n}\n"
+
+    // 3. Python/SQL SOTA detectors (positive + clean controls)
+    let bad_py_suite = "import asyncio, requests, httpx, urllib.request\n\ndef get_dashboard(db, cache, key):\n    body = build_dashboard_payload(db)\n    watermark = get_watermark(cache)\n    cache.set(key, body, version=watermark)\n    return body\n\ndef silent_sync():\n    try:\n        run_sync()\n    except Exception:\n        pass\n\ndef fetch_external(url):\n    a = requests.get(url)\n    b = httpx.post(\n        url,\n        json={'k': 1},\n    )\n    c = urllib.request.urlopen(url)\n    return a, b, c\n\ndef find_user(cursor, user_email):\n    cursor.execute(f\"SELECT id FROM users WHERE email = '{user_email}'\")\n\nasync def dispatch_audit(ev):\n    asyncio.create_task(send_audit(ev))\n\ndef purge_all_sessions(cursor):\n    cursor.execute(\"DELETE FROM sessions\")\n"
+
+    let clean_py_suite = "import asyncio, contextlib, requests, httpx, urllib.request\n\nTABLE_USERS = 'users'\nALLOWED_COLS = {'id', 'name'}\n\ndef get_dashboard_safe(db, cache, key):\n    watermark = get_watermark(cache)\n    body = build_dashboard_payload(db)\n    cache.set(key, body, version=watermark)\n    return body\n\ndef safe_except(logger):\n    with contextlib.suppress(Exception):\n        maybe_cleanup()\n    try:\n        lookup()\n    except KeyError:\n        pass\n    try:\n        best_effort_close()\n    except Exception:\n        pass  # intentional cleanup\n    try:\n        run_sync()\n    except Exception as exc:\n        logger.warning('sync failed: %s', exc)\n\ndef fetch_external_safe(url):\n    a = requests.get(url, timeout=(5, 15))\n    b = httpx.post(\n        url,\n        json={'k': 1},\n        timeout=10.0,\n    )\n    c = urllib.request.urlopen(url, None, 5)\n    return a, b, c\n\ndef find_user_safe(cursor, user_email, col):\n    if col in ALLOWED_COLS:\n        cursor.execute(f\"SELECT {col} FROM {TABLE_USERS} WHERE email = %s\", (user_email,))\n    cursor.execute(\"DELETE FROM sessions WHERE expires_at < NOW()\")\n\nasync def dispatch_audit_safe(ev, bg_tasks):\n    task = asyncio.create_task(send_audit(ev))\n    bg_tasks.add(task)\n    task.add_done_callback(bg_tasks.discard)\n"
+
+    let bad_sql_delete = "DELETE FROM audit_tokens;\n"
+    let clean_sql_delete = "CREATE TABLE children (id INT, parent_id INT REFERENCES parents(id) ON DELETE CASCADE);\nDELETE FROM audit_tokens WHERE created_at < NOW() - INTERVAL '30 days';\n"
+
+    [
+        ("clean_multiline_sql.py", clean_multiline_sql_py),
+        ("bad_multiline_sql.py", bad_multiline_sql_py),
+        ("bad_sw.ts", bad_sw_ts),
+        ("clean_sw.ts", clean_sw_ts),
+        ("bad_lifecycle.vue", bad_vue_lifecycle),
+        ("clean_lifecycle.vue", clean_vue_lifecycle),
+        ("bad_dom_promise.ts", bad_ts_dom_promise),
+        ("clean_dom_promise.ts", clean_ts_dom_promise),
+        ("bad_backend.py", bad_py_suite),
+        ("clean_backend.py", clean_py_suite),
+        ("bad_delete.sql", bad_sql_delete),
+        ("clean_delete.sql", clean_sql_delete),
+    ]
+}
+
+priv fn torture_27_sota_polyglot_web_py_sql_and_multiline_guard() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t27-sota-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        bsafe.fixture.write_fixture_tree(dir.path(), t27_sota_fixtures())?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 200u64,
+            include_tests: false,
+        })?
+
+        let seen = Map.new<str, u64>()
+        for f in rep.findings {
+            let base = path_basename(f.file)
+            if base.starts_with("clean_") {
+                return .Err("FALSE POSITIVE on clean SOTA control ${f.file}:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.follow_ups.is_empty() || f.suggested_fix.is_empty() || f.severity.is_empty() || f.confidence.is_empty() {
+                return .Err("incomplete SOTA finding metadata on ${f.file}:${f.line} (${f.hazard})")
+            }
+            let prev = seen.lookup(f.hazard) ?? 0u64
+            seen.insert(f.hazard.clone(), prev + 1u64)
+        }
+
+        for req_rule in [
+            "NON_TERMINAL_SQL_UPDATE",
+            "SW_CACHE_LEAK",
+            "VUE_UNBOUND_LISTENER",
+            "VUE_UNSAFE_VHTML",
+            "TS_UNHANDLED_PROMISE",
+            "PY_CACHE_WATERMARK_RACE",
+            "PY_SILENT_EXCEPT",
+            "PY_HTTP_NO_TIMEOUT",
+            "PY_SQL_FSTRING_INJECT",
+            "PY_UNGUARDED_BG_TASK",
+            "SQL_MISSING_WHERE",
+        ] {
+            if (seen.lookup(req_rule) ?? 0u64) == 0u64 {
+                return .Err("missing expected SOTA hazard ${req_rule} in report:\n${format_scan_text(rep)}")
+            }
+        }
+        let has_onmounted = (seen.lookup("VUE_ASYNC_RACE") ?? 0u64) + (seen.lookup("STALE_ASYNC_RESPONSE") ?? 0u64)
+        if has_onmounted == 0u64 {
+            return .Err("missed unguarded Vue onMounted async fetch race:\n${format_scan_text(rep)}")
+        }
+        .Ok("Caught all 12 SOTA polyglot/SQL/Vue/Python hazard classes + multiline SQL WHERE status guard regression with 0 FPs across all clean controls")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+// ============================================================================
+// Torture 28: Structural Taint/Dataflow (source -> step -> sink) & Lock Lifecycle
+// ============================================================================
+
+priv fn t28_dataflow_and_lock_fixtures() -> Vec<(str, str)> {
+    let bad_taint_py = "import os, subprocess\n\ndef build_ping_cmd(host):\n    return f'ping -c 1 {host}'\n\ndef build_user_sql(email):\n    return f\"SELECT * FROM users WHERE email = '{email}'\"\n\n@app.get('/users')\ndef lookup_user(email: str, cursor):\n    q = build_user_sql(email)\n    cursor.execute(q)\n\ndef run_diag(request):\n    host = request.args.get('host')\n    cmd = build_ping_cmd(host)\n    subprocess.run(cmd, shell=True)\n\ndef download_report(request):\n    fname = request.args.get('file')\n    target = os.path.join('/var/reports', fname)\n    return open(target).read()\n"
+
+    let clean_taint_py = "import os, shlex, subprocess\nfrom pathlib import Path\n\ndef run_diag_safe(request):\n    host = shlex.quote(request.args.get('host'))\n    subprocess.run(['ping', '-c', '1', host], shell=False)\n\ndef download_report_safe(request):\n    fname = os.path.basename(request.args.get('file'))\n    base = Path('/var/reports').resolve()\n    target = (base / fname).resolve()\n    if not target.is_relative_to(base):\n        raise ValueError('bad path')\n    return target.read_text()\n\n@app.get('/users')\ndef lookup_user_safe(email: str, cursor):\n    cursor.execute('SELECT * FROM users WHERE email = %s', (email,))\n"
+
+    let bad_taint_vue = "<template>\n  <div v-html=\"bannerHtml\"></div>\n</template>\n<script setup lang=\"ts\">\nconst rawMsg = route.query.msg\nconst bannerHtml = '<b>' + rawMsg + '</b>'\n</script>\n"
+
+    let clean_taint_vue = "<template>\n  <div v-html=\"bannerHtml\"></div>\n</template>\n<script setup lang=\"ts\">\nimport DOMPurify from 'dompurify'\nconst rawMsg = route.query.msg\nconst bannerHtml = DOMPurify.sanitize('<b>' + rawMsg + '</b>')\n</script>\n"
+
+    let bad_taint_ts = "import { execSync } from 'node:child_process'\nimport fs from 'node:fs'\nimport path from 'node:path'\nexport function runTool(req: any) {\n  const { cmd, file } = req.body\n  const fullCmd = 'run ' + cmd\n  execSync(fullCmd)\n  const fullPath = path.join('/data', file)\n  return fs.readFileSync(fullPath, 'utf8')\n}\n"
+
+    let clean_taint_ts = "import fs from 'node:fs'\nimport path from 'node:path'\nexport function readSafe(req: any) {\n  const { file } = req.body\n  const safeName = path.basename(file)\n  const fullPath = path.join('/data', safeName)\n  return fs.readFileSync(fullPath, 'utf8')\n}\n"
+
+    let bad_locks_py = "def update_unprotected(state_lock):\n    state_lock.acquire()\n    process_items()\n    state_lock.release()\n\ndef transfer_ab(lock_a, lock_b):\n    with lock_a:\n        with lock_b:\n            do_work()\n\ndef transfer_ba(lock_a, lock_b):\n    with lock_b:\n        with lock_a:\n            do_work()\n"
+
+    let clean_locks_py = "def update_safe_with(state_lock):\n    with state_lock:\n        process_items()\n\ndef update_safe_finally(state_lock):\n    state_lock.acquire()\n    try:\n        process_items()\n    finally:\n        state_lock.release()\n\ndef transfer_a(lock_a, lock_b):\n    with lock_a:\n        with lock_b:\n            do_work()\n\ndef transfer_b(lock_a, lock_b):\n    with lock_a:\n        with lock_b:\n            do_work()\n"
+
+    let bad_locks_go = "package locks\nfunc leaky(mu *sync.Mutex) {\n\tmu.Lock()\n\tdoWork()\n\tmu.Unlock()\n}\nfunc pathA() {\n\tmuA.Lock()\n\tdefer muA.Unlock()\n\tmuB.Lock()\n\tdefer muB.Unlock()\n}\nfunc pathB() {\n\tmuB.Lock()\n\tdefer muB.Unlock()\n\tmuA.Lock()\n\tdefer muA.Unlock()\n}\n"
+
+    let clean_locks_go = "package locks\nfunc safe(mu *sync.Mutex) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\tdoWork()\n}\n"
+
+    [
+        ("bad_taint.py", bad_taint_py),
+        ("clean_taint.py", clean_taint_py),
+        ("bad_taint.vue", bad_taint_vue),
+        ("clean_taint.vue", clean_taint_vue),
+        ("bad_taint.ts", bad_taint_ts),
+        ("clean_taint.ts", clean_taint_ts),
+        ("bad_locks.py", bad_locks_py),
+        ("clean_locks.py", clean_locks_py),
+        ("bad_locks.go", bad_locks_go),
+        ("clean_locks.go", clean_locks_go),
+    ]
+}
+
+priv fn torture_28_taint_dataflow_and_lock_lifecycle() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t28-taint-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        bsafe.fixture.write_fixture_tree(dir.path(), t28_dataflow_and_lock_fixtures())?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 200u64,
+            include_tests: false,
+        })?
+
+        let cmd_taint: u64 = 0u64
+        let path_taint: u64 = 0u64
+        let sql_taint: u64 = 0u64
+        let xss_taint: u64 = 0u64
+        let leak_cnt: u64 = 0u64
+        let order_cnt: u64 = 0u64
+        let helper_hop_seen = false
+
+        for f in rep.findings {
+            let base = path_basename(f.file)
+            if base.starts_with("clean_") {
+                return .Err("FALSE POSITIVE on clean dataflow/lock control ${f.file}:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.hazard == "TAINT_CMD_EVAL_INJECTION" && f.dataflow.len() >= 3u64 {
+                cmd_taint += 1u64
+                for st in f.dataflow {
+                    if st.detail.contains("build_ping_cmd") { helper_hop_seen = true }
+                }
+            } else if f.hazard == "TAINT_PATH_TRAVERSAL" && f.dataflow.len() >= 3u64 {
+                path_taint += 1u64
+            } else if f.hazard == "PY_SQL_FSTRING_INJECT" && f.dataflow.len() >= 3u64 {
+                sql_taint += 1u64
+            } else if f.hazard == "VUE_UNSAFE_VHTML" && f.dataflow.len() >= 3u64 {
+                xss_taint += 1u64
+            } else if f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                leak_cnt += 1u64
+            } else if f.hazard == "LOCK_ORDER_INVERSION" && f.dataflow.len() >= 2u64 {
+                order_cnt += 1u64
+            }
+        }
+
+        let txt = format_scan_text(rep)
+        if cmd_taint < 2u64 || path_taint < 2u64 || sql_taint < 1u64 || xss_taint < 1u64 || !helper_hop_seen || leak_cnt < 2u64 || order_cnt < 2u64 {
+            return .Err("dataflow/lifecycle coverage shortfall (cmd=${cmd_taint}, path=${path_taint}, sql=${sql_taint}, xss=${xss_taint}, helper=${helper_hop_seen}, leak=${leak_cnt}, order=${order_cnt}):\n${txt}")
+        }
+        if !txt.contains("   flow   :") || !txt.contains("   Explore deeper:") {
+            return .Err("rendered output missing flow or Explore deeper drill-down:\n${txt}")
+        }
+        .Ok("Dataflow chains verified (cmd=${cmd_taint}, path=${path_taint}, sql=${sql_taint}, vue-xss=${xss_taint}, helper-hop=true) + locks (leak=${leak_cnt}, AB/BA=${order_cnt}) with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+// ============================================================================
+// Torture 29: Crisp pr-check Hunk Scope + `bsynth explain` + Drill-Down + Handle
+// ============================================================================
+
+priv fn torture_29_pr_check_hunk_scope_explain_and_drilldown() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        // 1. Verify `bsynth explain <RULE>` covers all 36 rules cleanly (text + JSON + --list + typo suggestion)
+        let all_rules = HazardKind.all()
+        if all_rules.len() < 36u64 {
+            return .Err("expected >= 36 rules in HazardKind.all(), got ${all_rules.len()}")
+        }
+        for hk in all_rules {
+            let exp = build_rule_explanation(hk)
+            let txt = format_explain_text(exp)
+            let js = format_explain_json(exp)
+            if exp.why_it_matters.is_empty() || exp.bad_example.is_empty() || exp.good_example.is_empty()
+                || !txt.contains("Why it matters:") || !txt.contains("When it's safe to suppress:")
+                || !js.contains(hk.code())
+            {
+                return .Err("incomplete explain output for ${hk.code()}")
+            }
+        }
+        provide { std.sys.Stdio.Capture } {
+            if run_cli(["explain", "SW_CACHE_LEAK"]) != 0u8 { return .Err("explain SW_CACHE_LEAK failed") }
+            let ex_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if !ex_out.contains("SW_CACHE_LEAK") || !ex_out.contains("Bad:") || !ex_out.contains("Good:") {
+                return .Err("unexpected explain CLI stdout: ${ex_out}")
+            }
+            if run_cli(["explain", "--list", "--json"]) != 0u8 { return .Err("explain --list --json failed") }
+            if run_cli(["explain", "SW_CACHE_LEK"]) != 2u8 { return .Err("unknown rule did not exit 2") }
+            let ex_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+            if !ex_err.contains("Did you mean SW_CACHE_LEAK?") {
+                return .Err("typo suggestion missing: ${ex_err}")
+            }
+        }
+
+        // 2. Verify pr-check separates NEW changed-hunk hazards (blocking) from untouched pre-existing file context (advisory)
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t29-pr-hunk-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        let legacy = "import requests\ndef old_caller(url):\n    return requests.get(url)\n\ndef helper():\n    return 1\n"
+        std.sys.write_text(dir.join("service.py")?, legacy)?
+        let _ = tt_commit_all(repo, "legacy code with untouched hazard")?
+        let _ = tt_git(repo, ["checkout", "-qb", "feat/clean-touch"])?
+
+        // Edit ONLY the clean helper (untouched line 3 has pre-existing PY_HTTP_NO_TIMEOUT)
+        let touched_clean = "${legacy}\ndef new_safe_helper(url):\n    return requests.get(url, timeout=5)\n"
+        std.sys.write_text(dir.join("service.py")?, touched_clean)?
+        let _ = tt_commit_all(repo, "add safe helper without touching legacy line")?
+
+        let adv = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        if adv.should_fail || adv.status != "ADVISORY" || adv.changed_hunk_hazards != 0u64 || adv.pre_existing_context_hazards != 1u64 {
+            return .Err("pr-check should stay ADVISORY on untouched pre-existing context: ${format_pr_check_json(adv)}")
+        }
+        let adv_txt = format_pr_check_text(adv)
+        if !adv_txt.contains("Pre-existing file context") || !adv_txt.contains("new_in_hunk=0") {
+            return .Err("pr-check text missing pre-existing context separation:\n${adv_txt}")
+        }
+
+        // Now add a NEW hazard in the changed hunk -> MUST block (exit 1 / should_fail = true) and rank first!
+        let touched_bad = "${touched_clean}\ndef new_buggy_caller(url):\n    return requests.post(url)\n"
+        std.sys.write_text(dir.join("service.py")?, touched_bad)?
+        let blocked = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            head_ref: "HEAD",
+            include_dirty: true,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        if !blocked.should_fail || blocked.status != "FAIL" || blocked.changed_hunk_hazards != 1u64 || blocked.pre_existing_context_hazards != 1u64 {
+            return .Err("pr-check failed to block NEW changed-hunk hazard: ${format_pr_check_json(blocked)}")
+        }
+        if blocked.findings.len() < 2u64 || blocked.findings[0].hunk_scope != "changed_hunk" || blocked.findings[1].hunk_scope != "pre_existing_context" {
+            return .Err("changed_hunk finding was not ordered before pre_existing_context")
+        }
+        let btxt = format_pr_check_text(blocked)
+        if !btxt.contains("Explore deeper:") || !btxt.contains("bsynth explain PY_HTTP_NO_TIMEOUT") {
+            return .Err("pr-check text missing Explore deeper drill-down:\n${btxt}")
+        }
+
+        // 3. Verify V04 `--handle` receipt decodes cleanly with new fields
+        let handle_line = format_pr_check_handle_json(blocked, "", "trace-t29")
+        let dec = bsafe.handle.decode_envelope(handle_line)?
+        if dec.ok || !dec.payload_json.contains("PY_HTTP_NO_TIMEOUT") || !dec.payload_json.contains("follow_ups") {
+            return .Err("V04 handle receipt missing expected SOTA payload fields")
+        }
+        .Ok("Verified all ${all_rules.len()} explain rules, pr-check changed-hunk blocking vs untouched advisory, Explore deeper drill-down & V04 --handle")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+        bsafe.handle.EnvelopeErr.Malformed
+        | bsafe.handle.EnvelopeErr.UnsupportedVersion { .. }
+        | bsafe.handle.EnvelopeErr.BadField { .. }
+        | bsafe.handle.EnvelopeErr.BadPayload
+        | bsafe.handle.EnvelopeErr.BadTag
+        | bsafe.handle.EnvelopeErr.TooLarge => .Err("handle envelope decode failed"),
+    }
+}
+
+test "torture_27_sota_polyglot_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_27_sota_polyglot_web_py_sql_and_multiline_guard()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_28_taint_dataflow_and_locks_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_28_taint_dataflow_and_lock_lifecycle()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_29_pr_check_explain_and_drilldown_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = torture_29_pr_check_hunk_scope_explain_and_drilldown()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}

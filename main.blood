@@ -304,6 +304,25 @@ priv fn cmd_nightwatch(args: Args) -> u8
     finish(out, report.status == "REJECTED_FAKE_FIX" || report.status == "PARTIAL_VERIFIED")
 }
 
+priv fn cmd_explain(args: Args) -> u8 needs { std.sys.Stdio } {
+    let as_json = has_flag(args, "--json")
+    let rule_raw = flag_value(args, "--rule", "").trim()
+    if has_flag(args, "--list") || rule_raw.is_empty() {
+        if !has_flag(args, "--list") && rule_raw.is_empty() {
+            return refuse("explain needs a rule ID (e.g. `bsynth explain SW_CACHE_LEAK`) or `--list`. Run `bsynth explain --help`.")
+        }
+        return write_line(if as_json { format_explain_list_json() } else { format_explain_list_text() })
+    }
+    let normalized = to_ascii_upper(rule_raw)
+    let .Some(kind) = HazardKind.parse(normalized) else {
+        let all_names = Vec.new<str>()
+        for h in HazardKind.all() { all_names.push(h.code()) }
+        return refuse("explain: unknown rule '${rule_raw}'.${did_you_mean(normalized, all_names)} Run `bsynth explain --list`.")
+    }
+    let exp = build_rule_explanation(kind)
+    write_line(if as_json { format_explain_json(exp) } else { format_explain_text(exp) })
+}
+
 priv fn cmd_torture_check(args: Args) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -333,6 +352,7 @@ pub fn run_cli(args: Vec<str>) -> u8
         "target" => cmd_target(parsed),
         "scan" => cmd_scan(parsed),
         "pr-check" => cmd_pr_check(parsed),
+        "explain" => cmd_explain(parsed),
         "nightwatch" => cmd_nightwatch(parsed),
         "mcp" => run_mcp_server(),
         _ => cmd_torture_check(parsed),

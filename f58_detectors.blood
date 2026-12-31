@@ -79,6 +79,37 @@ priv fn f58_might_have_hazard(text: str, lang: SourceLang, rel_file: str) -> boo
     }
 }
 
+/// Counts net parenthesis delta outside quotes and comments on a Python line.
+priv fn f58_py_paren_delta(line: str) -> i64 {
+    let delta: i64 = 0i64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if esc { esc = false; i += 1u64; continue }
+        if b == 92u8 && (in_sq || in_dq) { esc = true; i += 1u64; continue }
+        if !in_sq && !in_dq && b == 35u8 { break }
+        if b == 39u8 && !in_dq { in_sq = !in_sq; i += 1u64; continue }
+        if b == 34u8 && !in_sq { in_dq = !in_dq; i += 1u64; continue }
+        if !in_sq && !in_dq {
+            if b == 40u8 { delta = delta + 1i64 }
+            else if b == 41u8 { delta = delta - 1i64 }
+        }
+        i += 1u64
+    }
+    delta
+}
+
+/// Returns the triple-quote delimiter byte (`34` or `39`) if `trimmed` starts with a bare docstring literal.
+priv fn f58_py_bare_triple_start(trimmed: str) -> u8 {
+    if trimmed.starts_with("\"\"\"") { return 34u8 }
+    if trimmed.starts_with("'''") { return 39u8 }
+    0u8
+}
+
 /// Strips single-line and multiline comments into clean `SourceLine` entries with original 1-based line numbers.
 priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
     let eff_text = if lang == .Vue {
@@ -92,6 +123,7 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
     let in_blk = false
     let in_py_triple: u8 = 0u8
     let in_mid_triple: u8 = 0u8
+    let py_paren_depth: i64 = 0i64
     let line_no: u64 = 0u64
 
     for raw_ln in eff_text.lines() {
@@ -105,30 +137,45 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
             }
             if in_mid_triple != 0u8 {
                 let delim = if in_mid_triple == 34u8 { "\"\"\"" } else { "'''" }
-                if trimmed.contains(delim) { in_mid_triple = 0u8 }
+                if find_substr(trimmed, delim) is .Some(dp) {
+                    in_mid_triple = 0u8
+                    let after_delim = trimmed[(dp + 3u64)..trimmed.len()]
+                    py_paren_depth = py_paren_depth + f58_py_paren_delta(after_delim)
+                    if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
+                }
                 if !trimmed.is_empty() {
                     out.push(SourceLine { line_no, indent: indent_width(raw_ln), code: trimmed.clone(), raw: trimmed })
                 }
                 continue
             }
-            if trimmed.starts_with("\"\"\"") {
+            let bare_q = f58_py_bare_triple_start(trimmed)
+            if bare_q != 0u8 && py_paren_depth == 0i64 {
+                let delim = if bare_q == 34u8 { "\"\"\"" } else { "'''" }
                 let rest = trimmed[3..trimmed.len()]
-                if !rest.contains("\"\"\"") { in_py_triple = 34u8 }
-                continue
-            }
-            if trimmed.starts_with("'''") {
-                let rest = trimmed[3..trimmed.len()]
-                if !rest.contains("'''") { in_py_triple = 39u8 }
+                if !rest.contains(delim) { in_py_triple = bare_q }
                 continue
             }
             let code = strip_line_comment(raw_ln, .Python).trim()
+            let opened_triple = false
             if find_substr(code, "\"\"\"") is .Some(tp) {
                 let after = code[(tp + 3u64)..code.len()]
-                if !after.contains("\"\"\"") { in_mid_triple = 34u8 }
+                if !after.contains("\"\"\"") {
+                    in_mid_triple = 34u8
+                    opened_triple = true
+                    py_paren_depth = py_paren_depth + f58_py_paren_delta(code[0..tp])
+                }
             } else if find_substr(code, "'''") is .Some(tp) {
                 let after = code[(tp + 3u64)..code.len()]
-                if !after.contains("'''") { in_mid_triple = 39u8 }
+                if !after.contains("'''") {
+                    in_mid_triple = 39u8
+                    opened_triple = true
+                    py_paren_depth = py_paren_depth + f58_py_paren_delta(code[0..tp])
+                }
             }
+            if !opened_triple {
+                py_paren_depth = py_paren_depth + f58_py_paren_delta(code)
+            }
+            if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
             if !code.is_empty() {
                 out.push(SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() })
             }
@@ -969,31 +1016,62 @@ priv fn f58_sql_set_updates_status(set_part: str) -> bool {
     false
 }
 
-priv fn f58_sql_where_guards_state(where_part: str) -> bool {
+priv fn f58_sql_tail_is_state_cmp(tail_raw: str) -> bool {
+    let tail = tail_raw.trim()
+    // Allow optional closing wrapper calls like `LOWER(status) = ...` or `COALESCE(status, '') != ...`
+    if tail.starts_with(",") {
+        if find_substr(tail, ")") is .Some(rp) {
+            tail = tail[(rp + 1u64)..tail.len()].trim()
+        }
+    } else if tail.starts_with(")") {
+        // Check if it closes a function wrapper like `lower(status) = 'running'` vs `(... AND status = 'running')`
+        let after_rp = tail[1..tail.len()].trim()
+        if after_rp.starts_with("=") || after_rp.starts_with("!=") || after_rp.starts_with("<>")
+            || after_rp.starts_with("in ") || after_rp.starts_with("in(")
+            || after_rp.starts_with("not in ") || after_rp.starts_with("not in(")
+            || after_rp.starts_with("is ")
+        {
+            tail = after_rp
+        }
+    }
+    tail.starts_with("=") || tail.starts_with("!=") || tail.starts_with("<>")
+        || tail.starts_with("in ") || tail.starts_with("in(")
+        || tail.starts_with("not in ") || tail.starts_with("not in(")
+        || tail.starts_with("is ")
+}
+
+priv fn f58_sql_where_guards_state(where_raw: str) -> bool {
+    if where_raw.is_empty() { return false }
+    // Trim any trailing RETURNING / ORDER BY / LIMIT clause so `RETURNING status` never counts as a WHERE guard.
+    let where_part = where_raw.clone()
+    for stop_kw in ["returning", "order by", "limit"] {
+        if f58_find_sql_word(where_part, stop_kw) is .Some(sp) {
+            where_part = where_part[0..sp].trim()
+        }
+    }
     if where_part.is_empty() { return false }
+    // Normalize SQL identifier quotes (`"status"`, `` `status` ``) while preserving single quotes (`'running'`).
+    let clean = where_part.replace("\"", "").replace("`", "")
     // Optimistic concurrency / fencing guard.
-    if has_any_marker(where_part, [
+    if has_any_marker(clean, [
         "version =", "version=", "row_version", "lock_version",
         "revision =", "revision=", "epoch =", "epoch=",
         "etag =", "etag=", "fencing_token", "updated_at =", "updated_at=",
     ]) {
         return true
     }
-    // Prior-state predicate on status/state column (`status =`, `status !=`, `status <>`, `status in`, `status not in`, `status is`).
+    // Prior-state predicate on status/state column (including table-qualified `j.status`, `job_status`,
+    // parenthesized `AND (status = 'running' OR ...)`, `COALESCE(status, '') != ...`, `IS DISTINCT FROM`, `= ANY(...)`).
     for tok in ["status", "state"] {
         let pos: u64 = 0u64
-        while pos + tok.len() <= where_part.len() {
-            let .Some(rel) = find_substr(where_part[pos..where_part.len()], tok) else { break }
+        while pos + tok.len() <= clean.len() {
+            let .Some(rel) = find_substr(clean[pos..clean.len()], tok) else { break }
             let at = pos + rel
             let after = at + tok.len()
-            let right_ok = after >= where_part.len() || !is_ident_byte(where_part.byte(after))
+            let right_ok = after >= clean.len() || !is_ident_byte(clean.byte(after))
             if right_ok {
-                let tail = where_part[after..where_part.len()].trim()
-                if tail.starts_with("=") || tail.starts_with("!=") || tail.starts_with("<>")
-                    || tail.starts_with("in ") || tail.starts_with("in(")
-                    || tail.starts_with("not in ") || tail.starts_with("not in(")
-                    || tail.starts_with("is ")
-                {
+                let tail = clean[after..clean.len()]
+                if f58_sql_tail_is_state_cmp(tail) {
                     return true
                 }
             }
@@ -1298,6 +1376,87 @@ priv fn f58_analyze_raw_sql_file(
     }
 }
 
+/// Tracks open host-language string/call state across a multiline embedded SQL buffer so
+/// inner SQL `)` (e.g. `NOW()`, `AND (status = 'running' OR ...)`) or implicit Python string
+/// concatenation (`"UPDATE ... "\n"WHERE ..."`) never truncates the statement prematurely.
+@derive(Copy)
+priv struct SqlCollectState {
+    triple_q: u8 = 0u8,
+    in_bt: bool = false,
+    paren_depth: i64 = 0i64,
+}
+
+priv fn f58_sql_feed_line(mut st: SqlCollectState, line: str, lang: SourceLang) {
+    let n = line.len()
+    let i: u64 = 0u64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    while i < n {
+        let b = line.byte(i)
+        if st.triple_q != 0u8 {
+            if b == 92u8 && i + 1u64 < n { i += 2u64; continue }
+            if b == st.triple_q && i + 2u64 < n && line.byte(i + 1u64) == st.triple_q && line.byte(i + 2u64) == st.triple_q {
+                st.triple_q = 0u8
+                i += 3u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if st.in_bt {
+            if b == 92u8 && i + 1u64 < n { i += 2u64; continue }
+            if b == 96u8 { st.in_bt = false }
+            i += 1u64
+            continue
+        }
+        if esc { esc = false; i += 1u64; continue }
+        if (in_sq || in_dq) && b == 92u8 { esc = true; i += 1u64; continue }
+        if in_sq {
+            if b == 39u8 { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if b == 34u8 { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if (lang == .Python || lang == .Blood) && b == 34u8 && i + 2u64 < n && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+            st.triple_q = 34u8
+            i += 3u64
+            continue
+        }
+        if lang == .Python && b == 39u8 && i + 2u64 < n && line.byte(i + 1u64) == 39u8 && line.byte(i + 2u64) == 39u8 {
+            st.triple_q = 39u8
+            i += 3u64
+            continue
+        }
+        if (lang == .JsTs || lang == .Vue || lang == .Go) && b == 96u8 {
+            st.in_bt = true
+            i += 1u64
+            continue
+        }
+        if b == 39u8 { in_sq = true; i += 1u64; continue }
+        if b == 34u8 { in_dq = true; i += 1u64; continue }
+        if b == 40u8 { st.paren_depth = st.paren_depth + 1i64 }
+        else if b == 41u8 { st.paren_depth = st.paren_depth - 1i64 }
+        i += 1u64
+    }
+}
+
+priv fn f58_line_continues_sql_expr(trimmed: str) -> bool {
+    if trimmed.is_empty() { return false }
+    let b0 = trimmed.byte(0u64)
+    if b0 == 34u8 || b0 == 39u8 || b0 == 96u8 || b0 == 43u8 { return true }
+    if trimmed.starts_with("f\"") || trimmed.starts_with("f'") || trimmed.starts_with("r\"") || trimmed.starts_with("r'")
+        || trimmed.starts_with("rf\"") || trimmed.starts_with("fr\"") || trimmed.starts_with("F\"") || trimmed.starts_with("R\"")
+    {
+        return true
+    }
+    false
+}
+
 priv fn analyze_non_terminal_sql_update(
     rel_file: str,
     lang: SourceLang,
@@ -1331,50 +1490,63 @@ priv fn analyze_non_terminal_sql_update(
             continue
         }
 
-        // Include up to 2 preceding lines when a multiline string/call opened before `UPDATE`.
-        let prev_ctx = ""
+        // Look back up to 16 lines to capture opening `cursor.execute(`, `f"""`, `"""`, or `` ` `` (including CTEs).
         let back_start = i
-        if !ln.code.contains("\"") && !ln.code.contains("'") && !ln.code.contains("`") {
-            let k = i
-            while k > 0u64 && i - k < 2u64 {
-                k -= 1u64
-                let pc = slines[k].code
-                if pc.contains("\"\"\"") || pc.contains("'''") || pc.contains("`") || pc.contains("(") {
-                    back_start = k
-                    break
-                }
+        let k = i
+        while k > 0u64 && i - k < 16u64 {
+            k -= 1u64
+            let pc = slines[k].code
+            let plow = to_ascii_lower(pc)
+            if plow.starts_with("def ") || plow.starts_with("async def ")
+                || plow.starts_with("function ") || plow.starts_with("pub fn ") || plow.starts_with("fn ")
+            {
+                break
+            }
+            if pc.contains("\"\"\"") || pc.contains("'''") || pc.contains("`") || pc.contains("(") || f58_sql_has_exec_context(plow) {
+                back_start = k
+                if f58_sql_has_exec_context(plow) { break }
             }
         }
-        if back_start > 0u64 {
-            prev_ctx = to_ascii_lower(slines[back_start - 1u64].code)
-        }
+        let prev_ctx = if back_start > 0u64 { to_ascii_lower(slines[back_start - 1u64].code) } else { "" }
 
+        let st = SqlCollectState {}
         let buf = ""
         for p in back_start..(i + 1u64) {
             if !buf.is_empty() { buf.push("\n") }
             buf.push(slines[p].code)
+            f58_sql_feed_line(mut st, slines[p].code, lang)
         }
-        let single_line_done = ln.code.ends_with(");")
-            || (ln.code.ends_with(")") && (ln.code.contains("\"") || ln.code.contains("'") || ln.code.contains("`")))
-            || (ln.code.ends_with("\"") && !ln.code.ends_with("\"\"\""))
-            || (ln.code.ends_with("'") && !ln.code.ends_with("'''"))
+
         let j = i + 1u64
-        while !single_line_done && j < n && j < i + 15u64 {
+        while j < n && j < i + 60u64 {
+            let next_trim = slines[j].code.trim()
+            let need_more = st.triple_q != 0u8
+                || st.in_bt
+                || buf.trim().ends_with("+")
+                || buf.trim().ends_with("\\")
+                || f58_line_continues_sql_expr(next_trim)
+            if !need_more { break }
             let cur = slines[j].code
             let cur_low = to_ascii_lower(cur)
-            if cur_low.starts_with("def ") || cur_low.starts_with("async def ")
-                || cur_low.starts_with("function ") || cur_low.starts_with("pub fn ")
-                || cur_low.starts_with("fn ")
+            if st.triple_q == 0u8 && !st.in_bt
+                && (cur_low.starts_with("def ") || cur_low.starts_with("async def ")
+                    || cur_low.starts_with("function ") || cur_low.starts_with("pub fn ")
+                    || cur_low.starts_with("fn "))
             {
                 break
             }
+            let was_open = st.triple_q != 0u8 || st.in_bt
             buf.push("\n")
             buf.push(cur)
+            f58_sql_feed_line(mut st, cur, lang)
             j += 1u64
-            if cur.ends_with(")") || cur.ends_with(");") || cur.ends_with("`") || cur.ends_with("\"\"\"") || cur.ends_with("'''") {
-                break
+            if was_open && st.triple_q == 0u8 && !st.in_bt && !cur.trim().ends_with("+") && !cur.trim().ends_with("\\") {
+                if j >= n || !f58_line_continues_sql_expr(slines[j].code.trim()) {
+                    break
+                }
             }
         }
+
         let stripped_ctx = if lang == .JsTs || lang == .Vue {
             "${to_ascii_lower(web_strip_strings(prev_ctx))} ${to_ascii_lower(web_strip_strings(buf))}"
         } else {

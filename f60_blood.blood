@@ -421,6 +421,7 @@ priv fn check_blood_loop_fsync(
 
     let brace_depth: i64 = 0i64
     let loop_stack = Vec.new<i64>()
+    let pending_loop = false
     let n = blk.lines.len()
 
     for idx in 0..n {
@@ -431,6 +432,12 @@ priv fn check_blood_loop_fsync(
 
         if opens_loop && saw_open {
             loop_stack.push(brace_depth)
+            pending_loop = false
+        } else if opens_loop {
+            pending_loop = true
+        } else if pending_loop && saw_open {
+            loop_stack.push(brace_depth)
+            pending_loop = false
         }
         let in_loop = !loop_stack.is_empty()
 

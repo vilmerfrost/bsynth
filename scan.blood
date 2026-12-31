@@ -25,6 +25,20 @@ pub enum HazardKind {
     BloodNonAtomicStateWrite,
     BloodLoopFsync,
     BloodStaleIndexAfterDrop,
+    SwCacheLeak,
+    VueUnboundListener,
+    VueUnsafeVhtml,
+    TsUnhandledPromise,
+    PyCacheWatermarkRace,
+    PySilentExcept,
+    PyHttpNoTimeout,
+    PySqlFstringInject,
+    PyUnguardedBgTask,
+    SqlMissingWhere,
+    TaintCmdEvalInjection,
+    TaintPathTraversal,
+    ResourceLeakUnreleased,
+    LockOrderInversion,
 }
 
 pub fn HazardKind.all() -> Vec<HazardKind> {
@@ -51,6 +65,20 @@ pub fn HazardKind.all() -> Vec<HazardKind> {
         .BloodNonAtomicStateWrite,
         .BloodLoopFsync,
         .BloodStaleIndexAfterDrop,
+        .SwCacheLeak,
+        .VueUnboundListener,
+        .VueUnsafeVhtml,
+        .TsUnhandledPromise,
+        .PyCacheWatermarkRace,
+        .PySilentExcept,
+        .PyHttpNoTimeout,
+        .PySqlFstringInject,
+        .PyUnguardedBgTask,
+        .SqlMissingWhere,
+        .TaintCmdEvalInjection,
+        .TaintPathTraversal,
+        .ResourceLeakUnreleased,
+        .LockOrderInversion,
     ]
 }
 
@@ -78,6 +106,20 @@ pub fn HazardKind.code(h: HazardKind) -> str {
         .BloodNonAtomicStateWrite => "BLOOD_NON_ATOMIC_STATE_WRITE",
         .BloodLoopFsync => "BLOOD_LOOP_FSYNC",
         .BloodStaleIndexAfterDrop => "BLOOD_STALE_INDEX_AFTER_DROP",
+        .SwCacheLeak => "SW_CACHE_LEAK",
+        .VueUnboundListener => "VUE_UNBOUND_LISTENER",
+        .VueUnsafeVhtml => "VUE_UNSAFE_VHTML",
+        .TsUnhandledPromise => "TS_UNHANDLED_PROMISE",
+        .PyCacheWatermarkRace => "PY_CACHE_WATERMARK_RACE",
+        .PySilentExcept => "PY_SILENT_EXCEPT",
+        .PyHttpNoTimeout => "PY_HTTP_NO_TIMEOUT",
+        .PySqlFstringInject => "PY_SQL_FSTRING_INJECT",
+        .PyUnguardedBgTask => "PY_UNGUARDED_BG_TASK",
+        .SqlMissingWhere => "SQL_MISSING_WHERE",
+        .TaintCmdEvalInjection => "TAINT_CMD_EVAL_INJECTION",
+        .TaintPathTraversal => "TAINT_PATH_TRAVERSAL",
+        .ResourceLeakUnreleased => "RESOURCE_LEAK_UNRELEASED",
+        .LockOrderInversion => "LOCK_ORDER_INVERSION",
     }
 }
 
@@ -104,6 +146,20 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     if code == "BLOOD_NON_ATOMIC_STATE_WRITE" { return .Some(.BloodNonAtomicStateWrite) }
     if code == "BLOOD_LOOP_FSYNC" { return .Some(.BloodLoopFsync) }
     if code == "BLOOD_STALE_INDEX_AFTER_DROP" { return .Some(.BloodStaleIndexAfterDrop) }
+    if code == "SW_CACHE_LEAK" { return .Some(.SwCacheLeak) }
+    if code == "VUE_UNBOUND_LISTENER" { return .Some(.VueUnboundListener) }
+    if code == "VUE_UNSAFE_VHTML" { return .Some(.VueUnsafeVhtml) }
+    if code == "TS_UNHANDLED_PROMISE" { return .Some(.TsUnhandledPromise) }
+    if code == "PY_CACHE_WATERMARK_RACE" { return .Some(.PyCacheWatermarkRace) }
+    if code == "PY_SILENT_EXCEPT" { return .Some(.PySilentExcept) }
+    if code == "PY_HTTP_NO_TIMEOUT" { return .Some(.PyHttpNoTimeout) }
+    if code == "PY_SQL_FSTRING_INJECT" { return .Some(.PySqlFstringInject) }
+    if code == "PY_UNGUARDED_BG_TASK" { return .Some(.PyUnguardedBgTask) }
+    if code == "SQL_MISSING_WHERE" { return .Some(.SqlMissingWhere) }
+    if code == "TAINT_CMD_EVAL_INJECTION" { return .Some(.TaintCmdEvalInjection) }
+    if code == "TAINT_PATH_TRAVERSAL" { return .Some(.TaintPathTraversal) }
+    if code == "RESOURCE_LEAK_UNRELEASED" { return .Some(.ResourceLeakUnreleased) }
+    if code == "LOCK_ORDER_INVERSION" { return .Some(.LockOrderInversion) }
     .None
 }
 
@@ -111,23 +167,23 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
 pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
     match h {
         .NonAtomicStateWrite | .BloodNonAtomicStateWrite => (.LockLeaseBuggy, .LockLeaseFixed, 0x51a7000000000001u64),
-        .UnlockedRmw | .BloodStaleIndexAfterDrop => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64),
+        .UnlockedRmw | .BloodStaleIndexAfterDrop | .PyCacheWatermarkRace => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64),
         .RenameWithoutFsync | .BloodLoopFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
-        .LeaseWithoutFencing => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
-        .ToctouCheckThenAct | .LockFileRace | .FlakyTimerTest | .VacuousAssertion | .BloodSymlinkExecEscape => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
-        .SqliteUnsafeTx | .NonTerminalSqlUpdate => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
+        .LeaseWithoutFencing | .LockOrderInversion => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
+        .ToctouCheckThenAct | .LockFileRace | .FlakyTimerTest | .VacuousAssertion | .BloodSymlinkExecEscape | .PySilentExcept | .PyHttpNoTimeout | .VueUnsafeVhtml | .TaintCmdEvalInjection | .TaintPathTraversal | .ResourceLeakUnreleased => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
+        .SqliteUnsafeTx | .NonTerminalSqlUpdate | .PySqlFstringInject | .SqlMissingWhere => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
         .WorkflowConcurrencyRace => (.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x51a7000000000001u64),
-        .VueAsyncRace => (.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64),
+        .VueAsyncRace | .VueUnboundListener => (.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64),
         .BicepStateHazard => (.BicepDeployBuggy, .BicepDeployFixed, 0x51a7000000000001u64),
-        .StaleAsyncResponse | .MultiTabIdentityRace | .CancelledStateCommit => (.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64),
-        .BloodPgidCleanup | .BloodPipeDeadlock => (.QueueWorkerBuggy, .QueueWorkerFixed, 0x51a7000000000001u64),
+        .StaleAsyncResponse | .MultiTabIdentityRace | .CancelledStateCommit | .SwCacheLeak | .TsUnhandledPromise => (.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64),
+        .BloodPgidCleanup | .BloodPipeDeadlock | .PyUnguardedBgTask => (.QueueWorkerBuggy, .QueueWorkerFixed, 0x51a7000000000001u64),
     }
 }
 
 pub fn HazardKind.severity(h: HazardKind) -> str {
     match h {
-        .LeaseWithoutFencing => "CRITICAL",
-        .FlakyTimerTest | .VacuousAssertion => "MEDIUM",
+        .LeaseWithoutFencing | .PySqlFstringInject | .SqlMissingWhere | .TaintCmdEvalInjection | .LockOrderInversion => "CRITICAL",
+        .FlakyTimerTest | .VacuousAssertion | .PySilentExcept => "MEDIUM",
         .NonAtomicStateWrite
         | .UnlockedRmw
         | .RenameWithoutFsync
@@ -146,34 +202,57 @@ pub fn HazardKind.severity(h: HazardKind) -> str {
         | .BloodSymlinkExecEscape
         | .BloodNonAtomicStateWrite
         | .BloodLoopFsync
-        | .BloodStaleIndexAfterDrop => "HIGH",
+        | .BloodStaleIndexAfterDrop
+        | .SwCacheLeak
+        | .VueUnboundListener
+        | .VueUnsafeVhtml
+        | .TsUnhandledPromise
+        | .PyCacheWatermarkRace
+        | .PyHttpNoTimeout
+        | .PyUnguardedBgTask
+        | .TaintPathTraversal
+        | .ResourceLeakUnreleased => "HIGH",
     }
 }
 
 pub fn HazardKind.severity_rank(h: HazardKind) -> u64 {
     match h {
         .LeaseWithoutFencing => 0u64,
-        .LockFileRace => 1u64,
-        .NonAtomicStateWrite => 2u64,
-        .UnlockedRmw => 3u64,
-        .RenameWithoutFsync => 4u64,
-        .ToctouCheckThenAct => 5u64,
-        .SqliteUnsafeTx => 6u64,
-        .WorkflowConcurrencyRace => 7u64,
-        .VueAsyncRace => 8u64,
-        .BicepStateHazard => 9u64,
-        .StaleAsyncResponse => 10u64,
-        .MultiTabIdentityRace => 11u64,
-        .CancelledStateCommit => 12u64,
-        .NonTerminalSqlUpdate => 13u64,
-        .BloodPgidCleanup => 14u64,
-        .BloodPipeDeadlock => 15u64,
-        .BloodSymlinkExecEscape => 16u64,
-        .BloodNonAtomicStateWrite => 17u64,
-        .BloodLoopFsync => 18u64,
-        .BloodStaleIndexAfterDrop => 19u64,
-        .FlakyTimerTest => 20u64,
-        .VacuousAssertion => 21u64,
+        .PySqlFstringInject => 1u64,
+        .TaintCmdEvalInjection => 2u64,
+        .SqlMissingWhere => 3u64,
+        .LockOrderInversion => 4u64,
+        .LockFileRace => 5u64,
+        .TaintPathTraversal => 6u64,
+        .ResourceLeakUnreleased => 7u64,
+        .NonAtomicStateWrite => 8u64,
+        .UnlockedRmw => 9u64,
+        .RenameWithoutFsync => 10u64,
+        .ToctouCheckThenAct => 11u64,
+        .SqliteUnsafeTx => 12u64,
+        .WorkflowConcurrencyRace => 13u64,
+        .VueAsyncRace => 14u64,
+        .BicepStateHazard => 15u64,
+        .StaleAsyncResponse => 16u64,
+        .MultiTabIdentityRace => 17u64,
+        .CancelledStateCommit => 18u64,
+        .NonTerminalSqlUpdate => 19u64,
+        .SwCacheLeak => 20u64,
+        .VueUnboundListener => 21u64,
+        .VueUnsafeVhtml => 22u64,
+        .TsUnhandledPromise => 23u64,
+        .PyCacheWatermarkRace => 24u64,
+        .PyHttpNoTimeout => 25u64,
+        .PyUnguardedBgTask => 26u64,
+        .BloodPgidCleanup => 27u64,
+        .BloodPipeDeadlock => 28u64,
+        .BloodSymlinkExecEscape => 29u64,
+        .BloodNonAtomicStateWrite => 30u64,
+        .BloodLoopFsync => 31u64,
+        .BloodStaleIndexAfterDrop => 32u64,
+        .PySilentExcept => 33u64,
+        .FlakyTimerTest => 34u64,
+        .VacuousAssertion => 35u64,
     }
 }
 
@@ -187,9 +266,9 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .LockFileRace => "macOS/POSIX lock-file TOCTOU or exclusive-create/unlink race (missing O_CREAT|O_EXCL|O_NOFOLLOW or unlinking a lock file without flock + fstat/lstat inode verification)",
         .SqliteUnsafeTx => "Unsafe SQLite durability or WAL write transaction (PRAGMA synchronous=OFF left enabled, or deferred BEGIN / missing busy_timeout under WAL)",
         .WorkflowConcurrencyRace => "GitHub Actions deploy/infra/migration workflow missing concurrency lock group or setting cancel-in-progress: true (vulnerable to colliding/torn deploys)",
-        .VueAsyncRace => "Vue async watch/watchEffect fetch without AbortController/sequence fencing or unguarded double-submit async mutation",
+        .VueAsyncRace => "Vue async watch/watchEffect/onMounted fetch without AbortController/sequence fencing or unguarded double-submit async mutation",
         .BicepStateHazard => "Azure Bicep catastrophic state-loss or idempotency hazard (Complete mode wipe, disabled/missing soft-delete/purge-protection/backup, or non-idempotent deploymentScript)",
-        .StaleAsyncResponse => "Async watch/watchEffect/useEffect or reactive loader awaits an async call and overwrites shared/reactive state without an AbortController, cleanup hook, request sequence ID, or cancelled/stale guard",
+        .StaleAsyncResponse => "Async watch/watchEffect/useEffect/onMounted or reactive loader awaits an async call and overwrites shared/reactive state without an AbortController, cleanup hook, request sequence ID, or cancelled/stale guard",
         .MultiTabIdentityRace => "Writes identity keys to localStorage or reads cached identity across await without a 'storage' event listener, BroadcastChannel, or version/tab-token guard",
         .CancelledStateCommit => "Commits state after await inside a cancellable/effect block without checking signal.aborted or cancelled after the await",
         .NonTerminalSqlUpdate => "SQL UPDATE transitions status/state without constraining prior state or version in WHERE, risking overwriting terminal states",
@@ -201,6 +280,20 @@ pub fn HazardKind.summary(h: HazardKind) -> str {
         .BloodNonAtomicStateWrite => "Blood code calls direct Fs.write to persistent state/lock/index/config files without explicit atomic temp-file + rename",
         .BloodLoopFsync => "Blood code calls fsync/sync_all/Fs.write inside a loop over items instead of batching or using non-fsync buffered/atomic writes",
         .BloodStaleIndexAfterDrop => "Blood code removes/pops elements from a collection during forward-index iteration or reuses a cached index after drop",
+        .SwCacheLeak => "Silently swallows or fails to await cache.delete()/caches.delete() during logout/auth reset, risking cross-user cached data leakage",
+        .VueUnboundListener => "Registers global DOM event listener, setInterval, or DOM observer in Vue lifecycle without matching cleanup in onUnmounted/onScopeDispose",
+        .VueUnsafeVhtml => "Renders dynamic unsanitized HTML via v-html, innerHTML, outerHTML, or dangerouslySetInnerHTML (XSS risk)",
+        .TsUnhandledPromise => "Empty .catch(() => {}) swallows async failures or fire-and-forget async fetch/write call drops unhandled promise rejections",
+        .PyCacheWatermarkRace => "Reads cache invalidation watermark/version AFTER building response body and stores the stale payload under the newer watermark",
+        .PySilentExcept => "Bare except: or broad except Exception: pass silently discards failures without logging, re-raising, or narrowing exception types",
+        .PyHttpNoTimeout => "Blocking HTTP call (requests/httpx/urlopen) omits timeout=, allowing stalled peers to hang workers indefinitely",
+        .PySqlFstringInject => "Interpolates dynamic variables via f-string, .format(), or % directly into SQL execute() instead of parameterized queries",
+        .PyUnguardedBgTask => "Fire-and-forget asyncio.create_task() or executor.submit() drops reference and silently swallows background exceptions",
+        .SqlMissingWhere => "SQL DELETE FROM statement omits WHERE clause, wiping every row in the target table",
+        .TaintCmdEvalInjection => "Untrusted input flows into shell command execution (subprocess shell=True, os.system, child_process.exec) or eval/exec without sanitization",
+        .TaintPathTraversal => "Untrusted input flows into filesystem read/write/delete path without basename or root-directory boundary validation",
+        .ResourceLeakUnreleased => "Acquires lock or handle manually without try/finally, defer, or context manager release (leaks lock/FD on exception or early return)",
+        .LockOrderInversion => "Two code paths acquire the same pair of locks in opposite orders (A -> B vs B -> A), causing deterministic ABBA deadlock",
     }
 }
 
@@ -216,7 +309,7 @@ pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: 
         .WorkflowConcurrencyRace => "In ${file}:${line} (${func}), add a `concurrency:` block with an environment-scoped `group:` and set `cancel-in-progress: false` so deploy/infra/migration runs serialize cleanly without aborting mid-apply.",
         .VueAsyncRace => "In ${file}:${line} (${func}), cancel stale fetches with `AbortController` + `onCleanup(() => controller.abort())` (or fence commits with a monotonic `requestId`), and guard async submit handlers with `if (isSubmitting.value) return`.",
         .BicepStateHazard => "In ${file}:${line} (${func}), use `mode: 'Incremental'`, enable soft-delete/purge-protection/backup durability policies on stateful Azure resources, and guard `deploymentScripts` with deterministic `forceUpdateTag`, `cleanupPreference: 'OnSuccess'`, and idempotent script logic.",
-        .StaleAsyncResponse => "In ${file}:${line} (${func}), cancel stale requests with `AbortController` + cleanup (`onCleanup`/`onWatcherCleanup`/`return () => controller.abort()`), or fence state writes after `await` with a monotonic sequence counter (`const id = ++reqSeq; if (id !== reqSeq) return`) or a `cancelled` flag.",
+        .StaleAsyncResponse => "In ${file}:${line} (${func}), cancel stale requests with `AbortController` + cleanup (`onCleanup`/`onWatcherCleanup`/`onUnmounted`/`return () => controller.abort()`), or fence state writes after `await` with a monotonic sequence counter (`const id = ++reqSeq; if (id !== reqSeq) return`) or a `cancelled` flag.",
         .MultiTabIdentityRace => "In ${file}:${line} (${func}), coordinate identity updates across tabs with `window.addEventListener('storage', ...)` or `BroadcastChannel` and verify a tab/session version token across async boundaries.",
         .CancelledStateCommit => "In ${file}:${line} (${func}), pass `{ signal: controller.signal }` to async requests and check `if (signal.aborted || cancelled) return` immediately after every `await` before committing state.",
         .NonTerminalSqlUpdate => "In ${file}:${line} (${func}), constrain the SQL `WHERE` clause with the expected prior state (`AND status IN (...)` / `AND status = ...` / `AND status != 'completed'`) or optimistic `AND version = ...`.",
@@ -228,6 +321,20 @@ pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: 
         .BloodNonAtomicStateWrite => "In ${file}:${line} (${func}), write persistent state/lock/index/config via a sibling temp file + `Fs.rename` or `std.sys.Fs.write_atomic` / `std.sys.Fs.write_durable`.",
         .BloodLoopFsync => "In ${file}:${line} (${func}), batch writes into memory or use non-fsync buffered/`Fs.write_atomic` writes inside the loop, calling `fsync` / `Fs.write` once after the loop.",
         .BloodStaleIndexAfterDrop => "In ${file}:${line} (${func}), use `.retain { ... }`, iterate in reverse (`while i > 0 { i -= 1; ... }`), or re-lookup indices after `remove`/`swap_remove`/`pop`.",
+        .SwCacheLeak => "In ${file}:${line} (${func}), await `caches.delete(...)` / `cache.delete(...)` and log, retry, or propagate failures instead of silently discarding them during logout/auth cleanup.",
+        .VueUnboundListener => "In ${file}:${line} (${func}), unregister global listeners/timers/observers inside `onUnmounted` or `onScopeDispose` (or pass `{ signal: controller.signal }` / `{ once: true }` to `addEventListener`).",
+        .VueUnsafeVhtml => "In ${file}:${line} (${func}), sanitize dynamic HTML with `DOMPurify.sanitize(...)` before binding to `v-html` / `innerHTML`, or render plain text via `{{ ... }}` / `textContent`.",
+        .TsUnhandledPromise => "In ${file}:${line} (${func}), `await` or `return` the async call and handle rejections explicitly (log/report/rethrow) instead of using empty `.catch(() => {})` or fire-and-forget calls.",
+        .PyCacheWatermarkRace => "In ${file}:${line} (${func}), read the cache invalidation watermark/version BEFORE querying or building the response payload, and store under that pre-read watermark (or verify equality before caching).",
+        .PySilentExcept => "In ${file}:${line} (${func}), narrow the exception class (e.g. `except KeyError:` or `contextlib.suppress(...)`) or log/re-raise the exception instead of silently executing `pass`.",
+        .PyHttpNoTimeout => "In ${file}:${line} (${func}), pass an explicit `timeout=(5, 15)` (or `timeout=10`) argument to every blocking HTTP request call.",
+        .PySqlFstringInject => "In ${file}:${line} (${func}), pass query values as bound parameters (`cursor.execute('SELECT ... WHERE id = %s', (user_id,))`) instead of interpolating variables with f-strings, `.format()`, or `%`.",
+        .PyUnguardedBgTask => "In ${file}:${line} (${func}), store the task in a strong reference set (`bg_tasks.add(t); t.add_done_callback(bg_tasks.discard)`) and log/handle exceptions in the done callback.",
+        .SqlMissingWhere => "In ${file}:${line} (${func}), add an explicit `WHERE` predicate scoping the rows to delete (or use `TRUNCATE TABLE` intentionally in migrations only).",
+        .TaintCmdEvalInjection => "In ${file}:${line} (${func}), pass argv as a list with `shell=False` (`subprocess.run([cmd, arg])` / `execFile`), validate against an allowlist, and never pass untrusted input into `eval`/`exec`/`shell=True`.",
+        .TaintPathTraversal => "In ${file}:${line} (${func}), strip directory components via `os.path.basename` / `path.basename` and verify `resolved.is_relative_to(base_dir)` before opening or serving files.",
+        .ResourceLeakUnreleased => "In ${file}:${line} (${func}), acquire the lock/resource with a context manager (`with lock:`), `try ... finally: lock.release()`, or `defer mu.Unlock()` so exceptions cannot leak it.",
+        .LockOrderInversion => "In ${file}:${line} (${func}), enforce one consistent global lock acquisition hierarchy across all functions so no two paths acquire locks in opposite orders.",
     }
 }
 
@@ -252,6 +359,8 @@ pub struct ScanFinding {
     pub severity: str,
     pub confidence: str = "high",
     pub baseline_status: str = "new",
+    @std.Json(omit_empty)
+    pub hunk_scope: str = "",
     pub fingerprint: str = "",
     pub file: str,
     pub line: u64,
@@ -260,6 +369,12 @@ pub struct ScanFinding {
     pub snippet: str,
     /// One line of code, in the language of the file, that removes the hazard.
     pub suggested_fix: str = "",
+    @std.Json(omit_empty)
+    pub follow_ups: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub next_steps: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub dataflow: Vec<TaintStep> = [],
     pub evidence: FindingEvidence = FindingEvidence {},
     pub proof: Option<HazardProof>,
 }
@@ -362,6 +477,7 @@ priv struct RawFinding {
     evidence_lock: str = "",
     evidence_temp: str = "",
     evidence_exception: str = "",
+    dataflow: Vec<TaintStep> = [],
 }
 
 priv fn raw_finding_severity(rf: RawFinding) -> str {
@@ -773,6 +889,23 @@ priv fn is_ident_byte(b: u8) -> bool {
         || (b >= 65u8 && b <= 90u8)
         || (b >= 48u8 && b <= 57u8)
         || b == 95u8
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let src: [u8] = s
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let run: u64 = 0u64
+    for i in 0..n {
+        let b = src[i]
+        if b >= 97u8 && b <= 122u8 {
+            if i > run { out.push_bytes(src[run..i]) }
+            out.push_byte(b - 32u8)
+            run = i + 1u64
+        }
+    }
+    if n > run { out.push_bytes(src[run..n]) }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
 priv fn to_ascii_lower(s: str) -> str {
@@ -4226,31 +4359,69 @@ priv fn analyze_source_file(
         .Vue => {
             analyze_vue_file(rel_file, raw_text, mut raw_findings)
             analyze_f58_file(rel_file, lang, raw_text, mut raw_findings)
+            analyze_sota_web_file(rel_file, lang, raw_text, mut raw_findings)
+            analyze_taint_dataflow(rel_file, lang, raw_text, [], mut raw_findings)
+            analyze_sota_py_sql_file(rel_file, lang, raw_text, [], mut raw_findings)
         },
         .Bicep => analyze_bicep_file(rel_file, raw_text, mut raw_findings),
         .Shell => analyze_shell_file(rel_file, raw_text, mut raw_findings),
-        .Sql => analyze_f58_file(rel_file, .Sql, raw_text, mut raw_findings),
+        .Sql => {
+            analyze_f58_file(rel_file, .Sql, raw_text, mut raw_findings)
+            analyze_sota_py_sql_file(rel_file, .Sql, raw_text, [], mut raw_findings)
+        },
         .JsTs => {
-            if jsts_might_have_fs_hazard(raw_text) || text_might_have_sqlite(raw_text) {
+            let need_blocks = jsts_might_have_fs_hazard(raw_text) || text_might_have_sqlite(raw_text) || lifecycle_might_have_hazard(raw_text, .JsTs)
+            if need_blocks {
                 let blocks = extract_fn_blocks(raw_text, lang)
-                analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
+                if jsts_might_have_fs_hazard(raw_text) || text_might_have_sqlite(raw_text) {
+                    analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
+                }
+                analyze_lifecycle_and_locks(rel_file, .JsTs, raw_text, blocks, mut raw_findings)
             }
             if web_might_have_async_race(raw_text) {
                 analyze_web_async_races(rel_file, .JsTs, raw_text, mut raw_findings)
             }
             analyze_f58_file(rel_file, .JsTs, raw_text, mut raw_findings)
+            analyze_sota_web_file(rel_file, .JsTs, raw_text, mut raw_findings)
+            analyze_taint_dataflow(rel_file, .JsTs, raw_text, [], mut raw_findings)
+            analyze_sota_py_sql_file(rel_file, .JsTs, raw_text, [], mut raw_findings)
         },
         .Blood => {
             let blocks = extract_fn_blocks(raw_text, .Blood)
             analyze_file_blocks(rel_file, .Blood, raw_text, blocks, mut raw_findings)
             analyze_blood_systems_hazards(rel_file, raw_text, blocks, mut raw_findings)
             analyze_f58_file(rel_file, .Blood, raw_text, mut raw_findings)
+            analyze_sota_py_sql_file(rel_file, .Blood, raw_text, blocks, mut raw_findings)
+            analyze_lifecycle_and_locks(rel_file, .Blood, raw_text, blocks, mut raw_findings)
         },
         .Python | .Go | .Rust => {
             let blocks = extract_fn_blocks(raw_text, lang)
             analyze_file_blocks(rel_file, lang, raw_text, blocks, mut raw_findings)
             analyze_f58_file(rel_file, lang, raw_text, mut raw_findings)
+            analyze_sota_py_sql_file(rel_file, lang, raw_text, blocks, mut raw_findings)
+            analyze_taint_dataflow(rel_file, lang, raw_text, blocks, mut raw_findings)
+            analyze_lifecycle_and_locks(rel_file, lang, raw_text, blocks, mut raw_findings)
         },
+    }
+    // Deduplicate identical `(file, line, kind)` findings, keeping the one with a dataflow trace if present.
+    if raw_findings.len() > before + 1u64 {
+        let deduped = Vec.with_capacity<RawFinding>(raw_findings.len())
+        for i in 0..before { deduped.push(raw_findings[i].clone()) }
+        for i in before..raw_findings.len() {
+            let cur = raw_findings[i]
+            let merged = for k in before..deduped.len() {
+                if deduped[k].file == cur.file && deduped[k].line == cur.line && deduped[k].kind == cur.kind {
+                    if cur.dataflow.len() > deduped[k].dataflow.len() {
+                        deduped[k] = cur.clone()
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !merged { deduped.push(cur.clone()) }
+        }
+        raw_findings = deduped
     }
     for i in before..raw_findings.len() {
         raw_findings[i].lang = .Some(lang)
@@ -4328,11 +4499,21 @@ priv fn instantiate_hazard_proof(tpl: HazardProof, f: RawFinding) -> HazardProof
 // Main Repo Scanner Entry Point (Strictly Read-Only)
 // ============================================================================
 
+priv fn confidence_level_rank(conf: str) -> u64 {
+    if conf == "high" { return 0u64 }
+    if conf == "medium" { return 1u64 }
+    2u64
+}
+
 priv fn compare_raw_findings(a: RawFinding, b: RawFinding) -> std.Ordering {
     let sa = severity_level_rank(raw_finding_severity(a))
     let sb = severity_level_rank(raw_finding_severity(b))
     if sa < sb { return .Less }
     if sa > sb { return .Greater }
+    let ca = confidence_level_rank(raw_finding_confidence(a))
+    let cb = confidence_level_rank(raw_finding_confidence(b))
+    if ca < cb { return .Less }
+    if ca > cb { return .Greater }
     let ra = a.kind.severity_rank()
     let rb = b.kind.severity_rank()
     if ra < rb { return .Less }
@@ -4424,6 +4605,7 @@ priv fn finalize_scan_report(
         } else {
             .None
         }
+        let steps = build_finding_next_steps(rf.kind.code(), rf.file, rf.line)
         findings.push(ScanFinding {
             hazard: rf.kind.code(),
             severity: raw_finding_severity(rf),
@@ -4436,6 +4618,9 @@ priv fn finalize_scan_report(
             detail: rf.detail.clone(),
             snippet: rf.snippet.clone(),
             suggested_fix: suggest_fix(rf),
+            follow_ups: steps.clone(),
+            next_steps: steps,
+            dataflow: rf.dataflow.clone(),
             evidence: build_finding_evidence(rf),
             proof: proof_opt,
         })
@@ -4473,6 +4658,20 @@ priv fn finalize_scan_report(
         .BloodNonAtomicStateWrite,
         .BloodLoopFsync,
         .BloodStaleIndexAfterDrop,
+        .SwCacheLeak,
+        .VueUnboundListener,
+        .VueUnsafeVhtml,
+        .TsUnhandledPromise,
+        .PyCacheWatermarkRace,
+        .PySilentExcept,
+        .PyHttpNoTimeout,
+        .PySqlFstringInject,
+        .PyUnguardedBgTask,
+        .SqlMissingWhere,
+        .TaintCmdEvalInjection,
+        .TaintPathTraversal,
+        .ResourceLeakUnreleased,
+        .LockOrderInversion,
     ]
     for hk in extra_kinds {
         let code = hk.code()
@@ -4568,7 +4767,7 @@ priv fn scan_scoped_files(
         }
         files_scanned = files_scanned + 1u64
         lines_scanned = lines_scanned + line_count
-        if !file_might_have_hazard(text, lang) && !f58_might_have_hazard(text, lang, rel) && !(lang == .Blood && f60_blood_might_have_hazard(text)) {
+        if !file_might_have_hazard(text, lang) && !f58_might_have_hazard(text, lang, rel) && !(lang == .Blood && f60_blood_might_have_hazard(text)) && !sota_web_might_have_hazard(text, lang) && !sota_py_sql_might_have_hazard(text, lang) && !taint_might_have_source(text, lang) && !lifecycle_might_have_hazard(text, lang) {
             continue
         }
         let rows = Vec.new<RawFinding>()
@@ -4663,7 +4862,7 @@ priv fn scan_file_with_baseline(file_path: str, prove: bool, max_findings: u64, 
                         } else {
                             files_scanned = 1u64
                             lines_scanned = line_count
-                            if file_might_have_hazard(text, lang) || f58_might_have_hazard(text, lang, file_path) || (lang == .Blood && f60_blood_might_have_hazard(text)) {
+                            if file_might_have_hazard(text, lang) || f58_might_have_hazard(text, lang, file_path) || (lang == .Blood && f60_blood_might_have_hazard(text)) || sota_web_might_have_hazard(text, lang) || sota_py_sql_might_have_hazard(text, lang) || taint_might_have_source(text, lang) || lifecycle_might_have_hazard(text, lang) {
                                 analyze_source_file(file_path, lang, text, mut raw_findings)
                                 annotate_pragmas_with_audit(text, lang, today, mut raw_findings, mut invalid_suppressions)
                             }
@@ -5048,7 +5247,21 @@ pub fn verify_hardened_file_contract(
         | .BloodSymlinkExecEscape
         | .BloodNonAtomicStateWrite
         | .BloodLoopFsync
-        | .BloodStaleIndexAfterDrop => (true, "verified hardening with 0 remaining hazards"),
+        | .BloodStaleIndexAfterDrop
+        | .SwCacheLeak
+        | .VueUnboundListener
+        | .VueUnsafeVhtml
+        | .TsUnhandledPromise
+        | .PyCacheWatermarkRace
+        | .PySilentExcept
+        | .PyHttpNoTimeout
+        | .PySqlFstringInject
+        | .PyUnguardedBgTask
+        | .SqlMissingWhere
+        | .TaintCmdEvalInjection
+        | .TaintPathTraversal
+        | .ResourceLeakUnreleased
+        | .LockOrderInversion => (true, "verified hardening with 0 remaining hazards"),
     }
 }
 
@@ -5238,7 +5451,7 @@ priv fn scan_file_stride(root: str, rel_files: Vec<str>, start: u64, step: u64, 
         files_scanned = files_scanned + 1u64
         lines_scanned = lines_scanned + line_count
 
-        if !file_might_have_hazard(text, lang) && !f58_might_have_hazard(text, lang, rel) && !(lang == .Blood && f60_blood_might_have_hazard(text)) {
+        if !file_might_have_hazard(text, lang) && !f58_might_have_hazard(text, lang, rel) && !(lang == .Blood && f60_blood_might_have_hazard(text)) && !sota_web_might_have_hazard(text, lang) && !sota_py_sql_might_have_hazard(text, lang) && !taint_might_have_source(text, lang) && !lifecycle_might_have_hazard(text, lang) {
             continue
         }
         let rows = Vec.new<RawFinding>()

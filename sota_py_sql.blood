@@ -1,0 +1,737 @@
+namespace bsynth
+
+// SOTA Python & SQL high-precision hazard detectors:
+//   1. PY_CACHE_WATERMARK_RACE — reading cache invalidation watermark/version AFTER building response
+//                                and caching stale data under the newer watermark
+//   2. PY_SILENT_EXCEPT        — bare `except:` or broad `except Exception: pass` discarding errors
+//   3. PY_HTTP_NO_TIMEOUT      — requests / httpx / urllib.request.urlopen calls without `timeout=`
+//   4. PY_SQL_FSTRING_INJECT   — unsafe variable interpolation in SQL execute(f"..." / .format / %)
+//   5. PY_UNGUARDED_BG_TASK    — fire-and-forget asyncio.create_task() / executor.submit() dropping exceptions
+//   6. SQL_MISSING_WHERE       — unguarded SQL DELETE FROM <table> or non-status UPDATE with no WHERE clause
+
+priv fn sota_py_sql_might_have_hazard(text: str, lang: SourceLang) -> bool {
+    match lang {
+        .Python => {
+            text.contains("except")
+                || text.contains("requests.")
+                || text.contains("httpx.")
+                || text.contains("urlopen(")
+                || text.contains("create_task(")
+                || text.contains(".submit(")
+                || text.contains("execute(")
+                || text.contains("executemany(")
+                || text.contains("executescript(")
+                || text.contains("watermark")
+                || text.contains("cache_version")
+                || text.contains("invalidation_version")
+                || text.contains("DELETE") || text.contains("delete")
+                || text.contains("UPDATE") || text.contains("update")
+        },
+        .Sql => {
+            text.contains("DELETE") || text.contains("delete") || text.contains("Delete")
+                || text.contains("UPDATE") || text.contains("update") || text.contains("Update")
+        },
+        .JsTs | .Vue | .Go | .Rust | .Blood => {
+            text.contains("DELETE FROM") || text.contains("delete from")
+        },
+        _ => false,
+    }
+}
+
+// ============================================================================
+// 1. PY_CACHE_WATERMARK_RACE (Read-After-Build Cache Invalidation Race)
+// ============================================================================
+
+priv fn sota_py_line_reads_watermark(stripped_low: str) -> Option<str> {
+    // Match assignment reading a watermark/version: `wm = get_watermark(...)`, `version = cache.get_version(...)`, etc.
+    let trimmed = stripped_low.trim()
+    if trimmed.starts_with("if ") || trimmed.starts_with("elif ") || trimmed.starts_with("assert ") || trimmed.starts_with("return ") {
+        return .None
+    }
+    if find_substr(trimmed, "=") is .Some(eq) && web_is_single_assign_at(trimmed, eq) {
+        let lhs = trimmed[0..eq].trim()
+        let rhs = trimmed[(eq + 1u64)..trimmed.len()].trim()
+        let is_wm_lhs = has_any_marker(lhs, [
+            "watermark", "cache_version", "cache_ver", "cache_epoch", "cache_gen",
+            "invalidation_ver", "invalidation_version", "inv_version", "version_token",
+        ])
+        let is_wm_rhs = has_any_marker(rhs, [
+            "get_watermark(", "read_watermark(", "current_watermark(", "fetch_watermark(",
+            "get_cache_version(", "cache_version(", "invalidation_version(",
+            "get_invalidation_version(", "get_cache_epoch(", "get_cache_generation(",
+            ".watermark(", ".cache_version(",
+        ])
+        if (is_wm_lhs && rhs.contains("(")) || is_wm_rhs {
+            let clean_lhs = extract_ident_after(lhs, 0u64)
+            return .Some(if clean_lhs.is_empty() { "watermark" } else { clean_lhs })
+        }
+    }
+    .None
+}
+
+priv fn sota_py_line_builds_payload(stripped_low: str) -> bool {
+    let trimmed = stripped_low.trim()
+    if trimmed.starts_with("if ") || trimmed.starts_with("return ") || trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+        return false
+    }
+    let has_assign = find_substr(trimmed, "=") is .Some(eq) && web_is_single_assign_at(trimmed, eq)
+    if !has_assign { return false }
+    if sota_py_line_reads_watermark(stripped_low).is_some() { return false }
+    has_any_marker(trimmed, [
+        "build_", "compute_", "render_", "serialize_", "fetch_", "query_", "load_",
+        "await ", ".execute(", ".fetchall(", ".fetchone(", ".scalars(", ".query(",
+        "db.", "cursor.", "session.", "repo.", "service.",
+    ])
+}
+
+priv fn sota_py_line_stores_cache(stripped_low: str, wm_var: str) -> bool {
+    let is_cache_write = has_any_marker(stripped_low, [
+        "cache.set(", "cache.put(", "cache.store(", "set_cached(", "cache_set(",
+        "store_cache(", "write_cache(", "put_cache(", "redis.set(", "setex(",
+        "_cache[", "cache[",
+    ])
+    if !is_cache_write { return false }
+    if !wm_var.is_empty() && has_ident_word(stripped_low, wm_var) {
+        return true
+    }
+    has_any_marker(stripped_low, ["watermark", "cache_version", "invalidation_ver", "epoch", "version="])
+}
+
+priv fn analyze_py_cache_watermark_race(
+    rel_file: str,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    for blk in blocks {
+        let pre_wm_line: u64 = 0u64
+        let build_line: u64 = 0u64
+        let post_wm_line: u64 = 0u64
+        let post_wm_var = ""
+        let post_wm_raw = ""
+        let has_cas_guard = false
+
+        for li in 1..blk.lines.len() {
+            let ln = blk.lines[li]
+            let stripped = strip_string_literals(ln.code)
+            let low = to_ascii_lower(stripped)
+
+            if post_wm_line > 0u64 && pre_wm_line > 0u64 && (low.contains("!=") || low.contains("==")) {
+                if has_any_marker(low, ["watermark", "version", "epoch"]) {
+                    has_cas_guard = true
+                }
+            }
+            if sota_py_line_reads_watermark(low) is .Some(wm_var) {
+                if build_line == 0u64 {
+                    pre_wm_line = ln.line_no
+                } else if post_wm_line == 0u64 {
+                    post_wm_line = ln.line_no
+                    post_wm_var = wm_var
+                    post_wm_raw = ln.raw.clone()
+                }
+                continue
+            }
+            if build_line == 0u64 && sota_py_line_builds_payload(low) {
+                build_line = ln.line_no
+                continue
+            }
+            if build_line > 0u64 && post_wm_line > build_line && !has_cas_guard && sota_py_line_stores_cache(low, post_wm_var) {
+                out.push(RawFinding {
+                    kind: .PyCacheWatermarkRace,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: post_wm_line,
+                    function: blk.name.clone(),
+                    detail: "Reads cache watermark `${post_wm_var}` AFTER building payload (line ${build_line}) and caches the result at line ${ln.line_no} — concurrent invalidations during build get poisoned with stale data under the newer watermark",
+                    snippet: redact_secret_snippet(post_wm_raw),
+                    evidence_target: post_wm_var,
+                    evidence_exception: "read-after-build cache watermark race poisons cache with pre-invalidation payload",
+                })
+                break
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. PY_SILENT_EXCEPT (Broad `except:` / `except Exception: pass`)
+// ============================================================================
+
+priv fn sota_py_is_broad_except(code_trimmed: str) -> Option<str> {
+    if code_trimmed == "except:" || code_trimmed.starts_with("except: ") || code_trimmed.starts_with("except:\t") {
+        return .Some("except:")
+    }
+    if !code_trimmed.starts_with("except ") { return .None }
+    let rest = code_trimmed[7..code_trimmed.len()].trim()
+    if rest.starts_with("Exception") || rest.starts_with("BaseException") {
+        let after = if rest.starts_with("Exception") { rest[9..rest.len()] } else { rest[13..rest.len()] }
+        if after.is_empty() || after.starts_with(":") || after.starts_with(" as ") || after.starts_with(" ") {
+            return .Some(if rest.starts_with("Exception") { "except Exception" } else { "except BaseException" })
+        }
+    }
+    if rest.starts_with("(") && (rest.contains("Exception") || rest.contains("BaseException")) {
+        return .Some("except (..., Exception)")
+    }
+    .None
+}
+
+priv fn sota_py_has_intentional_comment(raw_line: str) -> bool {
+    let low = to_ascii_lower(raw_line)
+    let .Some(hp) = find_substr(low, "#") else { return false }
+    let comment = low[hp..low.len()]
+    has_any_marker(comment, [
+        "intentional", "cleanup", "best-effort", "best effort", "ignore", "ignored",
+        "optional", "expected", "harmless", "benign", "suppress", "no-op", "noop",
+        "bsynth-ok", "fallback", "shutdown", "close",
+    ])
+}
+
+priv fn analyze_py_silent_except(
+    rel_file: str,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    let slines = f58_clean_lines(raw_text, .Python)
+    let raw_lines = raw_text.lines()
+    let fn_name = "<module>"
+    let n = slines.len()
+    for i in 0..n {
+        let ln = slines[i]
+        if detect_fn_header(ln.code, .Python) is .Some(nm) {
+            fn_name = nm
+        }
+        let .Some(exc_label) = sota_py_is_broad_except(ln.code.trim()) else { continue }
+        let raw_exc = if ln.line_no > 0u64 && ln.line_no <= raw_lines.len() { raw_lines[ln.line_no - 1u64] } else { ln.raw }
+        if sota_py_has_intentional_comment(raw_exc) { continue }
+
+        // Check single-line `except Exception: pass` or `except: ...`
+        if find_substr(ln.code, ":") is .Some(cp) {
+            let after = ln.code[(cp + 1u64)..ln.code.len()].trim()
+            if after == "pass" || after == "..." {
+                out.push(RawFinding {
+                    kind: .PySilentExcept,
+                    severity: "MEDIUM",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "`${exc_label}: ${after}` silently discards all exceptions without logging, re-raising, or narrowing the exception type",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: exc_label,
+                    evidence_exception: "broad silent exception handler hides production failures and bugs",
+                })
+                continue
+            }
+            if !after.is_empty() { continue }
+        }
+
+        // Multiline except body: check if every statement in the body is `pass` or `...`
+        let exc_indent = ln.indent
+        let body_count: u64 = 0u64
+        let all_noop = true
+        let has_body_comment = false
+        let j = i + 1u64
+        while j < n && slines[j].indent > exc_indent {
+            body_count += 1u64
+            let bcode = slines[j].code.trim()
+            let braw = if slines[j].line_no > 0u64 && slines[j].line_no <= raw_lines.len() { raw_lines[slines[j].line_no - 1u64] } else { slines[j].raw }
+            if sota_py_has_intentional_comment(braw) { has_body_comment = true }
+            if bcode != "pass" && bcode != "..." {
+                all_noop = false
+                break
+            }
+            j += 1u64
+        }
+        // Also check pure-comment lines inside the except block between `ln.line_no` and `slines[j-1].line_no`
+        if all_noop && body_count > 0u64 && !has_body_comment {
+            let end_raw = slines[j - 1u64].line_no
+            for rno in ln.line_no..(end_raw + 1u64) {
+                if rno > 0u64 && rno <= raw_lines.len() && sota_py_has_intentional_comment(raw_lines[rno - 1u64]) {
+                    has_body_comment = true
+                    break
+                }
+            }
+        }
+        if all_noop && body_count > 0u64 && !has_body_comment {
+            out.push(RawFinding {
+                kind: .PySilentExcept,
+                severity: "MEDIUM",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: fn_name.clone(),
+                detail: "`${exc_label}:` body only executes `pass` — silently swallows failures without logging, re-raising, or narrowing to specific exception classes",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: exc_label,
+                evidence_exception: "broad silent exception handler hides production failures and bugs",
+            })
+        }
+    }
+}
+
+// ============================================================================
+// 3. PY_HTTP_NO_TIMEOUT (requests / httpx / urllib.request.urlopen without timeout=)
+// ============================================================================
+
+priv fn sota_find_py_http_call(stripped: str) -> Option<(str, u64)> {
+    for call in [
+        "requests.get(", "requests.post(", "requests.put(", "requests.patch(",
+        "requests.delete(", "requests.head(", "requests.options(", "requests.request(",
+        "httpx.get(", "httpx.post(", "httpx.put(", "httpx.patch(",
+        "httpx.delete(", "httpx.head(", "httpx.request(",
+        "urllib.request.urlopen(", "urlopen(",
+    ] {
+        if find_substr(stripped, call) is .Some(pos) {
+            let left_ok = pos == 0u64 || (!is_ident_byte(stripped.byte(pos - 1u64)) && stripped.byte(pos - 1u64) != 46u8)
+            if left_ok {
+                return .Some((call[0..(call.len() - 1u64)].clone(), pos + call.len() - 1u64))
+            }
+        }
+    }
+    .None
+}
+
+priv fn sota_collect_py_call_args(slines: Vec<SourceLine>, start_idx: u64, open_pos: u64) -> str {
+    let buf = ""
+    let depth: i64 = 0i64
+    let n = slines.len()
+    let end = if start_idx + 25u64 < n { start_idx + 25u64 } else { n }
+    for idx in start_idx..end {
+        let code = slines[idx].code
+        let from = if idx == start_idx && open_pos < code.len() { open_pos } else { 0u64 }
+        let in_sq = false
+        let in_dq = false
+        let esc = false
+        let k = from
+        while k < code.len() {
+            let b = code.byte(k)
+            if esc { esc = false; k += 1u64; continue }
+            if (in_sq || in_dq) && b == 92u8 { esc = true; k += 1u64; continue }
+            if b == 39u8 && !in_dq { in_sq = !in_sq; k += 1u64; continue }
+            if b == 34u8 && !in_sq { in_dq = !in_dq; k += 1u64; continue }
+            if !in_sq && !in_dq {
+                if b == 40u8 { depth += 1i64 }
+                else if b == 41u8 {
+                    depth -= 1i64
+                    if depth <= 0i64 {
+                        buf.push(code[from..(k + 1u64)])
+                        return buf
+                    }
+                }
+            }
+            k += 1u64
+        }
+        buf.push(code[from..code.len()])
+        buf.push(" ")
+    }
+    buf
+}
+
+priv fn sota_count_top_level_args(args_paren: str) -> u64 {
+    if args_paren.len() < 2u64 { return 0u64 }
+    let inner = args_paren[1..(args_paren.len() - 1u64)].trim()
+    if inner.is_empty() { return 0u64 }
+    let count: u64 = 1u64
+    let depth: i64 = 0i64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if esc { esc = false; continue }
+        if (in_sq || in_dq) && b == 92u8 { esc = true; continue }
+        if b == 39u8 && !in_dq { in_sq = !in_sq; continue }
+        if b == 34u8 && !in_sq { in_dq = !in_dq; continue }
+        if !in_sq && !in_dq {
+            if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
+            else if b == 41u8 || b == 93u8 || b == 125u8 { depth -= 1i64 }
+            else if b == 44u8 && depth == 0i64 { count += 1u64 }
+        }
+    }
+    count
+}
+
+priv fn analyze_py_http_no_timeout(
+    rel_file: str,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !raw_text.contains("requests.") && !raw_text.contains("httpx.") && !raw_text.contains("urlopen(") {
+        return
+    }
+    let slines = f58_clean_lines(raw_text, .Python)
+    let fn_name = "<module>"
+    for i in 0..slines.len() {
+        let ln = slines[i]
+        if detect_fn_header(ln.code, .Python) is .Some(nm) {
+            fn_name = nm
+        }
+        let stripped = strip_string_literals(ln.code)
+        let .Some((call_name, _)) = sota_find_py_http_call(stripped) else { continue }
+        // Locate exact open paren in unstripped code
+        let .Some(rpos) = find_substr(ln.code, "${call_name}(") else { continue }
+        let args_raw = sota_collect_py_call_args(slines, i, rpos + call_name.len())
+        let args_stripped = to_ascii_lower(strip_string_literals(args_raw))
+        if args_stripped.contains("timeout=") || args_stripped.contains("timeout =") || args_stripped.contains("**") {
+            continue
+        }
+        // `urlopen(url, data, timeout)` accepts a 3rd positional timeout argument.
+        if (call_name == "urlopen" || call_name == "urllib.request.urlopen") && sota_count_top_level_args(args_raw) >= 3u64 {
+            continue
+        }
+        out.push(RawFinding {
+            kind: .PyHttpNoTimeout,
+            severity: "HIGH",
+            confidence: "high",
+            file: rel_file.clone(),
+            line: ln.line_no,
+            function: fn_name.clone(),
+            detail: "HTTP call `${call_name}(...)` has no `timeout=` argument — hangs worker threads/processes indefinitely if the remote peer stalls",
+            snippet: redact_secret_snippet(ln.raw),
+            evidence_target: call_name,
+            evidence_exception: "unbounded blocking network call without explicit timeout",
+        })
+    }
+}
+
+// ============================================================================
+// 4. PY_SQL_FSTRING_INJECT (Unsafe SQL string interpolation in Python)
+// ============================================================================
+
+priv fn sota_is_all_caps_const(expr: str) -> bool {
+    let t = expr.trim()
+    if t.is_empty() { return false }
+    let has_alpha = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= 97u8 && b <= 122u8 { return false }
+        if b >= 65u8 && b <= 90u8 { has_alpha = true }
+        else if !(b >= 48u8 && b <= 57u8) && b != 95u8 && b != 46u8 { return false }
+    }
+    has_alpha
+}
+
+priv fn sota_is_safe_sql_interp_expr(expr: str, fn_ctx_low: str) -> bool {
+    let t = expr.trim()
+    if t.is_empty() { return true }
+    if sota_is_all_caps_const(t) { return true }
+    let low = to_ascii_lower(t)
+    if has_any_marker(low, [
+        "sql.identifier(", "quote_ident(", "sql_ident(", "safe_ident(", "validate_ident(",
+        "placeholders", "placeholder", "in_clause", "where_clause", "where_sql",
+        "set_clause", "order_clause", "order_by_sql", "columns_sql", "select_cols",
+        "table_name", "schema_name", "col_name", "column_name",
+    ]) {
+        return true
+    }
+    if low == "table" || low == "schema" || low == "cols" || low == "columns" || low == "fields" {
+        return true
+    }
+    // Check if the interpolated variable is explicitly checked against an allowlist in the same function
+    if has_any_marker(fn_ctx_low, ["allowed_", "valid_", "whitelist", "allowlist"])
+        && (fn_ctx_low.contains("${low} in ") || fn_ctx_low.contains("${low} not in "))
+    {
+        return true
+    }
+    false
+}
+
+priv fn sota_has_unsafe_fstring_sql(buf: str, fn_ctx_low: str) -> Option<str> {
+    let low = to_ascii_lower(buf)
+    // Must contain a real SQL verb
+    let has_sql_verb = f58_find_sql_word(low, "select").is_some()
+        || f58_find_sql_word(low, "insert").is_some()
+        || f58_find_sql_word(low, "update").is_some()
+        || f58_find_sql_word(low, "delete").is_some()
+    if !has_sql_verb { return .None }
+
+    // 1. Python f-string `f"` / `f'` / `f"""` / `f'''` with `{...}` interpolation
+    let is_fstr = buf.contains("f\"") || buf.contains("f'") || buf.contains("F\"") || buf.contains("F'")
+        || buf.contains("rf\"") || buf.contains("fr\"") || buf.contains("rf'") || buf.contains("fr'")
+    if is_fstr && buf.contains("{") {
+        let n = buf.len()
+        let i: u64 = 0u64
+        while i < n {
+            if buf.byte(i) == 123u8 {
+                // Skip escaped `{{`
+                if i + 1u64 < n && buf.byte(i + 1u64) == 123u8 { i += 2u64; continue }
+                let j = i + 1u64
+                while j < n && buf.byte(j) != 125u8 { j += 1u64 }
+                if j < n && j > i + 1u64 {
+                    let expr = buf[(i + 1u64)..j].trim()
+                    // Quoted interpolation `'{expr}'` or `%{expr}%` is ALWAYS unsafe even for short names!
+                    let quoted_val = (i > 0u64 && (buf.byte(i - 1u64) == 39u8 || buf.byte(i - 1u64) == 37u8))
+                        || (j + 1u64 < n && (buf.byte(j + 1u64) == 39u8 || buf.byte(j + 1u64) == 37u8))
+                    if quoted_val || !sota_is_safe_sql_interp_expr(expr, fn_ctx_low) {
+                        return .Some("{${redact_secret_snippet(expr)}}")
+                    }
+                    i = j + 1u64
+                    continue
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    // 2. `.format(...)` on SQL string inside execute(...)
+    if buf.contains(".format(") {
+        return .Some(".format(...)")
+    }
+
+    // 3. String `%` interpolation directly on the SQL string (NOT `, (param,)` parameterized execute!)
+    if find_substr(buf, "\" % ") is .Some(_) || find_substr(buf, "' % ") is .Some(_)
+        || find_substr(buf, "\"%") is .Some(_) || find_substr(buf, "'%") is .Some(_)
+    {
+        return .Some("% interpolation")
+    }
+    .None
+}
+
+priv fn analyze_py_sql_fstring_inject(
+    rel_file: str,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !raw_text.contains("execute(") && !raw_text.contains("executemany(") && !raw_text.contains("executescript(") {
+        return
+    }
+    let slines = f58_clean_lines(raw_text, .Python)
+    let fn_name = "<module>"
+    let fn_ctx = ""
+    let n = slines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ln = slines[i]
+        if detect_fn_header(ln.code, .Python) is .Some(nm) {
+            fn_name = nm
+            fn_ctx = ""
+        }
+        fn_ctx.push(to_ascii_lower(ln.code))
+        fn_ctx.push("\n")
+        let stripped = strip_string_literals(ln.code)
+        let exec_call = if stripped.contains(".execute(") { ".execute(" }
+            else if stripped.contains(".executemany(") { ".executemany(" }
+            else if stripped.contains(".executescript(") { ".executescript(" }
+            else { "" }
+        if exec_call.is_empty() { i += 1u64; continue }
+        let .Some(ep) = find_substr(ln.code, exec_call) else { i += 1u64; continue }
+        let args_buf = sota_collect_py_call_args(slines, i, ep + exec_call.len() - 1u64)
+        if sota_has_unsafe_fstring_sql(args_buf, fn_ctx) is .Some(bad_expr) {
+            out.push(RawFinding {
+                kind: .PySqlFstringInject,
+                severity: "CRITICAL",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: fn_name.clone(),
+                detail: "Interpolates dynamic expression `${bad_expr}` directly into SQL passed to `${exec_call}...)` — use parameterized placeholders (`%s` / `?`) instead of f-strings or string formatting",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: bad_expr,
+                evidence_exception: "SQL injection risk from unparameterized string interpolation inside execute()",
+            })
+        }
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 5. PY_UNGUARDED_BG_TASK (Fire-and-forget asyncio.create_task / executor.submit)
+// ============================================================================
+
+priv fn analyze_py_unguarded_bg_task(
+    rel_file: str,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !raw_text.contains("create_task(") && !raw_text.contains(".submit(") { return }
+    let slines = f58_clean_lines(raw_text, .Python)
+    let fn_name = "<module>"
+    for ln in slines {
+        if detect_fn_header(ln.code, .Python) is .Some(nm) {
+            fn_name = nm
+        }
+        let stripped = strip_string_literals(ln.code).trim()
+        // Only flag bare statement-level fire-and-forget calls (not assigned, not returned, not stored, no callback).
+        let is_bare_create_task = stripped.starts_with("asyncio.create_task(") || stripped.starts_with("loop.create_task(")
+        let is_bare_submit = (stripped.starts_with("executor.submit(") || stripped.starts_with("pool.submit(") || stripped.starts_with("self.executor.submit("))
+        if !is_bare_create_task && !is_bare_submit { continue }
+        if stripped.contains(".add_done_callback(") { continue }
+        let target = if is_bare_create_task { "asyncio.create_task" } else { "executor.submit" }
+        out.push(RawFinding {
+            kind: .PyUnguardedBgTask,
+            severity: "HIGH",
+            confidence: "high",
+            file: rel_file.clone(),
+            line: ln.line_no,
+            function: fn_name.clone(),
+            detail: "Fire-and-forget `${target}(...)` drops task reference and silently swallows background exceptions — store the reference in a tracked set and attach `.add_done_callback(...)`",
+            snippet: redact_secret_snippet(ln.raw),
+            evidence_target: target,
+            evidence_exception: "unreferenced background task can be GC-collected mid-flight and hides uncaught exceptions",
+        })
+    }
+}
+
+// ============================================================================
+// 6. SQL_MISSING_WHERE (Unguarded DELETE FROM <table> without WHERE)
+// ============================================================================
+
+priv fn sota_check_sql_missing_where_stmt(
+    rel_file: str,
+    line_no: u64,
+    fn_name: str,
+    raw_snippet: str,
+    masked_stmt: str,
+    mut out: Vec<RawFinding>,
+) {
+    let norm = f58_collapse_ws(to_ascii_lower(masked_stmt))
+    let .Some(del_pos) = f58_find_sql_word(norm, "delete") else { return }
+    // Never flag DDL `ON DELETE CASCADE` / `ON DELETE SET NULL` / `ON DELETE RESTRICT`
+    if del_pos >= 3u64 && norm[0..del_pos].trim().ends_with("on") { return }
+    let after_del = norm[(del_pos + 6u64)..norm.len()].trim()
+    if !after_del.starts_with("from ") { return }
+    if f58_find_sql_word(after_del, "where").is_some() { return }
+    let tbl_rest = after_del[5..after_del.len()].trim()
+    let end: u64 = 0u64
+    while end < tbl_rest.len() {
+        let b = tbl_rest.byte(end)
+        if b == 32u8 || b == 59u8 || b == 40u8 { break }
+        end += 1u64
+    }
+    let tbl = if end > 0u64 { tbl_rest[0..end].clone().replace("\"", "").replace("`", "") } else { "table" }
+    out.push(RawFinding {
+        kind: .SqlMissingWhere,
+        severity: "CRITICAL",
+        confidence: "high",
+        file: rel_file.clone(),
+        line: line_no,
+        function: fn_name.clone(),
+        detail: "SQL `DELETE FROM ${tbl}` has no `WHERE` clause — wipes every row in `${tbl}`",
+        snippet: redact_secret_snippet(raw_snippet),
+        evidence_target: tbl,
+        evidence_exception: "unbounded DELETE FROM without WHERE predicate deletes entire table",
+    })
+}
+
+priv fn analyze_sql_missing_where(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !raw_text.contains("DELETE") && !raw_text.contains("delete") && !raw_text.contains("Delete") {
+        return
+    }
+    let slines = f58_clean_lines(raw_text, lang)
+    if slines.is_empty() { return }
+    if lang == .Sql {
+        let cur = std.bytes.Bytes.new()
+        let stmt_line: u64 = 0u64
+        let stmt_raw = ""
+        for ln in slines {
+            if stmt_line == 0u64 && !ln.code.trim().is_empty() {
+                stmt_line = ln.line_no
+                stmt_raw = ln.raw.clone()
+            }
+            cur.push_str(ln.code)
+            cur.push_byte(32u8)
+            if ln.code.contains(";") {
+                let text = std.bytes.Bytes.into_str_lossy(move cur)
+                for s in f58_mask_and_split_sql(text) {
+                    sota_check_sql_missing_where_stmt(rel_file, stmt_line, "<sql>", stmt_raw, s, mut out)
+                }
+                cur = std.bytes.Bytes.new()
+                stmt_line = 0u64
+                stmt_raw = ""
+            }
+        }
+        let tail = std.bytes.Bytes.into_str_lossy(move cur).trim()
+        if !tail.is_empty() && stmt_line > 0u64 {
+            for s in f58_mask_and_split_sql(tail) {
+                sota_check_sql_missing_where_stmt(rel_file, stmt_line, "<sql>", stmt_raw, s, mut out)
+            }
+        }
+        return
+    }
+
+    let fn_name = "<module>"
+    let n = slines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ln = slines[i]
+        if detect_fn_header(ln.code, lang) is .Some(nm) { fn_name = nm }
+        let low = to_ascii_lower(ln.code)
+        if f58_sql_is_log_or_doc_line(low) || !low.contains("delete from ") {
+            i += 1u64
+            continue
+        }
+        let back_start = i
+        let k = i
+        while k > 0u64 && i - k < 12u64 {
+            k -= 1u64
+            let pc = slines[k].code
+            let plow = to_ascii_lower(pc)
+            if plow.starts_with("def ") || plow.starts_with("async def ") || plow.starts_with("function ") || plow.starts_with("fn ") { break }
+            if pc.contains("\"\"\"") || pc.contains("'''") || pc.contains("`") || pc.contains("(") || f58_sql_has_exec_context(plow) {
+                back_start = k
+                if f58_sql_has_exec_context(plow) { break }
+            }
+        }
+        let prev_ctx = if back_start > 0u64 { to_ascii_lower(slines[back_start - 1u64].code) } else { "" }
+        let st = SqlCollectState {}
+        let buf = ""
+        for p in back_start..(i + 1u64) {
+            if !buf.is_empty() { buf.push("\n") }
+            buf.push(slines[p].code)
+            f58_sql_feed_line(mut st, slines[p].code, lang)
+        }
+        let j = i + 1u64
+        while j < n && j < i + 40u64 {
+            let next_trim = slines[j].code.trim()
+            let need_more = st.triple_q != 0u8 || st.in_bt || buf.trim().ends_with("+") || buf.trim().ends_with("\\") || f58_line_continues_sql_expr(next_trim)
+            if !need_more { break }
+            let cur = slines[j].code
+            let was_open = st.triple_q != 0u8 || st.in_bt
+            buf.push("\n")
+            buf.push(cur)
+            f58_sql_feed_line(mut st, cur, lang)
+            j += 1u64
+            if was_open && st.triple_q == 0u8 && !st.in_bt && !cur.trim().ends_with("+") && !cur.trim().ends_with("\\") {
+                if j >= n || !f58_line_continues_sql_expr(slines[j].code.trim()) { break }
+            }
+        }
+        let stripped_ctx = if lang == .JsTs || lang == .Vue {
+            "${to_ascii_lower(web_strip_strings(prev_ctx))} ${to_ascii_lower(web_strip_strings(buf))}"
+        } else {
+            "${to_ascii_lower(strip_string_literals(prev_ctx))} ${to_ascii_lower(strip_string_literals(buf))}"
+        }
+        if f58_sql_has_exec_context(stripped_ctx) {
+            let extracted = f58_extract_embedded_sql_fragments(buf)
+            for stmt in f58_mask_and_split_sql(extracted) {
+                sota_check_sql_missing_where_stmt(rel_file, ln.line_no, fn_name, ln.raw, stmt, mut out)
+            }
+        }
+        i = j
+    }
+}
+
+/// Entrypoint running all SOTA Python & SQL detectors on one file.
+priv fn analyze_sota_py_sql_file(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    if !sota_py_sql_might_have_hazard(raw_text, lang) { return }
+    if lang == .Python {
+        analyze_py_cache_watermark_race(rel_file, blocks, mut out)
+        analyze_py_silent_except(rel_file, raw_text, mut out)
+        analyze_py_http_no_timeout(rel_file, raw_text, mut out)
+        analyze_py_sql_fstring_inject(rel_file, raw_text, mut out)
+        analyze_py_unguarded_bg_task(rel_file, raw_text, mut out)
+    }
+    if lang == .Sql || lang == .Python || lang == .JsTs || lang == .Vue || lang == .Go || lang == .Rust || lang == .Blood {
+        analyze_sql_missing_where(rel_file, lang, raw_text, mut out)
+    }
+}

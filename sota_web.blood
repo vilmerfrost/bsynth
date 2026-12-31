@@ -1,0 +1,647 @@
+namespace bsynth
+
+// SOTA Vue / TypeScript / JavaScript high-precision hazard detectors:
+//   1. SW_CACHE_LEAK        — silently discarding cache.delete()/caches.delete() failures on logout/auth reset
+//   2. VUE_UNBOUND_LISTENER — addEventListener/setInterval/ResizeObserver/IntersectionObserver/MutationObserver
+//                             in Vue <script setup> or onMounted without onUnmounted/onScopeDispose cleanup
+//   3. VUE_UNSAFE_VHTML     — unsanitized dynamic v-html / innerHTML / outerHTML / dangerouslySetInnerHTML
+//   4. TS_UNHANDLED_PROMISE — silent empty .catch(() => {}) or floating fire-and-forget async fetch/write/auth calls
+
+priv fn sota_web_might_have_hazard(text: str, lang: SourceLang) -> bool {
+    if lang != .JsTs && lang != .Vue { return false }
+    if text.contains("caches.delete") || text.contains("cache.delete") || text.contains("cacheStorage.delete") {
+        return true
+    }
+    if text.contains("v-html") || text.contains("innerHTML") || text.contains("outerHTML") || text.contains("dangerouslySetInnerHTML") {
+        return true
+    }
+    if text.contains(".catch(") || text.contains("fetch(") || text.contains("axios.") || text.contains("promises.writeFile") {
+        return true
+    }
+    if lang == .Vue || text.contains("onMounted(") {
+        if text.contains("addEventListener(") || text.contains("setInterval(")
+            || text.contains("ResizeObserver") || text.contains("IntersectionObserver") || text.contains("MutationObserver")
+        {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 1. SW_CACHE_LEAK
+// ============================================================================
+
+priv fn sota_is_cache_delete_call(stripped: str) -> bool {
+    has_any_marker(stripped, [
+        "caches.delete(",
+        "cache.delete(",
+        "cacheStorage.delete(",
+        "self.caches.delete(",
+        "window.caches.delete(",
+    ])
+}
+
+priv fn sota_is_silent_catch_fragment(compact: str) -> bool {
+    has_any_marker(compact, [
+        ".catch(()=>{})",
+        ".catch(()=>undefined)",
+        ".catch(()=>null)",
+        ".catch(()=>false)",
+        ".catch(()=>void0)",
+        ".catch((_)=>{})",
+        ".catch((e)=>{})",
+        ".catch((err)=>{})",
+        ".catch((error)=>{})",
+        ".catch(_=>{})",
+        ".catch(e=>{})",
+        ".catch(err=>{})",
+        ".catch(function(){})",
+        ".catch(function(_){})",
+        ".catch(function(e){})",
+        ".catch(function(err){})",
+    ])
+}
+
+priv fn sota_catch_block_is_silent(slines: Vec<SourceLine>, start_idx: u64) -> bool {
+    let n = slines.len()
+    let ln = slines[start_idx]
+    let stripped = web_strip_strings(ln.code)
+    let compact = stripped.replace(" ", "").replace("\t", "")
+    if compact.contains("catch{}") || compact.contains("catch(){}")
+        || compact.contains("catch(_){}") || compact.contains("catch(e){}")
+        || compact.contains("catch(err){}") || compact.contains("catch(error){}")
+    {
+        return true
+    }
+    if !stripped.contains("catch") { return false }
+    let (d0, saw_open) = count_braces_outside_strings(ln.code)
+    if !saw_open { return false }
+    let depth = d0
+    let body_stmts: u64 = 0u64
+    let j = start_idx + 1u64
+    while j < n && j <= start_idx + 8u64 && depth > 0i64 {
+        let cur = web_strip_strings(slines[j].code).trim()
+        let (dj, _) = count_braces_outside_strings(slines[j].code)
+        depth = depth + dj
+        if cur != "}" && cur != "};" && !cur.is_empty() {
+            if cur != "return false" && cur != "return false;" && cur != "return null" && cur != "return null;" && cur != "return" && cur != "return;" {
+                body_stmts += 1u64
+            }
+        }
+        j += 1u64
+    }
+    depth <= 0i64 && body_stmts == 0u64
+}
+
+priv fn analyze_sw_cache_leak(
+    rel_file: str,
+    lang: SourceLang,
+    slines: Vec<SourceLine>,
+    mut out: Vec<RawFinding>,
+    mut sw_reported_lines: Vec<u64>,
+) {
+    let fn_name = "<module>"
+    let n = slines.len()
+    for i in 0..n {
+        let ln = slines[i]
+        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+            fn_name = nm
+        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+            fn_name = nm
+        }
+        let stripped = web_strip_strings(ln.code)
+        if !sota_is_cache_delete_call(stripped) { continue }
+
+        // Gather up to 4 lines for chained `.catch(...)` or surrounding `try { ... } catch {}`.
+        let chain = stripped.clone()
+        let j = i + 1u64
+        while j < n && j <= i + 3u64 {
+            let nxt = web_strip_strings(slines[j].code).trim()
+            if nxt.starts_with(".") || nxt.starts_with(")") || nxt.starts_with("catch") {
+                chain.push(" ")
+                chain.push(nxt)
+                j += 1u64
+            } else {
+                break
+            }
+        }
+        let compact = chain.replace(" ", "").replace("\t", "")
+        let swallowed_chain = sota_is_silent_catch_fragment(compact)
+
+        let swallowed_try = false
+        let scan_end = if i + 6u64 < n { i + 6u64 } else { n }
+        for k in (i + 1u64)..scan_end {
+            let kstr = web_strip_strings(slines[k].code).trim()
+            if kstr.starts_with("} catch") || kstr.starts_with("catch") {
+                if sota_catch_block_is_silent(slines, k) {
+                    swallowed_try = true
+                }
+                break
+            }
+        }
+
+        let trimmed = stripped.trim()
+        let fn_low = to_ascii_lower(fn_name)
+        let is_auth_reset = has_any_marker(fn_low, ["logout", "signout", "sign_out", "log_out", "clearauth", "resetauth", "clearsession", "clearcache", "purgecache", "switchaccount", "switchtenant"])
+            || has_any_marker(to_ascii_lower(rel_file), ["logout", "auth", "session", "sw.", "service-worker", "serviceworker"])
+        let is_floating = is_auth_reset
+            && !trimmed.contains("await ")
+            && !trimmed.starts_with("return ")
+            && !trimmed.contains("=")
+            && !chain.contains(".then(")
+            && !chain.contains(".catch(")
+            && !trimmed.contains("Promise.all")
+            && !trimmed.contains("Promise.allSettled")
+            && !trimmed.contains(".map(")
+            && !trimmed.contains("=>")
+
+        if swallowed_chain || swallowed_try || is_floating {
+            let why = if is_floating {
+                "Fire-and-forget cache.delete()/caches.delete() during auth/session cleanup without awaiting or checking failure (stale user data can leak across logout/account switch)"
+            } else {
+                "Silently swallows cache.delete()/caches.delete() failure (stale authenticated responses can remain cached across logout/account switch)"
+            }
+            sw_reported_lines.push(ln.line_no)
+            out.push(RawFinding {
+                kind: .SwCacheLeak,
+                severity: "HIGH",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: fn_name.clone(),
+                detail: why,
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: "caches.delete",
+                evidence_exception: "silently discarded or un-awaited CacheStorage deletion risks cross-user data leakage after logout",
+            })
+        }
+    }
+    let _ = lang
+}
+
+// ============================================================================
+// 2. VUE_UNBOUND_LISTENER (Vue <script setup> / onMounted lifecycle leaks)
+// ============================================================================
+
+priv fn sota_has_vue_cleanup_hook(file_code_low: str) -> bool {
+    has_any_marker(file_code_low, [
+        "onunmounted(",
+        "onbeforeunmount(",
+        "onscopedispose(",
+        "beforeunmount(",
+        "unmounted(",
+    ])
+}
+
+priv fn sota_add_event_has_auto_cleanup(slines: Vec<SourceLine>, idx: u64) -> bool {
+    let buf = ""
+    let end = if idx + 4u64 < slines.len() { idx + 4u64 } else { slines.len() }
+    for k in idx..end {
+        buf.push(to_ascii_lower(web_strip_strings(slines[k].code)))
+        buf.push(" ")
+        if slines[k].code.contains(")") && k > idx { break }
+    }
+    has_any_marker(buf, ["once: true", "once:true", "signal:", "{ signal", "{signal", ", signal", ",signal"])
+}
+
+priv fn analyze_vue_unbound_listener(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    slines: Vec<SourceLine>,
+    mut out: Vec<RawFinding>,
+) {
+    let is_vue_ctx = lang == .Vue
+        || (raw_text.contains("onMounted(") && (raw_text.contains("from 'vue'") || raw_text.contains("from \"vue\"")))
+    if !is_vue_ctx { return }
+
+    let file_low = ""
+    for ln in slines {
+        file_low.push(to_ascii_lower(web_strip_strings(ln.code)))
+        file_low.push("\n")
+    }
+    let has_cleanup_hook = sota_has_vue_cleanup_hook(file_low)
+    let has_remove_listener = file_low.contains("removeeventlistener(") || file_low.contains(".abort(")
+    let has_clear_interval = file_low.contains("clearinterval(")
+    let has_disconnect = file_low.contains(".disconnect(")
+
+    let fn_name = "<script setup>"
+    for i in 0..slines.len() {
+        let ln = slines[i]
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
+        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+            fn_name = nm
+        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+            fn_name = nm
+        } else if stripped.contains("onMounted(") {
+            fn_name = "onMounted"
+        }
+
+        // 1. window/document addEventListener
+        if has_any_marker(stripped, ["window.addEventListener(", "document.addEventListener(", "globalThis.addEventListener("]) {
+            if !sota_add_event_has_auto_cleanup(slines, i) && !(has_cleanup_hook && has_remove_listener) {
+                out.push(RawFinding {
+                    kind: .VueUnboundListener,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Registers global DOM event listener (`addEventListener`) in Vue lifecycle without matching `removeEventListener` (or `AbortController.abort()`) in `onUnmounted`/`onScopeDispose`",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: "addEventListener",
+                    evidence_exception: "leaked global listener survives component unmount and triggers duplicate callbacks/memory leaks",
+                })
+            }
+            continue
+        }
+
+        // 2. setInterval
+        if (find_substr(stripped, "setInterval(") is .Some(pos))
+            && (pos == 0u64 || !is_ident_byte(stripped.byte(pos - 1u64)))
+        {
+            if !(has_cleanup_hook && has_clear_interval) {
+                out.push(RawFinding {
+                    kind: .VueUnboundListener,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Starts `setInterval` in Vue lifecycle without `clearInterval` in `onUnmounted`/`onScopeDispose` (leaks timers across mounts)",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: "setInterval",
+                    evidence_exception: "interval timer keeps firing after component unmounts",
+                })
+            }
+            continue
+        }
+
+        // 3. ResizeObserver / IntersectionObserver / MutationObserver
+        if has_any_marker(low, ["new resizeobserver(", "new intersectionobserver(", "new mutationobserver("]) {
+            if !(has_cleanup_hook && has_disconnect) {
+                out.push(RawFinding {
+                    kind: .VueUnboundListener,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Creates DOM observer (`ResizeObserver`/`IntersectionObserver`/`MutationObserver`) in Vue lifecycle without `.disconnect()` in `onUnmounted`/`onScopeDispose`",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: "DOM Observer",
+                    evidence_exception: "observer retains detached DOM nodes and callbacks after unmount",
+                })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. VUE_UNSAFE_VHTML (Dynamic unsanitized v-html / innerHTML / outerHTML)
+// ============================================================================
+
+priv fn sota_expr_is_sanitized(expr_low: str) -> bool {
+    has_any_marker(expr_low, [
+        "dompurify",
+        "sanitize",
+        "purify",
+        "escapehtml",
+        "escape_html",
+        "cleanhtml",
+        "safehtml",
+        "safe_html",
+        "trustedhtml",
+        "xss(",
+    ])
+}
+
+priv fn sota_rhs_is_static_literal(rhs: str) -> bool {
+    let t = rhs.trim()
+    while t.ends_with(";") { t = t[0..(t.len() - 1u64)].trim() }
+    if t.is_empty() { return true }
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            // Ensure no string concatenation outside the literal (`"<b>" + user`)
+            let inner = t[1..(t.len() - 1u64)]
+            let q = if first == 34u8 { "\"" } else { "'" }
+            if !inner.contains(q) { return true }
+        }
+        if first == 96u8 && last == 96u8 && !t.contains("$${") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn analyze_vue_template_vhtml(
+    rel_file: str,
+    raw_text: str,
+    script_sanitized_vars: Vec<str>,
+    mut out: Vec<RawFinding>,
+) {
+    let in_template = false
+    let in_html_comment = false
+    let line_no: u64 = 0u64
+    for raw_ln in raw_text.lines() {
+        line_no += 1u64
+        let low = to_ascii_lower(raw_ln)
+        if low.contains("<template") { in_template = true }
+        if low.contains("</template>") { in_template = false; continue }
+        if !in_template { continue }
+
+        // Skip HTML comments (`<!-- ... -->`)
+        let cur = raw_ln.clone()
+        if in_html_comment {
+            if find_substr(cur, "-->") is .Some(ep) {
+                in_html_comment = false
+                cur = cur[(ep + 3u64)..cur.len()].clone()
+            } else {
+                continue
+            }
+        }
+        if find_substr(cur, "<!--") is .Some(sp) {
+            let before_c = cur[0..sp].clone()
+            let after_c = cur[(sp + 4u64)..cur.len()]
+            if find_substr(after_c, "-->") is .Some(ep) {
+                cur = "${before_c} ${after_c[(ep + 3u64)..after_c.len()]}"
+            } else {
+                in_html_comment = true
+                cur = before_c
+            }
+        }
+
+        if find_substr(cur, "v-html=") is .Some(pos) {
+            let val_start = pos + 7u64
+            if val_start >= cur.len() { continue }
+            let q = cur.byte(val_start)
+            if q != 34u8 && q != 39u8 { continue }
+            let end = val_start + 1u64
+            while end < cur.len() && cur.byte(end) != q { end += 1u64 }
+            if end <= val_start + 1u64 { continue }
+            let expr = cur[(val_start + 1u64)..end].trim()
+            if sota_rhs_is_static_literal(expr) { continue }
+            let expr_low = to_ascii_lower(expr)
+            if sota_expr_is_sanitized(expr_low) { continue }
+            let is_safe_var = for sv in script_sanitized_vars {
+                if expr == sv || expr == "${sv}.value" { break true }
+            } else { false }
+            if is_safe_var { continue }
+
+            out.push(RawFinding {
+                kind: .VueUnsafeVhtml,
+                severity: "HIGH",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: line_no,
+                function: "<template>",
+                detail: "Renders dynamic expression `${redact_secret_snippet(expr)}` via `v-html` without sanitization (XSS vulnerability)",
+                snippet: redact_secret_snippet(raw_ln.trim()),
+                evidence_target: "v-html=${redact_secret_snippet(expr)}",
+                evidence_exception: "unsanitized HTML injection via Vue v-html directive",
+            })
+        }
+    }
+}
+
+priv fn sota_collect_sanitized_bindings(slines: Vec<SourceLine>) -> Vec<str> {
+    let vars = Vec.new<str>()
+    for ln in slines {
+        let low = to_ascii_lower(ln.code)
+        if !sota_expr_is_sanitized(low) { continue }
+        let trimmed = ln.code.trim()
+        for kw in ["const ", "let ", "var "] {
+            if trimmed.starts_with(kw) {
+                let nm = extract_ident_after(trimmed, kw.len())
+                if !nm.is_empty() && !vars.contains(nm) {
+                    vars.push(nm)
+                }
+            }
+        }
+    }
+    vars
+}
+
+priv fn analyze_vue_unsafe_vhtml(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    slines: Vec<SourceLine>,
+    mut out: Vec<RawFinding>,
+) {
+    let sanitized_vars = sota_collect_sanitized_bindings(slines)
+    if lang == .Vue && raw_text.contains("v-html") {
+        analyze_vue_template_vhtml(rel_file, raw_text, sanitized_vars, mut out)
+    }
+
+    let fn_name = "<module>"
+    for ln in slines {
+        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+            fn_name = nm
+        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+            fn_name = nm
+        }
+        let stripped = web_strip_strings(ln.code)
+        for prop in [".innerHTML", ".outerHTML"] {
+            if find_substr(stripped, prop) is .Some(pos) {
+                let after_s = stripped[(pos + prop.len())..stripped.len()]
+                if find_substr(after_s, "=") is .Some(eq_rel) && web_is_single_assign_at(stripped, pos + prop.len() + eq_rel) {
+                    if find_substr(ln.code, prop) is .Some(rpos) {
+                        let tail = ln.code[(rpos + prop.len())..ln.code.len()]
+                        if find_substr(tail, "=") is .Some(req) {
+                            let rhs = tail[(req + 1u64)..tail.len()].trim()
+                            if sota_rhs_is_static_literal(rhs) { continue }
+                            let rhs_low = to_ascii_lower(rhs)
+                            if sota_expr_is_sanitized(rhs_low) { continue }
+                            let clean_rhs = rhs.replace(";", "").trim()
+                            let is_safe_var = for sv in sanitized_vars {
+                                if clean_rhs == sv || clean_rhs == "${sv}.value" { break true }
+                            } else { false }
+                            if is_safe_var { continue }
+                            out.push(RawFinding {
+                                kind: .VueUnsafeVhtml,
+                                severity: "HIGH",
+                                confidence: "high",
+                                file: rel_file.clone(),
+                                line: ln.line_no,
+                                function: fn_name.clone(),
+                                detail: "Assigns dynamic unsanitized expression to `${prop}` (DOM XSS vulnerability)",
+                                snippet: redact_secret_snippet(ln.raw),
+                                evidence_target: prop.clone(),
+                                evidence_exception: "dynamic HTML written directly to innerHTML/outerHTML without DOMPurify or sanitizer",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if find_substr(stripped, "dangerouslySetInnerHTML") is .Some(_) {
+            let low = to_ascii_lower(ln.code)
+            if !sota_expr_is_sanitized(low) {
+                let has_safe_var = for sv in sanitized_vars {
+                    if ln.code.contains(sv) { break true }
+                } else { false }
+                if !has_safe_var {
+                    out.push(RawFinding {
+                        kind: .VueUnsafeVhtml,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: fn_name.clone(),
+                        detail: "Uses `dangerouslySetInnerHTML` with unsanitized dynamic HTML (XSS vulnerability)",
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: "dangerouslySetInnerHTML",
+                        evidence_exception: "unsanitized HTML passed to dangerouslySetInnerHTML",
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. TS_UNHANDLED_PROMISE (Silent .catch(() => {}) & floating async calls)
+// ============================================================================
+
+priv fn sota_is_benign_ui_promise(low: str) -> bool {
+    has_any_marker(low, [
+        "clipboard",
+        "scrollto(",
+        "scrollintoview(",
+        ".focus(",
+        ".blur(",
+        ".play(",
+        "analytics",
+        "telemetry",
+        "navigator.share(",
+        "navigator.vibrate(",
+    ])
+}
+
+priv fn sota_is_floating_async_stmt(trimmed: str) -> Option<str> {
+    if trimmed.starts_with("await ")
+        || trimmed.starts_with("return ")
+        || trimmed.starts_with("const ")
+        || trimmed.starts_with("let ")
+        || trimmed.starts_with("var ")
+        || trimmed.starts_with("if ")
+        || trimmed.starts_with("if(")
+        || trimmed.starts_with("void ")
+        || trimmed.contains(".then(")
+        || trimmed.contains(".catch(")
+        || trimmed.contains(".finally(")
+    {
+        return .None
+    }
+    // Check assignment on LHS (`p = fetch(...)`)
+    if find_substr(trimmed, "=") is .Some(eq) && web_is_single_assign_at(trimmed, eq) {
+        let lhs = trimmed[0..eq]
+        if !lhs.contains("(") { return .None }
+    }
+    for call in [
+        "fetch(",
+        "axios.post(",
+        "axios.put(",
+        "axios.patch(",
+        "axios.delete(",
+        "fs.promises.writeFile(",
+        "fsp.writeFile(",
+        "promises.writeFile(",
+    ] {
+        if trimmed.starts_with(call) {
+            return .Some(call[0..(call.len() - 1u64)].clone())
+        }
+    }
+    .None
+}
+
+priv fn analyze_ts_unhandled_promise(
+    rel_file: str,
+    slines: Vec<SourceLine>,
+    sw_reported_lines: Vec<u64>,
+    mut out: Vec<RawFinding>,
+) {
+    let fn_name = "<module>"
+    let n = slines.len()
+    for i in 0..n {
+        let ln = slines[i]
+        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+            fn_name = nm
+        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+            fn_name = nm
+        }
+        if sw_reported_lines.contains(ln.line_no) { continue }
+
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
+        if sota_is_benign_ui_promise(low) { continue }
+
+        // Pattern A: Silent `.catch(() => {})` / `.catch(() => undefined/null/false)`
+        let compact = stripped.replace(" ", "").replace("\t", "")
+        if sota_is_silent_catch_fragment(compact) {
+            let prev_low = if i > 0u64 { to_ascii_lower(web_strip_strings(slines[i - 1u64].code)) } else { "" }
+            if sota_is_benign_ui_promise(prev_low) { continue }
+            if i > 0u64 && sw_reported_lines.contains(slines[i - 1u64].line_no) { continue }
+            out.push(RawFinding {
+                kind: .TsUnhandledPromise,
+                severity: "HIGH",
+                confidence: "high",
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: fn_name.clone(),
+                detail: "Empty `.catch(() => {})` silently swallows rejected promise failures (hides auth, network, or persistence errors)",
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_target: ".catch(() => {})",
+                evidence_exception: "silent rejection handler discards async failure without logging, recovery, or rethrow",
+            })
+            continue
+        }
+
+        // Pattern B: Floating fire-and-forget async network/write call statement
+        let trimmed = stripped.trim()
+        if sota_is_floating_async_stmt(trimmed) is .Some(call_name) {
+            // Check if next line chains `.then(` or `.catch(`
+            let next_chains = i + 1u64 < n && {
+                let nt = web_strip_strings(slines[i + 1u64].code).trim()
+                nt.starts_with(".then(") || nt.starts_with(".catch(") || nt.starts_with(".finally(")
+            }
+            if !next_chains {
+                out.push(RawFinding {
+                    kind: .TsUnhandledPromise,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Fire-and-forget `${call_name}(...)` call is neither awaited, returned, nor attached to `.catch()` — failures vanish as unhandled promise rejections",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: call_name,
+                    evidence_exception: "floating async promise without await, return, or .catch() error handler",
+                })
+            }
+        }
+    }
+}
+
+/// Entrypoint running all SOTA Vue/TS/JS hazard detectors on one file.
+priv fn analyze_sota_web_file(
+    rel_file: str,
+    lang: SourceLang,
+    raw_text: str,
+    mut out: Vec<RawFinding>,
+) {
+    if !sota_web_might_have_hazard(raw_text, lang) { return }
+    let slines = f58_clean_lines(raw_text, lang)
+    let sw_reported = Vec.new<u64>()
+    if !slines.is_empty() {
+        analyze_sw_cache_leak(rel_file, lang, slines, mut out, mut sw_reported)
+        analyze_vue_unbound_listener(rel_file, lang, raw_text, slines, mut out)
+        analyze_ts_unhandled_promise(rel_file, slines, sw_reported, mut out)
+    }
+    analyze_vue_unsafe_vhtml(rel_file, lang, raw_text, slines, mut out)
+}

@@ -51,6 +51,8 @@ pub struct PrCheckReport {
     pub new_hazards: u64 = 0,
     pub changed_function_hazards: u64 = 0,
     pub pre_existing_hazards: u64 = 0,
+    pub changed_hunk_hazards: u64 = 0,
+    pub pre_existing_context_hazards: u64 = 0,
     pub warnings: Vec<str> = [],
     pub changed_lines_only: bool = false,
     pub suppressed_count: u64 = 0,
@@ -647,8 +649,13 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         fail_on: cfg.fail_on,
         include_tests: cfg.include_tests,
     }
-    let scope: Option<Vec<ChangedSpan>> = if cfg.changed_lines_only {
+    let all_changed_spans: Option<Vec<ChangedSpan>> = if cfg.files.is_empty() {
         .Some(pr_line_spans(root, scope_cfg)?)
+    } else {
+        .None
+    }
+    let scope: Option<Vec<ChangedSpan>> = if cfg.changed_lines_only {
+        all_changed_spans.clone()
     } else { .None }
     let scan_cfg = ScanConfig {
         baseline: cfg.baseline.clone(),
@@ -656,7 +663,7 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         files: cfg.files.clone(),
         repo_path: root.clone(),
         prove: cfg.prove,
-        max_findings: cfg.max_findings,
+        max_findings: 0u64,
         include_tests: if !cfg.files.is_empty() { true } else { cfg.include_tests },
     }
     let scan_rep = if cfg.include_dirty {
@@ -670,12 +677,62 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         scan_scoped_files(scan_cfg, changed, scope, rules, |rel| committed_source(root, oid, rel))?
     }
 
-    let failing = match cfg.fail_on {
-        .Critical => scan_rep.critical_hazards,
-        .High => scan_rep.critical_hazards + scan_rep.high_hazards,
-        .Medium => scan_rep.total_hazards - scan_rep.low_hazards,
-        .Low => scan_rep.total_hazards,
-        .None => 0,
+    // Tag every finding as `changed_hunk` (new/modified line in PR diff) vs `pre_existing_context`
+    // (untouched line in a touched file), ordering changed-hunk findings first before applying max_findings.
+    let changed_hunk_hazards: u64 = 0u64
+    let pre_existing_context_hazards: u64 = 0u64
+    let hunk_findings = Vec.new<ScanFinding>()
+    let ctx_findings = Vec.new<ScanFinding>()
+    let hunk_by_sev: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    for f in scan_rep.findings {
+        let in_hunk = match all_changed_spans {
+            .Some(spans) => in_changed_lines(spans, f.file, f.line),
+            .None => true,
+        }
+        let tagged = f.clone()
+        if in_hunk {
+            tagged.hunk_scope = "changed_hunk"
+            changed_hunk_hazards = changed_hunk_hazards + 1u64
+            hunk_by_sev[severity_level_rank(tagged.severity)] += 1u64
+            hunk_findings.push(tagged)
+        } else {
+            tagged.hunk_scope = "pre_existing_context"
+            pre_existing_context_hazards = pre_existing_context_hazards + 1u64
+            ctx_findings.push(tagged)
+        }
+    }
+    let ordered_findings = Vec.with_capacity<ScanFinding>(hunk_findings.len() + ctx_findings.len())
+    for f in hunk_findings { ordered_findings.push(f.clone()) }
+    for f in ctx_findings { ordered_findings.push(f.clone()) }
+    if cfg.max_findings > 0u64 && ordered_findings.len() > cfg.max_findings {
+        ordered_findings.truncate(cfg.max_findings)
+    }
+    scan_rep.shown_findings = ordered_findings.len()
+    scan_rep.findings = ordered_findings
+
+    // By default (without explicit baseline/--strict/--files), only hazards inside changed hunks
+    // block `pr-check`; untouched pre-existing file-context findings stay non-blocking advisory.
+    let use_hunk_gate = !cfg.baseline.strict
+        && cfg.baseline.read_path.is_empty()
+        && cfg.baseline.write_path.is_empty()
+        && cfg.files.is_empty()
+        && !cfg.changed_lines_only
+    let failing = if use_hunk_gate {
+        match cfg.fail_on {
+            .Critical => hunk_by_sev[0],
+            .High => hunk_by_sev[0] + hunk_by_sev[1],
+            .Medium => hunk_by_sev[0] + hunk_by_sev[1] + hunk_by_sev[2],
+            .Low => changed_hunk_hazards,
+            .None => 0u64,
+        }
+    } else {
+        match cfg.fail_on {
+            .Critical => scan_rep.critical_hazards,
+            .High => scan_rep.critical_hazards + scan_rep.high_hazards,
+            .Medium => scan_rep.total_hazards - scan_rep.low_hazards,
+            .Low => scan_rep.total_hazards,
+            .None => 0u64,
+        }
     }
     let should_fail = if cfg.baseline.strict {
         scan_rep.total_hazards > 0u64
@@ -720,6 +777,8 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         new_hazards: scan_rep.new_hazards,
         changed_function_hazards: scan_rep.changed_function_hazards,
         pre_existing_hazards: scan_rep.pre_existing_hazards,
+        changed_hunk_hazards,
+        pre_existing_context_hazards,
         suppressed_count: scan_rep.suppressed_count,
         suppressed: scan_rep.suppressed,
         invalid_suppressions_count: scan_rep.invalid_suppressions_count,
@@ -808,14 +867,30 @@ fn pr_check_text(r: PrCheckReport, verbose: bool) -> str {
         }
     }
     out.push("baselined_count | ${r.baselined_count} (new=${r.new_hazards}, changed_function=${r.changed_function_hazards}, pre_existing=${r.pre_existing_hazards})\n")
+    out.push("hunk_scope      | new_in_hunk=${r.changed_hunk_hazards} (blocking), pre_existing_context=${r.pre_existing_context_hazards} (untouched lines)\n")
     out.push("hazards         | total=${r.total_hazards} (critical=${r.critical_hazards}, high=${r.high_hazards}, medium=${r.medium_hazards}, low=${r.low_hazards}, fail_on=${r.fail_on})\n")
     out.push("result          | ${r.status} ${format_coverage_tag(r.coverage)}\n")
 
     if r.findings.is_empty() {
         return out
     }
-    out.push("\n")
-    push_findings_text(mut out, r.findings)
+    let new_in_hunk = Vec.new<ScanFinding>()
+    let pre_ctx = Vec.new<ScanFinding>()
+    for f in r.findings {
+        if f.hunk_scope == "pre_existing_context" {
+            pre_ctx.push(f.clone())
+        } else {
+            new_in_hunk.push(f.clone())
+        }
+    }
+    if !new_in_hunk.is_empty() {
+        out.push("\n")
+        push_findings_text(mut out, new_in_hunk)
+    }
+    if !pre_ctx.is_empty() {
+        out.push("Pre-existing file context (untouched lines, non-blocking — pass --changed-lines-only to hide):\n")
+        push_findings_quiet(mut out, pre_ctx)
+    }
     out
 }
 

@@ -1,0 +1,268 @@
+namespace bsynth
+
+// `bsynth explain <RULE_ID>` & `bsynth explain --list [--json]`
+// Concise plain-English explanation, blast radius, bad/good examples, and safe suppression guidance
+// for every single bsynth hazard rule (all 36 rules).
+
+@derive(std.Json, Eq)
+pub struct RuleExplanation {
+    pub rule_id: str,
+    pub severity: str,
+    pub confidence: str,
+    pub blast_radius: str,
+    pub languages: str,
+    pub why_it_matters: str,
+    pub bad_example: str,
+    pub good_example: str,
+    pub when_safe_to_suppress: str,
+}
+
+priv fn rule_blast_radius(h: HazardKind) -> str {
+    match h {
+        .LeaseWithoutFencing | .PySqlFstringInject | .SqlMissingWhere | .TaintCmdEvalInjection | .LockOrderInversion =>
+            "CRITICAL — split-brain corruption, full-table wipe, RCE/SQLi, or deterministic deadlock",
+        .SwCacheLeak | .VueUnsafeVhtml | .TaintPathTraversal | .MultiTabIdentityRace | .NonTerminalSqlUpdate | .BicepStateHazard | .WorkflowConcurrencyRace =>
+            "HIGH — security boundary breach, cross-user data leak, or production state corruption",
+        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync | .ToctouCheckThenAct | .LockFileRace | .SqliteUnsafeTx | .VueAsyncRace | .StaleAsyncResponse | .CancelledStateCommit | .VueUnboundListener | .TsUnhandledPromise | .PyCacheWatermarkRace | .PyHttpNoTimeout | .PyUnguardedBgTask | .ResourceLeakUnreleased | .BloodPgidCleanup | .BloodPipeDeadlock | .BloodSymlinkExecEscape | .BloodNonAtomicStateWrite | .BloodLoopFsync | .BloodStaleIndexAfterDrop =>
+            "HIGH — silent data loss, race condition, hang, or resource leak under concurrency/crash",
+        .PySilentExcept | .FlakyTimerTest | .VacuousAssertion =>
+            "MEDIUM — masked errors, CI flakiness, or false-green test coverage",
+    }
+}
+
+priv fn rule_languages(h: HazardKind) -> str {
+    match h {
+        .NonAtomicStateWrite | .UnlockedRmw | .RenameWithoutFsync | .LeaseWithoutFencing | .ToctouCheckThenAct | .LockFileRace =>
+            "Python, TypeScript, JavaScript, Vue, Go, Rust, Blood, Shell",
+        .SqliteUnsafeTx => "Python, TypeScript, JavaScript, Go, Rust, Blood, SQL",
+        .WorkflowConcurrencyRace => "GitHub Actions (.github/workflows/*.yml)",
+        .BicepStateHazard => "Azure Bicep (*.bicep)",
+        .VueAsyncRace | .VueUnboundListener => "Vue (*.vue), Vue composables (*.ts/*.js)",
+        .StaleAsyncResponse | .MultiTabIdentityRace | .SwCacheLeak | .VueUnsafeVhtml | .TsUnhandledPromise =>
+            "Vue, TypeScript, JavaScript (.vue, .ts, .tsx, .js, .jsx)",
+        .CancelledStateCommit | .FlakyTimerTest | .VacuousAssertion | .TaintCmdEvalInjection | .TaintPathTraversal =>
+            "Python, TypeScript, JavaScript, Vue",
+        .NonTerminalSqlUpdate | .SqlMissingWhere => "SQL, Python, TypeScript, JavaScript, Vue, Go, Rust, Blood",
+        .PyCacheWatermarkRace | .PySilentExcept | .PyHttpNoTimeout | .PySqlFstringInject | .PyUnguardedBgTask =>
+            "Python (.py + extensionless #!/usr/bin/env python3)",
+        .ResourceLeakUnreleased | .LockOrderInversion => "Python, TypeScript, JavaScript, Go, Rust, Blood",
+        .BloodPgidCleanup | .BloodPipeDeadlock | .BloodSymlinkExecEscape | .BloodNonAtomicStateWrite | .BloodLoopFsync | .BloodStaleIndexAfterDrop =>
+            "Blood 0.0.28 (.blood)",
+    }
+}
+
+priv fn rule_examples(h: HazardKind) -> (str, str) {
+    match h {
+        .NonAtomicStateWrite => (
+            "path.write_text(json.dumps(state))  # truncates in place; crash leaves corrupt JSON",
+            "write to sibling O_NOFOLLOW .tmp -> flush() + os.fsync(fd) -> os.replace(tmp, path)",
+        ),
+        .UnlockedRmw => (
+            "data = json.loads(p.read_text()); data['n'] += 1; atomic_write(p, data)  # lost update",
+            "with locked_fd(p + '.lock'): data = read(p); data['n'] += 1; atomic_write(p, data)",
+        ),
+        .RenameWithoutFsync => (
+            "tmp.write_text(payload); os.replace(tmp, target)  # zero-byte file after power loss",
+            "f.write(payload); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(tmp, target)",
+        ),
+        .LeaseWithoutFencing => (
+            "if now - lock.stat().st_mtime > ttl: lock.unlink(); acquire()  # dual owners!",
+            "atomically replace lease with token = prev.token + 1; verify token before every write",
+        ),
+        .ToctouCheckThenAct => (
+            "if not os.path.exists(p): open(p, 'w')  # race window between exists() and open()",
+            "fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)",
+        ),
+        .LockFileRace => (
+            "fcntl.flock(fd, LOCK_EX); ...; os.unlink(lock_path)  # unlinks a new owner's inode",
+            "keep lock inode persistent under flock, or verify fstat(fd).st_ino == lstat(p).st_ino",
+        ),
+        .SqliteUnsafeTx => (
+            "conn.execute('PRAGMA journal_mode=WAL')  # missing busy_timeout and BEGIN IMMEDIATE",
+            "conn.execute('PRAGMA busy_timeout=5000'); conn.execute('BEGIN IMMEDIATE')",
+        ),
+        .WorkflowConcurrencyRace => (
+            "jobs: { deploy: { steps: [run: terraform apply] } }  # overlapping deploys collide",
+            "concurrency: { group: 'deploy-$${{ github.ref }}', cancel-in-progress: false }",
+        ),
+        .VueAsyncRace => (
+            "watch(id, async (v) => { data.value = await fetchItem(v) })  # older reply wins",
+            "watch(id, async (v, _, onCleanup) => { const ac = new AbortController(); onCleanup(() => ac.abort()); data.value = await fetchItem(v, ac.signal) })",
+        ),
+        .BicepStateHazard => (
+            "module app 'app.bicep' = { mode: 'Complete' }  # deletes resources outside template",
+            "module app 'app.bicep' = { mode: 'Incremental' }",
+        ),
+        .StaleAsyncResponse => (
+            "onMounted(async () => { items.value = await api.list() })  # unguarded stale commit",
+            "const ac = new AbortController(); onUnmounted(() => ac.abort()); onMounted(async () => { items.value = await api.list(ac.signal) })",
+        ),
+        .MultiTabIdentityRace => (
+            "localStorage.setItem('currentUser', JSON.stringify(u))  # stale tabs overwrite each other",
+            "window.addEventListener('storage', syncUser) // or BroadcastChannel + sessionVersion",
+        ),
+        .CancelledStateCommit => (
+            "const res = await fetch(url); setItems(res)  # commits even after cleanup set cancelled=true",
+            "const res = await fetch(url, { signal: ac.signal }); if (!cancelled) setItems(res)",
+        ),
+        .NonTerminalSqlUpdate => (
+            "UPDATE jobs SET status = 'completed' WHERE id = %s  # overwrites 'cancelled'/'failed'",
+            "UPDATE jobs SET status = 'completed' WHERE id = %s AND (status = 'running' OR status = 'pending')",
+        ),
+        .FlakyTimerTest => (
+            "time.sleep(0.5); assert worker_ready()  # flakes under CI load",
+            "monkeypatch.setattr(time, 'sleep', lambda _: None)  # or poll with monotonic deadline",
+        ),
+        .VacuousAssertion => (
+            "def test_ok(): assert True  # passes even if implementation is deleted",
+            "def test_ok(): assert compute(2) == 4",
+        ),
+        .BloodPgidCleanup => (
+            "let child = Process.spawn(cmd)?; if timed_out { child.kill() }  # grandchildren leak",
+            "setpgid(pid, pid); if timed_out { killpg(pgid, SIGKILL) }",
+        ),
+        .BloodPipeDeadlock => (
+            "child.wait()?; let out = read_all(child.stdout)  # deadlocks if output > 64 KiB",
+            "scope { let a = fork { read_all(stdout) }; let b = fork { read_all(stderr) } }; child.wait()?",
+        ),
+        .BloodSymlinkExecEscape => (
+            "let py = std.sys.Fs.resolve('.venv/bin/python')?  # escapes venv into /usr/bin/python3",
+            "std.sys.Fs.stat_follow_os(OsPath.from_str('.venv/bin/python'))?  # keeps venv symlink intact",
+        ),
+        .BloodNonAtomicStateWrite => (
+            "std.sys.Fs.write(state_path, bytes)?  # direct write without explicit temp+rename",
+            "std.sys.Fs.write_atomic(state_path, bytes)?  // or write sibling temp + Fs.rename",
+        ),
+        .BloodLoopFsync => (
+            "for item in items { std.sys.Fs.write_durable(p, item)? }  # O(N) disk flushes",
+            "for item in items { buf.push_str(item) }; std.sys.Fs.write_durable(p, buf)?",
+        ),
+        .BloodStaleIndexAfterDrop => (
+            "for i in 0..items.len() { if bad(items[i]) { items.remove(i) } }  # skips/OOB",
+            "items.retain { x => !bad(x) }  // or iterate in reverse",
+        ),
+        .SwCacheLeak => (
+            "caches.delete('api-auth').catch(() => {})  # user A data persists after logout",
+            "const ok = await caches.delete('api-auth'); if (!ok) logger.error('auth cache purge failed')",
+        ),
+        .VueUnboundListener => (
+            "onMounted(() => { window.addEventListener('resize', onResize) })  # leaks on unmount",
+            "onMounted(() => window.addEventListener('resize', onResize)); onUnmounted(() => window.removeEventListener('resize', onResize))",
+        ),
+        .VueUnsafeVhtml => (
+            "<div v-html=\"route.query.banner\"></div>  # arbitrary script execution (XSS)",
+            "<div v-html=\"DOMPurify.sanitize(banner)\"></div>  <!-- or {{ banner }} -->",
+        ),
+        .TsUnhandledPromise => (
+            "savePreferences(data).catch(() => {})  # silently hides failed writes/auth errors",
+            "await savePreferences(data).catch((err) => { logger.error(err); throw err })",
+        ),
+        .PyCacheWatermarkRace => (
+            "body = build_response(db); wm = get_watermark(); cache.set(k, body, version=wm)",
+            "wm = get_watermark(); body = build_response(db); cache.set(k, body, version=wm)",
+        ),
+        .PySilentExcept => (
+            "try: sync()\\nexcept Exception:\\n    pass  # swallows real failures silently",
+            "try: sync()\\nexcept TimeoutError as e:\\n    logger.warning('sync timeout: %s', e)",
+        ),
+        .PyHttpNoTimeout => (
+            "resp = requests.get(api_url)  # hangs forever if remote peer stalls",
+            "resp = requests.get(api_url, timeout=(5, 15))",
+        ),
+        .PySqlFstringInject => (
+            "cursor.execute(f\"SELECT * FROM users WHERE email = '{email}'\")  # SQL injection",
+            "cursor.execute('SELECT * FROM users WHERE email = %s', (email,))",
+        ),
+        .PyUnguardedBgTask => (
+            "asyncio.create_task(send_audit(ev))  # GC can cancel task; exceptions vanish",
+            "t = asyncio.create_task(send_audit(ev)); bg_tasks.add(t); t.add_done_callback(on_done)",
+        ),
+        .SqlMissingWhere => (
+            "DELETE FROM sessions;  -- wipes every user session in the table",
+            "DELETE FROM sessions WHERE expires_at < NOW();",
+        ),
+        .TaintCmdEvalInjection => (
+            "cmd = request.args['host']; subprocess.run(f'ping -c 1 {cmd}', shell=True)",
+            "host = validate_host(request.args['host']); subprocess.run(['ping', '-c', '1', host], shell=False)",
+        ),
+        .TaintPathTraversal => (
+            "p = os.path.join(BASE, request.args['file']); return open(p).read()",
+            "p = (BASE / os.path.basename(name)).resolve(); assert p.is_relative_to(BASE); return p.read_text()",
+        ),
+        .ResourceLeakUnreleased => (
+            "lock.acquire(); process(); lock.release()  # exception permanently deadlocks lock",
+            "with lock: process()  # or try: process() finally: lock.release()",
+        ),
+        .LockOrderInversion => (
+            "fn_a: with lock_a: with lock_b: ...  |  fn_b: with lock_b: with lock_a: ...  # ABBA deadlock",
+            "enforce one global lock order: both fn_a and fn_b acquire lock_a before lock_b",
+        ),
+    }
+}
+
+priv fn rule_suppress_guidance(h: HazardKind) -> str {
+    if h.severity() == "CRITICAL" {
+        return "NEVER suppressible — CRITICAL rules cannot be silenced with `bsynth-ok`. Fix the root cause (fencing token, parameterization, WHERE predicate, shell=False, or unified lock order)."
+    }
+    match h {
+        .PySilentExcept => "Use `contextlib.suppress(SpecificError)` or add `# intentional cleanup` / `# bsynth-ok: <reason>` (>= 8 chars) only for provably benign best-effort cleanup.",
+        .VueUnsafeVhtml => "Prefer `DOMPurify.sanitize(...)` or `{{ text }}`. Suppress with `// bsynth-ok: <reason>` only if HTML is strictly server-sanitized and trusted.",
+        .PyHttpNoTimeout => "Prefer an explicit `timeout=`. Suppress with `# bsynth-ok: <reason>` only for intentional long-poll/SSE streams with server-side heartbeat timeouts.",
+        _ => "Only suppress with `# bsynth-ok: <reason>` (or `// bsynth-ok: <reason>`, >= 8 chars, optional `expires:YYYY-MM-DD`) when an external invariant guarantees safety.",
+    }
+}
+
+pub fn build_rule_explanation(h: HazardKind) -> RuleExplanation {
+    let (bad_ex, good_ex) = rule_examples(h)
+    RuleExplanation {
+        rule_id: h.code(),
+        severity: h.severity(),
+        confidence: "HIGH",
+        blast_radius: rule_blast_radius(h),
+        languages: rule_languages(h),
+        why_it_matters: h.summary(),
+        bad_example: bad_ex,
+        good_example: good_ex,
+        when_safe_to_suppress: rule_suppress_guidance(h),
+    }
+}
+
+pub fn format_explain_text(e: RuleExplanation) -> str {
+    let out = "bsynth explain | ${e.rule_id} [${e.severity}/${e.confidence}]\n"
+    out.push("blast_radius   | ${e.blast_radius}\n")
+    out.push("languages      | ${e.languages}\n\n")
+    out.push("Why it matters:\n  ${e.why_it_matters}\n\n")
+    out.push("Bad:\n  ${e.bad_example}\n\n")
+    out.push("Good:\n  ${e.good_example}\n\n")
+    out.push("When it's safe to suppress:\n  ${e.when_safe_to_suppress}\n")
+    out
+}
+
+pub fn format_explain_json(e: RuleExplanation) -> str {
+    scan_pretty_json(std.json.encode(e))
+}
+
+pub fn format_explain_list_text() -> str {
+    let all = HazardKind.all()
+    let out = "bsynth rules (${all.len()} built-in polyglot & dataflow detectors):\n\n"
+    for h in all {
+        let code = h.code()
+        let sev = h.severity()
+        let pad = code.clone()
+        while pad.len() < 28u64 { pad.push(" ") }
+        let spad = sev.clone()
+        while spad.len() < 8u64 { spad.push(" ") }
+        out.push("  ${pad} [${spad}] ${h.summary()}\n")
+    }
+    out.push("\nRun `bsynth explain <RULE_ID>` for examples, blast radius, and suppression rules.\n")
+    out
+}
+
+pub fn format_explain_list_json() -> str {
+    let all = HazardKind.all()
+    let list = Vec.with_capacity<RuleExplanation>(all.len())
+    for h in all {
+        list.push(build_rule_explanation(h))
+    }
+    scan_pretty_json(std.json.encode(list))
+}

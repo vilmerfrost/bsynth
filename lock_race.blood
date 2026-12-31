@@ -593,7 +593,21 @@ priv fn raw_finding_confidence(rf: RawFinding) -> str {
         | .BloodSymlinkExecEscape
         | .BloodNonAtomicStateWrite
         | .BloodLoopFsync
-        | .BloodStaleIndexAfterDrop => "high",
+        | .BloodStaleIndexAfterDrop
+        | .SwCacheLeak
+        | .VueUnboundListener
+        | .VueUnsafeVhtml
+        | .TsUnhandledPromise
+        | .PyCacheWatermarkRace
+        | .PySilentExcept
+        | .PyHttpNoTimeout
+        | .PySqlFstringInject
+        | .PyUnguardedBgTask
+        | .SqlMissingWhere
+        | .TaintCmdEvalInjection
+        | .TaintPathTraversal
+        | .ResourceLeakUnreleased
+        | .LockOrderInversion => "high",
     }
 }
 
@@ -648,6 +662,20 @@ priv fn build_finding_evidence(rf: RawFinding) -> FindingEvidence {
             .BloodNonAtomicStateWrite => "direct Fs.write to persistent state/lock/index/config file without temp+rename",
             .BloodLoopFsync => "fsync-bearing write inside tight loop causes O(N) disk flushes",
             .BloodStaleIndexAfterDrop => "collection remove/swap_remove/pop invalidates forward loop index or cached index",
+            .SwCacheLeak => "silently discarded or un-awaited CacheStorage deletion risks cross-user data leakage after logout",
+            .VueUnboundListener => "uncleaned DOM event listener, setInterval, or observer leaks across Vue component unmount",
+            .VueUnsafeVhtml => "dynamic unsanitized HTML rendered via v-html/innerHTML enables DOM XSS",
+            .TsUnhandledPromise => "empty .catch(() => {}) or floating async call hides rejected promise failures",
+            .PyCacheWatermarkRace => "cache invalidation watermark read after payload build poisons cache under newer watermark",
+            .PySilentExcept => "broad except:/except Exception: pass silently hides runtime failures",
+            .PyHttpNoTimeout => "blocking HTTP client call without timeout= can hang workers indefinitely",
+            .PySqlFstringInject => "unparameterized SQL string interpolation enables SQL injection",
+            .PyUnguardedBgTask => "fire-and-forget asyncio.create_task/executor.submit drops reference and hides exceptions",
+            .SqlMissingWhere => "DELETE FROM without WHERE clause wipes every row in the target table",
+            .TaintCmdEvalInjection => "untrusted input flows into command execution or eval/exec sink",
+            .TaintPathTraversal => "untrusted input flows into filesystem path without basename or root boundary check",
+            .ResourceLeakUnreleased => "manual lock acquire without try/finally, defer, or context manager leaks lock on error",
+            .LockOrderInversion => "inverted AB/BA lock acquisition order across functions causes deterministic deadlock",
         }
     }
     let parts = Vec.new<str>()

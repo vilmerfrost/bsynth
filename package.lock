@@ -4,8 +4,8 @@ Lock {
       name: "bsafe"
       url: "https://github.com/vilmerfrost/bsafe.git"
       version: "0.4.0"
-      commit: "5909e486fe6172e4fce9e4db148a1c7afb95220c"
-      hash: "blake3:f57363d691ae0ca1df7b59bd1100419fa2ec0463ef15cafc710ad6960cc08ef4"
+      commit: "df3439f4e2df300a52127431c8dc911e9fe08a5b"
+      hash: "blake3:29b768d59075e022bc767be759de20a939e2e1bc12590c41c25cc0e45f527f96"
       caps: [.Fs]
     }
     LockedDep {
