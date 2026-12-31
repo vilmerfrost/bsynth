@@ -433,6 +433,8 @@ priv fn analyze_resource_leak_unreleased(
 // ============================================================================
 
 priv struct LockOrderEdge {
+    first_key: str,
+    second_key: str,
     first_lock: str,
     second_lock: str,
     fn_name: str,
@@ -517,29 +519,148 @@ priv fn lc_is_py_lock_ctor_expr(raw: str, aliases: Vec<str>) -> bool {
     lc_is_py_lock_ctor_name(last) || aliases.contains(last)
 }
 
-priv fn lc_extract_py_lhs_target(raw: str) -> str {
+priv struct ClassLockSpan {
+    start_line: u64,
+    end_line: u64,
+    attr_locks: Vec<str>,
+}
+
+priv struct PyLockScopes {
+    aliases: Vec<str>,
+    module_locks: Vec<str>,
+    class_spans: Vec<ClassLockSpan>,
+}
+
+priv struct PyBlockLockEnv {
+    active_vars: Vec<str>,
+    local_vars: Vec<str>,
+    shadowed_vars: Vec<str>,
+    active_attrs: Vec<str>,
+    shadowed_attrs: Vec<str>,
+    class_id: i64,
+    fn_header_line: u64,
+}
+
+priv struct LockRef {
+    key: str,
+    display: str,
+}
+
+priv fn lc_vec_push_unique(mut xs: Vec<str>, item: str) {
+    if !item.is_empty() && !xs.contains(item) {
+        xs.push(item.clone())
+    }
+}
+
+priv fn lc_vec_without(xs: Vec<str>, item: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in xs {
+        if x != item { out.push(x.clone()) }
+    }
+    out
+}
+
+priv fn lc_is_valid_lock_ident_path(t: str) -> bool {
+    if t.is_empty() || t.len() > 48u64 { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !is_ident_byte(b) && b != 46u8 { return false }
+    }
+    true
+}
+
+priv fn lc_extract_py_lhs_kind_and_name(raw: str) -> (bool, str) {
     let t = lc_strip_matching_outer_parens(raw)
     if lc_top_level_colon_pos(t) is .Some(cp) {
         t = t[0..cp].trim()
     }
-    while t.starts_with("self.") { t = t[5..t.len()].trim() }
-    while t.starts_with("cls.") { t = t[4..t.len()].trim() }
-    if t.is_empty() || t.len() > 48u64 { return "" }
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if !is_ident_byte(b) && b != 46u8 { return "" }
+    if t.starts_with("self.") {
+        let attr = t[5..t.len()].trim()
+        if lc_is_valid_lock_ident_path(attr) { return (true, attr) }
+        return (false, "")
     }
-    t
+    if t.starts_with("cls.") {
+        let attr = t[4..t.len()].trim()
+        if lc_is_valid_lock_ident_path(attr) { return (true, attr) }
+        return (false, "")
+    }
+    if lc_is_valid_lock_ident_path(t) && !t.contains(".") {
+        return (false, t)
+    }
+    (false, "")
 }
 
-priv fn lc_collect_py_lock_defs(raw_text: str) -> Vec<str> {
-    let known = Vec.new<str>()
+priv fn lc_is_py_lock_type_annotation(ptype: str, aliases: Vec<str>) -> bool {
+    let n = ptype.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_ident_byte(ptype.byte(i)) {
+            let start = i
+            while i < n && (is_ident_byte(ptype.byte(i)) || ptype.byte(i) == 46u8) {
+                i += 1u64
+            }
+            let tok = ptype[start..i].clone()
+            if aliases.contains(tok) { return true }
+            let parts = tok.split(".")
+            let last = parts[parts.len() - 1u64]
+            if lc_is_py_lock_ctor_name(last) || aliases.contains(last) {
+                return true
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn lc_rhs_is_active_lock_ref(raw: str, env: PyBlockLockEnv) -> bool {
+    let t = lc_strip_matching_outer_parens(raw)
+    if t.starts_with("self.") {
+        let attr = t[5..t.len()].trim()
+        return !attr.is_empty() && env.active_attrs.contains(attr) && !env.shadowed_attrs.contains(attr)
+    }
+    if t.starts_with("cls.") {
+        let attr = t[4..t.len()].trim()
+        return !attr.is_empty() && env.active_attrs.contains(attr) && !env.shadowed_attrs.contains(attr)
+    }
+    !t.is_empty() && env.active_vars.contains(t) && !env.shadowed_vars.contains(t)
+}
+
+priv fn lc_rhs_is_lock_like_expr(raw: str) -> bool {
+    let low = to_ascii_lower(raw)
+    if has_any_marker(low, ["nullcontext", "unlock", "clock", "block"]) {
+        return false
+    }
+    has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"])
+}
+
+priv fn lc_collect_py_lock_scopes(raw_text: str) -> PyLockScopes {
     let aliases = Vec.new<str>()
+    let module_locks = Vec.new<str>()
+    let class_spans = Vec.new<ClassLockSpan>()
+    let class_stack = Vec.new<(u64, u64)>()
+    let in_def_indent: Option<u64> = .None
+    let py_paren_depth: i64 = 0i64
     let py_triple: u8 = 0u8
+    let line_no: u64 = 0u64
+
     for raw_ln in raw_text.lines() {
+        line_no += 1u64
         let code_no_doc = python_code_line(raw_ln, mut py_triple)
         let stripped = strip_string_literals(strip_line_comment(code_no_doc, .Python)).trim()
         if stripped.is_empty() { continue }
+        let ind = indent_width(raw_ln)
+
+        if py_paren_depth <= 0i64 && !stripped.starts_with("@") {
+            if in_def_indent is .Some(di) {
+                if ind <= di { in_def_indent = .None }
+            }
+            while !class_stack.is_empty() && ind <= class_stack[class_stack.len() - 1u64].0 {
+                let top_idx = class_stack[class_stack.len() - 1u64].1
+                class_spans[top_idx].end_line = line_no - 1u64
+                class_stack.truncate(class_stack.len() - 1u64)
+            }
+        }
 
         // Track `from threading import Lock as L` aliases.
         if stripped.starts_with("from ") && stripped.contains(" import ") {
@@ -556,74 +677,282 @@ priv fn lc_collect_py_lock_defs(raw_text: str) -> Vec<str> {
                     }
                 }
             }
+            py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
+            if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
             continue
         }
 
-        // Handle simple, typed, tuple-unpacked, and chained assignments:
-        //   `a = Lock()`, `a, b = Lock(), Lock()`, `self.a, self.b = threading.Lock(), threading.RLock()`
+        if py_paren_depth <= 0i64 && stripped.starts_with("class ") {
+            let span_idx = class_spans.len()
+            class_spans.push(ClassLockSpan {
+                start_line: line_no,
+                end_line: 999999999u64,
+                attr_locks: Vec.new<str>(),
+            })
+            class_stack.push((ind, span_idx))
+            py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
+            if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
+            continue
+        }
+
+        if py_paren_depth <= 0i64 && (stripped.starts_with("def ") || stripped.starts_with("async def ")) {
+            if in_def_indent.is_none() {
+                in_def_indent = .Some(ind)
+            }
+            py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
+            if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
+            continue
+        }
+
+        // Track module-level (`in_def_indent.is_none() && class_stack.is_empty()`) and
+        // class-attribute (`self.x = Lock()`, `cls.x = Lock()`, class-body `x = Lock()`) definitions.
         let lhs_groups = Vec.new<str>()
         let rest = stripped.clone()
         while lc_find_top_level_assign_eq(rest) is .Some(eq) {
             lhs_groups.push(rest[0..eq].trim())
             rest = rest[(eq + 1u64)..rest.len()].trim()
         }
-        if lhs_groups.is_empty() || rest.is_empty() { continue }
+        if !lhs_groups.is_empty() && !rest.is_empty() {
+            let rhs_inner = lc_strip_outer_grouping(rest)
+            let rhs_parts = lc_split_top_level_commas(rhs_inner)
+            let is_lock_comp = rhs_parts.len() == 1u64
+                && find_substr(rhs_parts[0], " for ") is .Some(fp)
+                && lc_is_py_lock_ctor_expr(rhs_parts[0][0..fp].trim(), aliases)
+            let single_is_lock = is_lock_comp
+                || (rhs_parts.len() == 1u64 && lc_is_py_lock_ctor_expr(rhs_parts[0], aliases))
 
-        let rhs_inner = lc_strip_outer_grouping(rest)
-        let rhs_parts = lc_split_top_level_commas(rhs_inner)
-
-        // Generator/list comprehension: `a, b = (Lock() for _ in range(2))`
-        let is_lock_comp = rhs_parts.len() == 1u64
-            && find_substr(rhs_parts[0], " for ") is .Some(fp)
-            && lc_is_py_lock_ctor_expr(rhs_parts[0][0..fp].trim(), aliases)
-
-        for lhs in lhs_groups {
-            let lhs_parts = lc_split_top_level_commas(lc_strip_outer_grouping(lhs))
-            if lhs_parts.is_empty() { continue }
-            if is_lock_comp || (rhs_parts.len() == 1u64 && lc_is_py_lock_ctor_expr(rhs_parts[0], aliases)) {
-                for lp in lhs_parts {
-                    let nm = lc_extract_py_lhs_target(lp)
-                    if !nm.is_empty() && !known.contains(nm) {
-                        known.push(nm)
-                    }
-                }
-            } else if lhs_parts.len() == rhs_parts.len() {
+            for lhs in lhs_groups {
+                let lhs_parts = lc_split_top_level_commas(lc_strip_outer_grouping(lhs))
+                if lhs_parts.is_empty() { continue }
                 for idx in 0..lhs_parts.len() {
-                    if lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases) {
-                        let nm = lc_extract_py_lhs_target(lhs_parts[idx])
-                        if !nm.is_empty() && !known.contains(nm) {
-                            known.push(nm)
+                    let is_lock_val = if single_is_lock {
+                        true
+                    } else if lhs_parts.len() == rhs_parts.len() {
+                        lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases)
+                    } else {
+                        false
+                    }
+                    let (is_attr, nm) = lc_extract_py_lhs_kind_and_name(lhs_parts[idx])
+                    if nm.is_empty() { continue }
+                    if is_attr {
+                        if is_lock_val && !class_stack.is_empty() {
+                            let top_idx = class_stack[class_stack.len() - 1u64].1
+                            if !class_spans[top_idx].attr_locks.contains(nm) {
+                                class_spans[top_idx].attr_locks.push(nm)
+                            }
+                        }
+                    } else if in_def_indent.is_none() && class_stack.is_empty() {
+                        if is_lock_val {
+                            lc_vec_push_unique(mut module_locks, nm)
+                        } else {
+                            module_locks = lc_vec_without(module_locks, nm)
+                        }
+                    } else if in_def_indent.is_none() && !class_stack.is_empty() {
+                        let top_idx = class_stack[class_stack.len() - 1u64].1
+                        if is_lock_val {
+                            if !class_spans[top_idx].attr_locks.contains(nm) {
+                                class_spans[top_idx].attr_locks.push(nm)
+                            }
+                        } else {
+                            class_spans[top_idx].attr_locks = lc_vec_without(class_spans[top_idx].attr_locks.clone(), nm)
                         }
                     }
                 }
             }
         }
+
+        py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
+        if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
     }
-    known
+
+    PyLockScopes { aliases, module_locks, class_spans }
 }
 
-priv fn lc_normalize_lock_name(raw: str, known_locks: Vec<str>) -> str {
+priv fn lc_find_class_for_line(class_spans: Vec<ClassLockSpan>, line_no: u64) -> (i64, Vec<str>) {
+    let best_id: i64 = -1i64
+    let best_attrs = Vec.new<str>()
+    for idx in 0..class_spans.len() {
+        let sp = class_spans[idx]
+        if line_no >= sp.start_line && line_no <= sp.end_line {
+            // Innermost class wins if nested
+            best_id = idx.to_i64()
+            best_attrs = sp.attr_locks.clone()
+        }
+    }
+    (best_id, best_attrs)
+}
+
+priv fn lc_extract_py_def_params(blk: FnBlock) -> (Vec<(str, str)>, u64) {
+    let params = Vec.new<(str, str)>()
+    if blk.lines.is_empty() { return (params, 0u64) }
+    let hdr0 = strip_string_literals(blk.lines[0].code).trim()
+    if !(hdr0.starts_with("def ") || hdr0.starts_with("async def ")) {
+        return (params, 0u64)
+    }
+    let joined = hdr0.clone()
+    let end_idx: u64 = 0u64
+    let depth = count_parens_outside_strings(hdr0)
+    let k: u64 = 1u64
+    while depth > 0i64 && k < blk.lines.len() && k <= 16u64 {
+        let part = strip_string_literals(blk.lines[k].code).trim()
+        if !part.is_empty() {
+            joined.push(" ")
+            joined.push(part)
+        }
+        depth = depth + count_parens_outside_strings(part)
+        end_idx = k
+        k += 1u64
+    }
+    let .Some(lp) = find_substr(joined, "(") else { return (params, end_idx + 1u64) }
+    let pdepth: i64 = 0i64
+    let rp: u64 = lp
+    for i in lp..joined.len() {
+        let b = joined.byte(i)
+        if b == 40u8 { pdepth += 1i64 }
+        else if b == 41u8 {
+            pdepth -= 1i64
+            if pdepth == 0i64 {
+                rp = i
+                break
+            }
+        }
+    }
+    if rp <= lp + 1u64 { return (params, end_idx + 1u64) }
+    let inner = joined[(lp + 1u64)..rp].trim()
+    for raw_param in lc_split_top_level_commas(inner) {
+        let p = raw_param.trim()
+        while p.starts_with("*") { p = p[1..p.len()].trim() }
+        if p.is_empty() || p == "/" || p == "*" { continue }
+        if lc_find_top_level_assign_eq(p) is .Some(eq) {
+            p = p[0..eq].trim()
+        }
+        let pname = p.clone()
+        let ptype = ""
+        if lc_top_level_colon_pos(p) is .Some(cp) {
+            pname = p[0..cp].trim()
+            ptype = p[(cp + 1u64)..p.len()].trim()
+        }
+        if pname == "self" || pname == "cls" || !lc_is_valid_lock_ident_path(pname) || pname.contains(".") {
+            continue
+        }
+        params.push((pname, ptype))
+    }
+    (params, end_idx + 1u64)
+}
+
+priv fn lc_apply_py_local_assign(
+    stripped: str,
+    aliases: Vec<str>,
+    mut env: PyBlockLockEnv,
+) {
+    let lhs_groups = Vec.new<str>()
+    let rest = stripped.clone()
+    while lc_find_top_level_assign_eq(rest) is .Some(eq) {
+        lhs_groups.push(rest[0..eq].trim())
+        rest = rest[(eq + 1u64)..rest.len()].trim()
+    }
+    if lhs_groups.is_empty() || rest.is_empty() { return }
+
+    let rhs_inner = lc_strip_outer_grouping(rest)
+    let rhs_parts = lc_split_top_level_commas(rhs_inner)
+    let is_lock_comp = rhs_parts.len() == 1u64
+        && find_substr(rhs_parts[0], " for ") is .Some(fp)
+        && lc_is_py_lock_ctor_expr(rhs_parts[0][0..fp].trim(), aliases)
+    let single_is_lock = is_lock_comp
+        || (rhs_parts.len() == 1u64
+            && (lc_is_py_lock_ctor_expr(rhs_parts[0], aliases)
+                || lc_rhs_is_active_lock_ref(rhs_parts[0], env)))
+    let single_is_lock_like = rhs_parts.len() == 1u64 && lc_rhs_is_lock_like_expr(rhs_parts[0])
+
+    for lhs in lhs_groups {
+        let lhs_parts = lc_split_top_level_commas(lc_strip_outer_grouping(lhs))
+        if lhs_parts.is_empty() { continue }
+        for idx in 0..lhs_parts.len() {
+            let (is_attr, nm) = lc_extract_py_lhs_kind_and_name(lhs_parts[idx])
+            if nm.is_empty() { continue }
+            let is_lock_val = if single_is_lock {
+                true
+            } else if lhs_parts.len() == rhs_parts.len() {
+                lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases)
+                    || lc_rhs_is_active_lock_ref(rhs_parts[idx], env)
+            } else {
+                false
+            }
+            let is_lock_like = if single_is_lock_like {
+                true
+            } else if lhs_parts.len() == rhs_parts.len() {
+                lc_rhs_is_lock_like_expr(rhs_parts[idx])
+            } else {
+                false
+            }
+            if is_attr {
+                if is_lock_val {
+                    lc_vec_push_unique(mut env.active_attrs, nm)
+                    env.shadowed_attrs = lc_vec_without(env.shadowed_attrs, nm)
+                } else if !is_lock_like {
+                    env.active_attrs = lc_vec_without(env.active_attrs, nm)
+                    lc_vec_push_unique(mut env.shadowed_attrs, nm)
+                }
+            } else {
+                if is_lock_val {
+                    let is_ctor = is_lock_comp
+                        || (rhs_parts.len() == 1u64 && lc_is_py_lock_ctor_expr(rhs_parts[0], aliases))
+                        || (lhs_parts.len() == rhs_parts.len() && lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases))
+                    lc_vec_push_unique(mut env.active_vars, nm)
+                    env.shadowed_vars = lc_vec_without(env.shadowed_vars, nm)
+                    if is_ctor {
+                        lc_vec_push_unique(mut env.local_vars, nm)
+                    }
+                } else if !is_lock_like {
+                    env.active_vars = lc_vec_without(env.active_vars, nm)
+                    env.local_vars = lc_vec_without(env.local_vars, nm)
+                    lc_vec_push_unique(mut env.shadowed_vars, nm)
+                }
+            }
+        }
+    }
+}
+
+priv fn lc_normalize_lock_ref(raw: str, lang: SourceLang, env: PyBlockLockEnv) -> LockRef {
     let t = raw.trim()
+    while t.starts_with("&") { t = t[1..t.len()].trim() }
+    if t.ends_with(":") { t = t[0..(t.len() - 1u64)].trim() }
+    if t.ends_with(")") && t.contains("(") { return LockRef { key: "", display: "" } }
+
+    if lang == .Python {
+        if t.starts_with("self.") || t.starts_with("cls.") {
+            let attr = if t.starts_with("self.") { t[5..t.len()].trim() } else { t[4..t.len()].trim() }
+            if !lc_is_valid_lock_ident_path(attr) { return LockRef { key: "", display: "" } }
+            if env.shadowed_attrs.contains(attr) { return LockRef { key: "", display: "" } }
+            let low = to_ascii_lower(attr)
+            let is_known = env.active_attrs.contains(attr)
+                || has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"])
+            if !is_known { return LockRef { key: "", display: "" } }
+            let k = if env.class_id >= 0i64 { "class#${env.class_id}.${attr}" } else { "self.${attr}" }
+            return LockRef { key: k, display: "self.${attr}" }
+        }
+        if !lc_is_valid_lock_ident_path(t) { return LockRef { key: "", display: "" } }
+        if env.shadowed_vars.contains(t) { return LockRef { key: "", display: "" } }
+        if env.active_vars.contains(t) {
+            let k = if env.local_vars.contains(t) { "local#${env.fn_header_line}.${t}" } else { t.clone() }
+            return LockRef { key: k, display: t }
+        }
+        let low = to_ascii_lower(t)
+        if !has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"]) {
+            return LockRef { key: "", display: "" }
+        }
+        return LockRef { key: t.clone(), display: t }
+    }
+
     while t.starts_with("self.") { t = t[5..t.len()].trim() }
     while t.starts_with("this.") { t = t[5..t.len()].trim() }
     while t.starts_with("cls.") { t = t[4..t.len()].trim() }
-    while t.starts_with("&") { t = t[1..t.len()].trim() }
-    if t.ends_with(":") { t = t[0..(t.len() - 1u64)].trim() }
-    if t.ends_with(")") && t.contains("(") { return "" }
-    // Ensure plain lock identifier / field path (no arbitrary expressions)
-    if t.is_empty() || t.len() > 48u64 { return "" }
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if !is_ident_byte(b) && b != 46u8 { return "" }
-    }
-    if known_locks.contains(t) {
-        return t
-    }
+    if !lc_is_valid_lock_ident_path(t) { return LockRef { key: "", display: "" } }
     let low = to_ascii_lower(t)
     if !has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"]) {
-        return ""
+        return LockRef { key: "", display: "" }
     }
-    t
+    LockRef { key: t.clone(), display: t }
 }
 
 priv fn lc_strip_matching_outer_parens(raw: str) -> str {
@@ -694,7 +1023,7 @@ priv fn lc_strip_trailing_backslash(s: str) -> (str, bool) {
     (t, false)
 }
 
-priv fn lc_scan_lock_methods_in_order(s: str, methods: Vec<str>, known_locks: Vec<str>, mut out: Vec<str>) {
+priv fn lc_scan_lock_methods_in_order(s: str, methods: Vec<str>, lang: SourceLang, env: PyBlockLockEnv, mut out: Vec<LockRef>) {
     let i: u64 = 0u64
     let n = s.len()
     while i < n {
@@ -706,8 +1035,8 @@ priv fn lc_scan_lock_methods_in_order(s: str, methods: Vec<str>, known_locks: Ve
             }
         }
         if matched_len > 0u64 {
-            let nm = lc_normalize_lock_name(extract_receiver_before(s, i), known_locks)
-            if !nm.is_empty() { out.push(nm) }
+            let lref = lc_normalize_lock_ref(extract_receiver_before(s, i), lang, env)
+            if !lref.key.is_empty() { out.push(lref) }
             i += matched_len
         } else {
             i += 1u64
@@ -715,8 +1044,8 @@ priv fn lc_scan_lock_methods_in_order(s: str, methods: Vec<str>, known_locks: Ve
     }
 }
 
-priv fn lc_extract_locks_on_line(stripped: str, lang: SourceLang, known_locks: Vec<str>) -> Vec<str> {
-    let locks = Vec.new<str>()
+priv fn lc_extract_locks_on_line(stripped: str, lang: SourceLang, mut env: PyBlockLockEnv) -> Vec<LockRef> {
+    let locks = Vec.new<LockRef>()
     let trimmed = stripped.trim()
     if lang == .Python {
         // `with lock_a, lock_b:`, `with (lock_a, lock_b):`, `with lock_a, \\\n lock_b:`, `async with ...`
@@ -734,33 +1063,51 @@ priv fn lc_extract_locks_on_line(stripped: str, lang: SourceLang, known_locks: V
         if !rest.is_empty() {
             let header = lc_strip_matching_outer_parens(lc_extract_py_with_header(rest))
             for item in lc_split_top_level_commas(header) {
-                let clean = lc_strip_matching_outer_parens(item.split(" as ")[0].trim())
-                let nm = lc_normalize_lock_name(clean, known_locks)
-                if !nm.is_empty() { locks.push(nm) }
+                let parts = item.split(" as ")
+                let clean = lc_strip_matching_outer_parens(parts[0].trim())
+                let lref = lc_normalize_lock_ref(clean, lang, env)
+                if !lref.key.is_empty() {
+                    locks.push(lref)
+                } else if parts.len() == 2u64 {
+                    // `with nullcontext() as a:` locally binds `a` to a non-lock.
+                    let (is_attr, nm) = lc_extract_py_lhs_kind_and_name(parts[1].trim())
+                    if !nm.is_empty() && !lc_rhs_is_lock_like_expr(clean) {
+                        if is_attr {
+                            env.active_attrs = lc_vec_without(env.active_attrs, nm)
+                            lc_vec_push_unique(mut env.shadowed_attrs, nm)
+                        } else {
+                            env.active_vars = lc_vec_without(env.active_vars, nm)
+                            env.local_vars = lc_vec_without(env.local_vars, nm)
+                            lc_vec_push_unique(mut env.shadowed_vars, nm)
+                        }
+                    }
+                }
             }
             return locks
         }
-        lc_scan_lock_methods_in_order(trimmed, [".acquire("], known_locks, mut locks)
+        lc_scan_lock_methods_in_order(trimmed, [".acquire("], lang, env, mut locks)
         return locks
     }
     if lang == .JsTs || lang == .Vue {
-        lc_scan_lock_methods_in_order(trimmed, [".acquire(", ".lock("], known_locks, mut locks)
+        lc_scan_lock_methods_in_order(trimmed, [".acquire(", ".lock("], lang, env, mut locks)
         return locks
     }
     if lang == .Go {
-        lc_scan_lock_methods_in_order(trimmed, [".Lock()", ".RLock()"], known_locks, mut locks)
+        lc_scan_lock_methods_in_order(trimmed, [".Lock()", ".RLock()"], lang, env, mut locks)
         return locks
     }
     if lang == .Rust || lang == .Blood {
-        lc_scan_lock_methods_in_order(trimmed, [".lock()", ".lock(", ".write()", ".read()"], known_locks, mut locks)
+        lc_scan_lock_methods_in_order(trimmed, [".lock()", ".lock(", ".write()", ".read()"], lang, env, mut locks)
         return locks
     }
     locks
 }
 
-priv fn lc_extract_unlocks_on_line(stripped: str, known_locks: Vec<str>) -> Vec<str> {
+priv fn lc_extract_unlocks_on_line(stripped: str, lang: SourceLang, env: PyBlockLockEnv) -> Vec<str> {
+    let refs = Vec.new<LockRef>()
+    lc_scan_lock_methods_in_order(stripped, [".release(", ".unlock(", ".Unlock()", ".RUnlock()"], lang, env, mut refs)
     let out = Vec.new<str>()
-    lc_scan_lock_methods_in_order(stripped, [".release(", ".unlock(", ".Unlock()", ".RUnlock()"], known_locks, mut out)
+    for r in refs { out.push(r.key.clone()) }
     out
 }
 
@@ -768,18 +1115,48 @@ priv fn analyze_lock_order_inversion(
     rel_file: str,
     lang: SourceLang,
     blocks: Vec<FnBlock>,
-    known_locks: Vec<str>,
+    scopes: PyLockScopes,
     mut out: Vec<RawFinding>,
 ) {
     let edges = Vec.new<LockOrderEdge>()
 
     for blk in blocks {
         if blk.lines.len() < 2u64 { continue }
-        // Stack of currently held locks: `(lock_name, line_no, indent_or_depth)`
-        let held = Vec.new<(str, u64, u64)>()
+
+        let (class_id, class_attrs) = if lang == .Python {
+            lc_find_class_for_line(scopes.class_spans, blk.header_line)
+        } else {
+            (-1i64, Vec.new<str>())
+        }
+        let env = PyBlockLockEnv {
+            active_vars: if lang == .Python { scopes.module_locks.clone() } else { Vec.new<str>() },
+            local_vars: Vec.new<str>(),
+            shadowed_vars: Vec.new<str>(),
+            active_attrs: class_attrs,
+            shadowed_attrs: Vec.new<str>(),
+            class_id,
+            fn_header_line: blk.header_line,
+        }
+
+        let start_li: u64 = 1u64
+        if lang == .Python {
+            let (params, body_start) = lc_extract_py_def_params(blk)
+            start_li = body_start
+            for (pname, ptype) in params {
+                if !ptype.is_empty() && lc_is_py_lock_type_annotation(ptype, scopes.aliases) {
+                    lc_vec_push_unique(mut env.active_vars, pname)
+                } else {
+                    // Function parameter without lock type evidence shadows any module-level lock of the same name.
+                    env.active_vars = lc_vec_without(env.active_vars, pname)
+                }
+            }
+        }
+
+        // Stack of currently held locks: `(lock_key, lock_display, line_no, indent_or_depth)`
+        let held = Vec.new<(str, str, u64, u64)>()
         let brace_depth: u64 = 0u64
 
-        let li: u64 = 1u64
+        let li = start_li
         while li < blk.lines.len() {
             let ln = blk.lines[li]
             let stripped = if lang == .JsTs || lang == .Vue { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
@@ -787,7 +1164,7 @@ priv fn analyze_lock_order_inversion(
 
             // Pop `with` locks in Python when indentation drops back to or below the `with` header
             if lang == .Python {
-                while !held.is_empty() && held[held.len() - 1u64].2 >= ln.indent && held[held.len() - 1u64].2 < 999999u64 {
+                while !held.is_empty() && held[held.len() - 1u64].3 >= ln.indent && held[held.len() - 1u64].3 < 999999u64 {
                     held.truncate(held.len() - 1u64)
                 }
             }
@@ -815,13 +1192,15 @@ priv fn analyze_lock_order_inversion(
                         k += 1u64
                     }
                 }
-                let found_locks = lc_extract_locks_on_line(effective, lang, known_locks)
-                for lnm in found_locks {
-                    for (outer_lock, outer_line, _) in held {
-                        if outer_lock != lnm {
+                let found_locks = lc_extract_locks_on_line(effective, lang, mut env)
+                for lref in found_locks {
+                    for (outer_key, outer_disp, outer_line, _) in held {
+                        if outer_key != lref.key {
                             edges.push(LockOrderEdge {
-                                first_lock: outer_lock.clone(),
-                                second_lock: lnm.clone(),
+                                first_key: outer_key.clone(),
+                                second_key: lref.key.clone(),
+                                first_lock: outer_disp.clone(),
+                                second_lock: lref.display.clone(),
                                 fn_name: blk.name.clone(),
                                 first_line: outer_line,
                                 second_line: ln.line_no,
@@ -829,29 +1208,34 @@ priv fn analyze_lock_order_inversion(
                             })
                         }
                     }
-                    held.push((lnm.clone(), ln.line_no, ln.indent))
+                    held.push((lref.key.clone(), lref.display.clone(), ln.line_no, ln.indent))
                 }
             } else {
-                // Process each semicolon-separated segment in order so multi-acquire & unlock lines work accurately
+                // Process each semicolon-separated segment in order so multi-acquire, unlock, and local rebinding work accurately
                 for seg in lc_split_top_level_semis(stripped) {
                     let seg_trim = seg.trim()
+                    if lang == .Python {
+                        lc_apply_py_local_assign(seg_trim, scopes.aliases, mut env)
+                    }
                     if !(lang == .Go && seg_trim.starts_with("defer ")) {
-                        let unlocks = lc_extract_unlocks_on_line(seg_trim, known_locks)
+                        let unlocks = lc_extract_unlocks_on_line(seg_trim, lang, env)
                         if !unlocks.is_empty() {
-                            let kept = Vec.new<(str, u64, u64)>()
+                            let kept = Vec.new<(str, str, u64, u64)>()
                             for h in held {
                                 if !unlocks.contains(h.0) { kept.push(h.clone()) }
                             }
                             held = kept
                         }
                     }
-                    let found_locks = lc_extract_locks_on_line(seg_trim, lang, known_locks)
-                    for lnm in found_locks {
-                        for (outer_lock, outer_line, _) in held {
-                            if outer_lock != lnm {
+                    let found_locks = lc_extract_locks_on_line(seg_trim, lang, mut env)
+                    for lref in found_locks {
+                        for (outer_key, outer_disp, outer_line, _) in held {
+                            if outer_key != lref.key {
                                 edges.push(LockOrderEdge {
-                                    first_lock: outer_lock.clone(),
-                                    second_lock: lnm.clone(),
+                                    first_key: outer_key.clone(),
+                                    second_key: lref.key.clone(),
+                                    first_lock: outer_disp.clone(),
+                                    second_lock: lref.display.clone(),
                                     fn_name: blk.name.clone(),
                                     first_line: outer_line,
                                     second_line: ln.line_no,
@@ -859,7 +1243,7 @@ priv fn analyze_lock_order_inversion(
                                 })
                             }
                         }
-                        held.push((lnm.clone(), ln.line_no, 999999u64))
+                        held.push((lref.key.clone(), lref.display.clone(), ln.line_no, 999999u64))
                     }
                 }
             }
@@ -877,11 +1261,11 @@ priv fn analyze_lock_order_inversion(
         let e1 = edges[i]
         for j in (i + 1u64)..edges.len() {
             let e2 = edges[j]
-            if e1.first_lock == e2.second_lock && e1.second_lock == e2.first_lock {
-                let pair_key = if e1.first_lock < e1.second_lock {
-                    "${e1.first_lock}|${e1.second_lock}"
+            if e1.first_key == e2.second_key && e1.second_key == e2.first_key {
+                let pair_key = if e1.first_key < e1.second_key {
+                    "${e1.first_key}|${e1.second_key}"
                 } else {
-                    "${e1.second_lock}|${e1.first_lock}"
+                    "${e1.second_key}|${e1.first_key}"
                 }
                 if reported_pairs.contains(pair_key) { continue }
                 reported_pairs.push(pair_key)
@@ -927,7 +1311,11 @@ priv fn analyze_lifecycle_and_locks(
     mut out: Vec<RawFinding>,
 ) {
     if !lifecycle_might_have_hazard(raw_text, lang) { return }
-    let known_locks = if lang == .Python { lc_collect_py_lock_defs(raw_text) } else { Vec.new<str>() }
+    let scopes = if lang == .Python {
+        lc_collect_py_lock_scopes(raw_text)
+    } else {
+        PyLockScopes { aliases: Vec.new<str>(), module_locks: Vec.new<str>(), class_spans: Vec.new<ClassLockSpan>() }
+    }
     analyze_resource_leak_unreleased(rel_file, lang, blocks, mut out)
-    analyze_lock_order_inversion(rel_file, lang, blocks, known_locks, mut out)
+    analyze_lock_order_inversion(rel_file, lang, blocks, scopes, mut out)
 }

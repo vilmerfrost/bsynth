@@ -3446,6 +3446,252 @@ priv fn lease_context_once(mut memo: Option<bool>, lines: Vec<SourceLine>, fn_lo
     answer
 }
 
+@derive(Copy)
+priv struct RmwLockFrame {
+    id: u64,
+    kind: u8,   // 1 = Python `with`, 2 = Python explicit acquire/flock, 3 = brace block lock, 4 = brace explicit acquire
+    bound: u64, // Python indent or brace depth
+}
+
+priv fn is_py_with_lock_item(raw_item: str, lock_helpers: Vec<str>, self_name: str) -> bool {
+    let clean = raw_item.split(" as ")[0].trim()
+    if clean.is_empty() { return false }
+    if !lock_helpers.is_empty() && calls_any_helper(clean, lock_helpers, self_name) {
+        return true
+    }
+    let low = to_ascii_lower(clean)
+    if low.contains("o_excl") || low.contains("create_new(true)") {
+        return true
+    }
+    // `open(...)` / `Path(...).open(...)` does NOT acquire a lock unless `O_EXCL` is present.
+    if find_substr(clean, "(") is .Some(lp) {
+        let callee = to_ascii_lower(clean[0..lp].trim())
+        if callee == "open" || callee.ends_with(".open") || callee == "nullcontext" || callee.ends_with(".nullcontext") {
+            return false
+        }
+        if has_any_marker(callee, ["clock", "block", "unlock"]) {
+            return false
+        }
+        return has_any_marker(callee, [
+            "lock", "mutex", "mu", "rwlock", "latch", "sem", "portalocker", "advisory_lock", "flock", "lockf",
+        ])
+    }
+    if has_any_marker(low, ["clock", "block", "unlock", "nullcontext"]) {
+        return false
+    }
+    has_any_marker(low, ["lock", "mutex", "mu", "rwlock", "latch", "sem"])
+}
+
+priv fn is_py_with_lock_header(effective_stripped: str, lock_helpers: Vec<str>, self_name: str) -> bool {
+    let trimmed = effective_stripped.trim()
+    let rest = if trimmed.starts_with("async with ") {
+        trimmed[11..trimmed.len()].trim()
+    } else if trimmed.starts_with("async with(") {
+        trimmed[10..trimmed.len()].trim()
+    } else if trimmed.starts_with("with ") {
+        trimmed[5..trimmed.len()].trim()
+    } else if trimmed.starts_with("with(") {
+        trimmed[4..trimmed.len()].trim()
+    } else {
+        return false
+    }
+    let header = lc_strip_matching_outer_parens(lc_extract_py_with_header(rest))
+    for item in lc_split_top_level_commas(header) {
+        let clean = lc_strip_matching_outer_parens(item)
+        if is_py_with_lock_item(clean, lock_helpers, self_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn line_is_explicit_lock_acquire(stripped_low: str, stripped_code: str, lang: SourceLang, lock_helpers: Vec<str>, self_name: str) -> bool {
+    if !lock_helpers.is_empty() && calls_any_helper(stripped_code, lock_helpers, self_name) {
+        return true
+    }
+    if has_any_marker(stripped_low, ["lock_un", "lock_unlock", ".release(", ".unlock("]) {
+        // Only treat as acquire if an acquire call also appears on the line (handled by segment order).
+        if !has_any_marker(stripped_low, [".acquire(", "lock_ex", "lock_sh", ".lock(", ".rlock("]) {
+            return false
+        }
+    }
+    if has_any_marker(stripped_low, [
+        "fcntl.flock",
+        "fcntl.lockf",
+        ".flock(",
+        " flock(",
+        "\tflock(",
+        "syscall.flock(",
+        "unix.flock(",
+        "lock_exclusive(",
+        "try_lock_exclusive(",
+        "lockf(",
+        "msvcrt.locking",
+        "portalocker.",
+        "acquire_lock(",
+        "try_lock_path(",
+        "o_excl",
+        "create_new(true)",
+        ".acquire(",
+        "mu.lock(",
+        "mutex.lock(",
+        "lock.lock(",
+        ".rlock(",
+    ]) {
+        return true
+    }
+    if lang == .Rust || lang == .Blood {
+        return has_any_marker(stripped_low, [".lock(", ".write(", "with_lock(", "with_mutex("])
+    }
+    if lang == .JsTs || lang == .Vue {
+        return has_any_marker(stripped_low, ["withlock(", "with_lock(", "runexclusive(", "acquirelock("])
+    }
+    false
+}
+
+priv fn line_is_explicit_lock_release(stripped_low: str, lang: SourceLang) -> bool {
+    let trim = stripped_low.trim()
+    if lang == .Go && trim.starts_with("defer ") {
+        return false
+    }
+    has_any_marker(trim, [
+        ".release(",
+        ".unlock(",
+        "lock_un",
+        "lock_unlock",
+        "release_lock(",
+    ])
+}
+
+priv fn compute_line_lock_spans(blk: FnBlock, lang: SourceLang, lock_helpers: Vec<str>) -> Vec<u64> {
+    let n = blk.lines.len()
+    let spans = Vec.with_capacity<u64>(n)
+    for _ in 0..n { spans.push(0u64) }
+
+    let stack = Vec.new<RmwLockFrame>()
+    let next_id: u64 = 1u64
+    let brace_depth: u64 = 0u64
+
+    let li: u64 = 0u64
+    while li < n {
+        let ln = blk.lines[li]
+        let stripped = strip_string_literals(ln.code)
+        let trimmed = stripped.trim()
+        let low = to_ascii_lower(trimmed)
+
+        // Pop expired lock frames before evaluating this line.
+        if lang == .Python {
+            while !stack.is_empty() {
+                let top = stack[stack.len() - 1u64]
+                let expired = if top.kind == 1u8 {
+                    ln.indent <= top.bound
+                } else {
+                    ln.indent < top.bound
+                }
+                if expired {
+                    stack.truncate(stack.len() - 1u64)
+                } else {
+                    break
+                }
+            }
+        } else {
+            while !stack.is_empty() {
+                let top = stack[stack.len() - 1u64]
+                let expired = if top.kind == 3u8 {
+                    brace_depth <= top.bound
+                } else {
+                    brace_depth < top.bound
+                }
+                if expired {
+                    stack.truncate(stack.len() - 1u64)
+                } else {
+                    break
+                }
+            }
+        }
+
+        if lang == .Python {
+            let is_py_with = low.starts_with("with ")
+                || low.starts_with("with(")
+                || low.starts_with("async with ")
+                || low.starts_with("async with(")
+            if is_py_with {
+                let (eff_init, had_bs) = lc_strip_trailing_backslash(trimmed)
+                let effective = eff_init
+                let advance: u64 = 1u64
+                if had_bs || lc_top_level_colon_pos(effective).is_none() {
+                    let k = li + 1u64
+                    while k < n && k <= li + 16u64 {
+                        let nxt_raw = strip_string_literals(blk.lines[k].code).trim()
+                        let (nxt_clean, nxt_bs) = lc_strip_trailing_backslash(nxt_raw)
+                        if !nxt_clean.is_empty() {
+                            effective.push(" ")
+                            effective.push(nxt_clean)
+                        }
+                        advance += 1u64
+                        if !nxt_bs && lc_top_level_colon_pos(effective).is_some() { break }
+                        k += 1u64
+                    }
+                }
+                if is_py_with_lock_header(effective, lock_helpers, blk.name) {
+                    let fid = next_id
+                    next_id += 1u64
+                    stack.push(RmwLockFrame { id: fid, kind: 1u8, bound: ln.indent })
+                }
+                let span_id = if stack.is_empty() { 0u64 } else { stack[0].id }
+                for off in 0..advance {
+                    if li + off < n { spans[li + off] = span_id }
+                }
+                li += advance
+                continue
+            }
+
+            // Process semicolon-separated statements on a Python line in order (e.g. `lock.acquire(); lock.release()`).
+            let span_here = if stack.is_empty() { 0u64 } else { stack[0].id }
+            for seg in lc_split_top_level_semis(trimmed) {
+                let seg_trim = seg.trim()
+                let seg_low = to_ascii_lower(seg_trim)
+                if line_is_explicit_lock_release(seg_low, lang) {
+                    if !stack.is_empty() && stack[stack.len() - 1u64].kind == 2u8 {
+                        stack.truncate(stack.len() - 1u64)
+                    }
+                } else if line_is_explicit_lock_acquire(seg_low, seg_trim, lang, lock_helpers, blk.name) {
+                    let fid = next_id
+                    next_id += 1u64
+                    stack.push(RmwLockFrame { id: fid, kind: 2u8, bound: ln.indent })
+                }
+            }
+            spans[li] = if stack.is_empty() { span_here } else { stack[0].id }
+            li += 1u64
+            continue
+        }
+
+        // Brace-scoped languages (JS/TS/Vue/Go/Rust/Blood)
+        let (d, saw_open) = count_braces_outside_strings(ln.code)
+        let span_here = if stack.is_empty() { 0u64 } else { stack[0].id }
+        for seg in lc_split_top_level_semis(trimmed) {
+            let seg_trim = seg.trim()
+            let seg_low = to_ascii_lower(seg_trim)
+            if line_is_explicit_lock_release(seg_low, lang) {
+                if !stack.is_empty() && stack[stack.len() - 1u64].kind == 4u8 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+            } else if line_is_explicit_lock_acquire(seg_low, seg_trim, lang, lock_helpers, blk.name) {
+                let fid = next_id
+                next_id += 1u64
+                let is_block_lock = saw_open && has_any_marker(seg_low, ["with_lock(", "withlock(", "with_mutex(", "runexclusive("])
+                let kind = if is_block_lock { 3u8 } else { 4u8 }
+                stack.push(RmwLockFrame { id: fid, kind, bound: brace_depth })
+            }
+        }
+        spans[li] = if stack.is_empty() { span_here } else { stack[0].id }
+        if d > 0i64 { brace_depth = brace_depth + d.to_u64() }
+        else if d < 0i64 && brace_depth >= (-d).to_u64() { brace_depth = brace_depth - (-d).to_u64() }
+        li += 1u64
+    }
+    spans
+}
+
 priv fn analyze_fn_block(
     rel_file: str,
     lang: SourceLang,
@@ -3474,6 +3720,11 @@ priv fn analyze_fn_block(
 
     let has_lock = fn_has_lock_guard(body_lower)
         || (!lock_helpers.is_empty() && calls_any_helper(stripped_body(blk.lines), lock_helpers, blk.name))
+    let line_lock_spans = if has_lock || body_lower.contains(".acquire(") || body_lower.contains(".lock(") || (lang == .Python && body_lower.contains("with ")) {
+        compute_line_lock_spans(blk, lang, lock_helpers)
+    } else {
+        Vec.new<u64>()
+    }
     let block_may_have_lock_race = has_any_marker(body_lower, [
         "lock", "flock", "o_creat", "o_create", "create(true)", "unlink", "remove", "exists(", "isfile(", "lexists(",
     ])
@@ -3537,6 +3788,7 @@ priv fn analyze_fn_block(
     // Track read targets, TTL check lines, and TOCTOU exists() checks for proximity-bounded analysis.
     let read_targets = Vec.new<str>()
     let read_lines = Vec.new<u64>()
+    let read_spans = Vec.new<u64>()
     let first_ttl_line: Option<u64> = .None
     let toctou_checks = Vec.new<ToctouCheck>()
 
@@ -3565,13 +3817,24 @@ priv fn analyze_fn_block(
             }
         }
 
-        // Record reads of state-like targets.
+        // Record reads of state-like targets (tracking the active lock span at the read site).
+        let cur_lock_span = if idx < line_lock_spans.len() { line_lock_spans[idx] } else { 0u64 }
         if extract_read_target(code, lang) is .Some(rt) {
             let rt_low = to_ascii_lower(rt)
             if is_state_like(rt_low) || is_state_like(low) {
-                if !read_targets.contains(rt) {
+                let updated = for ri in 0..read_targets.len() {
+                    if read_targets[ri] == rt {
+                        read_lines[ri] = ln.line_no
+                        read_spans[ri] = cur_lock_span
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !updated {
                     read_targets.push(rt)
                     read_lines.push(ln.line_no)
+                    read_spans.push(cur_lock_span)
                 }
             }
         }
@@ -3676,12 +3939,14 @@ priv fn analyze_fn_block(
             }
         }
 
-        // 2. UNLOCKED_RMW
-        if !has_lock && !read_targets.is_empty() && is_any_write_line(code, lang) {
+        // 2. UNLOCKED_RMW (block-scoped lock protection: both read and write must share one active lock span)
+        if !read_targets.is_empty() && is_any_write_line(code, lang) {
             let matched_target = for ri in 0..read_targets.len() {
                 let rt = read_targets[ri]
                 let rline = read_lines[ri]
-                if ln.line_no >= rline && (ln.line_no - rline) <= 80u64 && target_matches_line(code, rt) {
+                let rspan = read_spans[ri]
+                let protected_rmw = cur_lock_span > 0u64 && rspan == cur_lock_span
+                if !protected_rmw && ln.line_no >= rline && (ln.line_no - rline) <= 80u64 && target_matches_line(code, rt) {
                     break rt.clone()
                 }
             } else {

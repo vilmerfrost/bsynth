@@ -554,10 +554,375 @@ priv fn analyze_multi_tab_identity_race(
 // 2. CANCELLED_STATE_COMMIT (Vue / TS / JS / Python)
 // ============================================================================
 
-priv fn f58_js_has_cancel_cond(stripped_low: str, has_current_flag: bool, has_counter_inc: bool) -> bool {
+priv fn f58_strip_opt_chain(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 63u8 && i + 1u64 < n && s.byte(i + 1u64) == 46u8 {
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn f58_extract_receiver_chain(s_norm: str, dot_pos: u64) -> str {
+    if dot_pos == 0u64 || dot_pos > s_norm.len() { return "" }
+    let i = dot_pos
+    while i > 0u64 {
+        let b = s_norm.byte(i - 1u64)
+        if is_ident_byte(b) || b == 46u8 {
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+    let recv = s_norm[i..dot_pos].trim().clone()
+    while recv.starts_with(".") { recv = recv[1..recv.len()].clone() }
+    while recv.ends_with(".") { recv = recv[0..(recv.len() - 1u64)].clone() }
+    recv
+}
+
+priv fn f58_strip_js_decl_lhs(raw_lhs: str) -> str {
+    let t = raw_lhs.trim()
+    if t.starts_with("const ") { t = t[6..t.len()].trim() }
+    else if t.starts_with("let ") { t = t[4..t.len()].trim() }
+    else if t.starts_with("var ") { t = t[4..t.len()].trim() }
+    if find_substr(t, ":") is .Some(cp) {
+        t = t[0..cp].trim()
+    }
+    if t.is_empty() || t.len() > 64u64 { return "" }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !is_ident_byte(b) && b != 46u8 { return "" }
+    }
+    t
+}
+
+priv fn f58_clean_ident_chain(raw: str) -> str {
+    let t = raw.trim()
+    let end: u64 = 0u64
+    while end < t.len() {
+        let b = t.byte(end)
+        if is_ident_byte(b) || b == 46u8 {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    let res = t[0..end].clone()
+    while res.ends_with(".") { res = res[0..(res.len() - 1u64)].clone() }
+    res
+}
+
+priv fn f58_push_unique_str(mut xs: Vec<str>, v: str) {
+    if !v.is_empty() && !xs.contains(v) { xs.push(v.clone()) }
+}
+
+priv fn f58_set_pair(mut pairs: Vec<(str, str)>, k: str, v: str) {
+    if k.is_empty() || v.is_empty() { return }
+    for i in 0..pairs.len() {
+        if pairs[i].0 == k {
+            pairs[i] = (k.clone(), v.clone())
+            return
+        }
+    }
+    pairs.push((k.clone(), v.clone()))
+}
+
+priv fn f58_parse_signal_bindings(
+    trimmed_low_norm: str,
+    mut controllers: Vec<str>,
+    mut signal_aliases: Vec<(str, str)>,
+    mut aborted_aliases: Vec<(str, str)>,
+) {
+    let .Some(eq) = find_substr(trimmed_low_norm, "=") else { return }
+    if !web_is_single_assign_at(trimmed_low_norm, eq) { return }
+    let lhs = trimmed_low_norm[0..eq].trim()
+    let rhs = trimmed_low_norm[(eq + 1u64)..trimmed_low_norm.len()].trim()
+    if rhs.ends_with(";") { rhs = rhs[0..(rhs.len() - 1u64)].trim() }
+
+    // 1. `const ac = new AbortController()`
+    if rhs.contains("new abortcontroller") || rhs.starts_with("abortcontroller(") {
+        let var_name = f58_strip_js_decl_lhs(lhs)
+        f58_push_unique_str(mut controllers, var_name)
+        return
+    }
+
+    // 2. Destructuring: `const { signal } = ac`, `const { signal: sig } = ac`, `const { aborted } = ac.signal`
+    if find_substr(lhs, "{") is .Some(lb) {
+        if find_substr(lhs, "}") is .Some(rb) {
+            if rb > lb + 1u64 {
+                let rhs_chain = f58_clean_ident_chain(rhs)
+                if !rhs_chain.is_empty() {
+                    let fields = lhs[(lb + 1u64)..rb].clone()
+                    for part in fields.split(",") {
+                        let p = part.trim()
+                        if p.is_empty() { continue }
+                        let key = p.clone()
+                        let alias = p.clone()
+                        if find_substr(p, ":") is .Some(cp) {
+                            key = p[0..cp].trim()
+                            alias = f58_clean_ident_chain(p[(cp + 1u64)..p.len()].trim())
+                        } else if find_substr(p, "=") is .Some(deq) {
+                            key = p[0..deq].trim()
+                            alias = key.clone()
+                        }
+                        if key == "signal" && !rhs_chain.ends_with(".signal") {
+                            f58_set_pair(mut signal_aliases, alias, rhs_chain)
+                        } else if key == "aborted" {
+                            f58_set_pair(mut aborted_aliases, alias, rhs_chain)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    let var_name = f58_strip_js_decl_lhs(lhs)
+    if var_name.is_empty() { return }
+
+    // 3. Direct signal alias: `const sig = ac.signal`
+    let rhs_chain = f58_clean_ident_chain(rhs)
+    if !rhs_chain.is_empty() && rhs_chain == rhs {
+        if rhs_chain.ends_with(".signal") && rhs_chain.len() > 7u64 {
+            let ctrl = rhs_chain[0..(rhs_chain.len() - 7u64)].clone()
+            f58_set_pair(mut signal_aliases, var_name, ctrl)
+        } else if rhs_chain.ends_with(".aborted") && rhs_chain.len() > 8u64 {
+            let sig_expr = rhs_chain[0..(rhs_chain.len() - 8u64)].clone()
+            f58_set_pair(mut aborted_aliases, var_name, sig_expr)
+        }
+    }
+}
+
+priv fn f58_expand_expected_signals(
+    raw_exprs: Vec<str>,
+    signal_aliases: Vec<(str, str)>,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    for expr in raw_exprs {
+        if expr.is_empty() { continue }
+        f58_push_unique_str(mut out, expr)
+        if expr.ends_with(".signal") && expr.len() > 7u64 {
+            let ctrl = expr[0..(expr.len() - 7u64)]
+            for (alias, c) in signal_aliases {
+                if c == ctrl {
+                    f58_push_unique_str(mut out, alias)
+                }
+            }
+        } else {
+            for (alias, ctrl) in signal_aliases {
+                if alias == expr {
+                    f58_push_unique_str(mut out, "${ctrl}.signal")
+                    for (other_alias, c2) in signal_aliases {
+                        if c2 == ctrl {
+                            f58_push_unique_str(mut out, other_alias)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn f58_is_signal_var_name(ident: str) -> bool {
+    ident == "signal"
+        || ident == "sig"
+        || ident == "abortsignal"
+        || ident.ends_with("signal")
+        || ident.ends_with("_sig")
+        || ident.starts_with("sig_")
+}
+
+priv fn f58_extract_awaited_signal_exprs(
+    low_norm: str,
+    controllers: Vec<str>,
+    signal_aliases: Vec<(str, str)>,
+) -> Vec<str> {
+    let raw = Vec.new<str>()
+    let .Some(aw) = find_substr(low_norm, "await ") else { return raw }
+    let tail = low_norm[(aw + 6u64)..low_norm.len()]
+    let n = tail.len()
+
+    // Rule A: `<ident_chain>.signal` (e.g. `readSettings(ac.signal)`, `{ signal: ac.signal }`)
+    let pos: u64 = 0u64
+    while pos + 7u64 <= n {
+        let .Some(rel) = find_substr(tail[pos..n], ".signal") else { break }
+        let dot = pos + rel
+        let after = dot + 7u64
+        let word_end = after >= n || !is_ident_byte(tail.byte(after))
+        if word_end {
+            let recv = f58_extract_receiver_chain(tail, dot)
+            if !recv.is_empty() {
+                f58_push_unique_str(mut raw, "${recv}.signal")
+            }
+        }
+        pos = dot + 1u64
+    }
+
+    // Rule B: `{ signal: <expr> }` object property
+    pos = 0u64
+    while pos + 7u64 <= n {
+        let .Some(rel) = find_substr(tail[pos..n], "signal") else { break }
+        let at = pos + rel
+        let left_ok = at == 0u64 || (!is_ident_byte(tail.byte(at - 1u64)) && tail.byte(at - 1u64) != 46u8)
+        let after = at + 6u64
+        if left_ok && after < n && !is_ident_byte(tail.byte(after)) {
+            let k = after
+            while k < n && (tail.byte(k) == 32u8 || tail.byte(k) == 9u8) { k += 1u64 }
+            if k < n && tail.byte(k) == 58u8 {
+                let val_expr = f58_clean_ident_chain(tail[(k + 1u64)..n])
+                if !val_expr.is_empty() {
+                    f58_push_unique_str(mut raw, val_expr)
+                }
+            } else if k < n && (tail.byte(k) == 125u8 || tail.byte(k) == 44u8) {
+                // Rule C: ES6 shorthand `{ signal }` or `{ signal, ... }`
+                if at > 0u64 {
+                    let prev_nb = at
+                    while prev_nb > 0u64 && (tail.byte(prev_nb - 1u64) == 32u8 || tail.byte(prev_nb - 1u64) == 9u8) {
+                        prev_nb -= 1u64
+                    }
+                    if prev_nb > 0u64 && (tail.byte(prev_nb - 1u64) == 123u8 || tail.byte(prev_nb - 1u64) == 44u8) {
+                        f58_push_unique_str(mut raw, "signal")
+                    }
+                }
+            }
+        }
+        pos = at + 1u64
+    }
+
+    // Rule D: Direct argument `readSettings(sig)` / `readSettings(id, signal)` / `helper(ac)`
+    if find_substr(tail, "(") is .Some(lp) {
+        let pdepth: i64 = 0i64
+        let rp = lp
+        for i in lp..n {
+            let b = tail.byte(i)
+            if b == 40u8 { pdepth += 1i64 }
+            else if b == 41u8 {
+                pdepth -= 1i64
+                if pdepth == 0i64 { rp = i; break }
+            }
+        }
+        if rp > lp + 1u64 {
+            let args_str = tail[(lp + 1u64)..rp]
+            for arg in lc_split_top_level_commas(args_str) {
+                let a = arg.trim()
+                let chain = f58_clean_ident_chain(a)
+                if chain.is_empty() || chain != a { continue }
+                let is_alias = for (al, _) in signal_aliases {
+                    if al == chain { break true }
+                } else { false }
+                if is_alias || f58_is_signal_var_name(chain) {
+                    f58_push_unique_str(mut raw, chain)
+                } else if controllers.contains(chain) {
+                    f58_push_unique_str(mut raw, "${chain}.signal")
+                }
+            }
+        }
+    }
+
+    f58_expand_expected_signals(raw, signal_aliases)
+}
+
+priv fn f58_has_bare_ident_word(s: str, word: str) -> bool {
+    let nlen = word.len()
+    let slen = s.len()
+    if slen < nlen { return false }
+    let pos: u64 = 0u64
+    while pos + nlen <= slen {
+        let .Some(rel) = find_substr(s[pos..slen], word) else { return false }
+        let at = pos + rel
+        let left_ok = at == 0u64 || (!is_ident_byte(s.byte(at - 1u64)) && s.byte(at - 1u64) != 46u8)
+        let after = at + nlen
+        let right_ok = after >= slen || !is_ident_byte(s.byte(after))
+        if left_ok && right_ok { return true }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn f58_js_line_has_matching_throw_if_aborted(
+    low_norm: str,
+    expected_signals: Vec<str>,
+) -> bool {
+    let n = low_norm.len()
+    let pos: u64 = 0u64
+    while pos + 16u64 <= n {
+        let .Some(rel) = find_substr(low_norm[pos..n], ".throwifaborted(") else { break }
+        let dot = pos + rel
+        let recv = f58_extract_receiver_chain(low_norm, dot)
+        if expected_signals.is_empty() {
+            if !recv.is_empty() { return true }
+        } else if expected_signals.contains(recv) {
+            return true
+        }
+        pos = dot + 1u64
+    }
+    false
+}
+
+priv fn f58_js_line_has_matching_abort_guard(
+    low_norm: str,
+    expected_signals: Vec<str>,
+    aborted_aliases: Vec<(str, str)>,
+) -> bool {
+    if f58_js_line_has_matching_throw_if_aborted(low_norm, expected_signals) {
+        return true
+    }
+    let n = low_norm.len()
+    let pos: u64 = 0u64
+    while pos + 8u64 <= n {
+        let .Some(rel) = find_substr(low_norm[pos..n], ".aborted") else { break }
+        let dot = pos + rel
+        let after = dot + 8u64
+        let word_end = after >= n || !is_ident_byte(low_norm.byte(after))
+        if word_end {
+            let recv = f58_extract_receiver_chain(low_norm, dot)
+            if expected_signals.is_empty() {
+                if !recv.is_empty() { return true }
+            } else if expected_signals.contains(recv) {
+                return true
+            }
+        }
+        pos = dot + 1u64
+    }
+    for (alias, sig_expr) in aborted_aliases {
+        if f58_has_bare_ident_word(low_norm, alias) {
+            if expected_signals.is_empty() || expected_signals.contains(sig_expr) {
+                return true
+            }
+        }
+    }
+    if expected_signals.is_empty() {
+        if f58_has_bare_ident_word(low_norm, "aborted") || f58_has_bare_ident_word(low_norm, "isaborted") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn f58_js_has_cancel_cond(
+    stripped_low: str,
+    has_current_flag: bool,
+    has_counter_inc: bool,
+    expected_signals: Vec<str>,
+    aborted_aliases: Vec<(str, str)>,
+) -> bool {
+    let low_norm = f58_strip_opt_chain(stripped_low)
+    if f58_js_line_has_matching_abort_guard(low_norm, expected_signals, aborted_aliases) {
+        return true
+    }
     if web_has_any_ident_word(stripped_low, [
-        "aborted",
-        "isaborted",
         "cancelled",
         "canceled",
         "iscancelled",
@@ -624,10 +989,17 @@ priv fn f58_js_is_early_exit_guard(
     idx: u64,
     has_current_flag: bool,
     has_counter_inc: bool,
+    expected_signals: Vec<str>,
+    aborted_aliases: Vec<(str, str)>,
 ) -> bool {
     let low = to_ascii_lower(web_strip_strings(blk_lines[idx].code)).trim()
-    if low.contains("throwifaborted(") { return true }
-    if !f58_js_is_if_cond_line(low) || !f58_js_has_cancel_cond(low, has_current_flag, has_counter_inc) { return false }
+    let low_norm = f58_strip_opt_chain(low)
+    if f58_js_line_has_matching_throw_if_aborted(low_norm, expected_signals) { return true }
+    if !f58_js_is_if_cond_line(low)
+        || !f58_js_has_cancel_cond(low, has_current_flag, has_counter_inc, expected_signals, aborted_aliases)
+    {
+        return false
+    }
     if f58_js_line_has_exit_stmt(low) { return true }
     let (d0, saw_open) = count_braces_outside_strings(blk_lines[idx].code)
     let n = blk_lines.len()
@@ -654,11 +1026,15 @@ priv fn f58_js_is_guarded_commit_line(
     trimmed_low: str,
     has_current_flag: bool,
     has_counter_inc: bool,
+    expected_signals: Vec<str>,
+    aborted_aliases: Vec<(str, str)>,
 ) -> bool {
     if trimmed_low.starts_with("console.") || trimmed_low.starts_with("logger.") {
         return false
     }
-    if !f58_js_has_cancel_cond(trimmed_low, has_current_flag, has_counter_inc) { return false }
+    if !f58_js_has_cancel_cond(trimmed_low, has_current_flag, has_counter_inc, expected_signals, aborted_aliases) {
+        return false
+    }
     f58_js_is_if_cond_line(trimmed_low)
         || trimmed_low.contains("&&")
         || trimmed_low.contains(" ? ")
@@ -691,6 +1067,7 @@ priv fn f58_check_js_cancellable_block(
     fn_name: str,
     blk_lines: Vec<SourceLine>,
     has_file_unmount: bool,
+    file_signal_aliases: Vec<(str, str)>,
     mut reported_lines: Vec<u64>,
     mut out: Vec<RawFinding>,
 ) {
@@ -720,6 +1097,11 @@ priv fn f58_check_js_cancellable_block(
         || web_has_ident_assign_false(blk_low, "iscurrent")
     let has_counter_inc = has_any_marker(blk_low, ["++", "+= 1", "+=1"])
 
+    let controllers = Vec.new<str>()
+    let signal_aliases = file_signal_aliases.clone()
+    let aborted_aliases = Vec.new<(str, str)>()
+    let awaited_signals = Vec.new<str>()
+
     let saw_unguarded_await = false
     let checked_after_await = false
     let cleanup_brace_depth: i64 = 0i64
@@ -732,6 +1114,7 @@ priv fn f58_check_js_cancellable_block(
         let stripped = web_strip_strings(ln.code)
         let low = to_ascii_lower(stripped)
         let trimmed_low = low.trim()
+        let low_norm = f58_strip_opt_chain(trimmed_low)
         let (d, _) = count_braces_outside_strings(ln.code)
 
         if cleanup_brace_depth > 0i64 {
@@ -749,6 +1132,20 @@ priv fn f58_check_js_cancellable_block(
             continue
         }
 
+        // Track `const ac = new AbortController()`, `const { signal } = ac`, `const sig = ac.signal`,
+        // and `const isAborted = ac.signal.aborted`.
+        f58_parse_signal_bindings(low_norm, mut controllers, mut signal_aliases, mut aborted_aliases)
+
+        let eff_expected = if !awaited_signals.is_empty() {
+            awaited_signals.clone()
+        } else if !controllers.is_empty() {
+            let raw_ctrls = Vec.new<str>()
+            for c in controllers { raw_ctrls.push("${c}.signal") }
+            f58_expand_expected_signals(raw_ctrls, signal_aliases)
+        } else {
+            Vec.new<str>()
+        }
+
         let line_guarded = guard_next_line
         guard_next_line = false
         let in_guarded_block = match guarded_until_depth {
@@ -756,10 +1153,10 @@ priv fn f58_check_js_cancellable_block(
             .None => false,
         }
 
-        if f58_js_is_early_exit_guard(blk_lines, idx, has_current_flag, has_counter_inc) {
+        if f58_js_is_early_exit_guard(blk_lines, idx, has_current_flag, has_counter_inc, eff_expected, aborted_aliases) {
             checked_after_await = true
             line_guarded = true
-        } else if f58_js_is_guarded_commit_line(trimmed_low, has_current_flag, has_counter_inc) {
+        } else if f58_js_is_guarded_commit_line(trimmed_low, has_current_flag, has_counter_inc, eff_expected, aborted_aliases) {
             line_guarded = true
             if f58_js_is_if_cond_line(trimmed_low) {
                 if d > 0i64 && guarded_until_depth.is_none() {
@@ -772,6 +1169,10 @@ priv fn f58_check_js_cancellable_block(
 
         if low.contains("await ") {
             if !web_is_trivial_await(low) {
+                let extracted = f58_extract_awaited_signal_exprs(low_norm, controllers, signal_aliases)
+                if !extracted.is_empty() {
+                    awaited_signals = extracted
+                }
                 saw_unguarded_await = true
                 if !line_guarded && !in_guarded_block {
                     checked_after_await = false
@@ -815,9 +1216,14 @@ priv fn analyze_cancelled_state_commit_js(
     let slines = f58_clean_lines(raw_text, lang)
     if slines.is_empty() { return }
     let file_low = ""
+    let file_controllers = Vec.new<str>()
+    let file_signal_aliases = Vec.new<(str, str)>()
+    let file_aborted_dummy = Vec.new<(str, str)>()
     for ln in slines {
-        file_low.push(to_ascii_lower(web_strip_strings(ln.code)))
+        let low = to_ascii_lower(web_strip_strings(ln.code))
+        file_low.push(low)
         file_low.push("\n")
+        f58_parse_signal_bindings(f58_strip_opt_chain(low.trim()), mut file_controllers, mut file_signal_aliases, mut file_aborted_dummy)
     }
     let has_file_unmount = has_any_marker(file_low, ["onunmounted(", "onbeforeunmount(", "onscopedispose("])
         && (file_low.contains(".abort(")
@@ -846,7 +1252,7 @@ priv fn analyze_cancelled_state_commit_js(
             }
             let end_idx = if j < n { j } else { n - 1u64 }
             effect_spans.push(WebSpan { start_line: slines[i].line_no, end_line: slines[end_idx].line_no })
-            f58_check_js_cancellable_block(rel_file, eff_name, blk, has_file_unmount, mut reported_lines, mut out)
+            f58_check_js_cancellable_block(rel_file, eff_name, blk, has_file_unmount, file_signal_aliases, mut reported_lines, mut out)
             i = end_idx + 1u64
             continue
         }
@@ -869,7 +1275,7 @@ priv fn analyze_cancelled_state_commit_js(
                 if saw_open && depth <= 0i64 { break }
                 j += 1u64
             }
-            f58_check_js_cancellable_block(rel_file, fn_name, blk, has_file_unmount, mut reported_lines, mut out)
+            f58_check_js_cancellable_block(rel_file, fn_name, blk, has_file_unmount, file_signal_aliases, mut reported_lines, mut out)
         }
         fi += 1u64
     }

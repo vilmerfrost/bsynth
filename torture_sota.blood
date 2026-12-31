@@ -1769,6 +1769,9 @@ priv fn t34_1_python_lock_ctor_tracking() -> Result<str, str>
         let clean_non_locks = "def read_both(f, g):\n    with open(f), open(g):\n        work()\ndef read_rev(f, g):\n    with open(g), open(f):\n        work()\ndef ctx_order(ctx_a, ctx_b):\n    with ctx_a, ctx_b:\n        work()\ndef ctx_rev(ctx_a, ctx_b):\n    with ctx_b, ctx_a:\n        work()\n"
         let clean_same_order = "from threading import Lock\na, b = Lock(), Lock()\ndef first():\n    with a, b:\n        work()\ndef second():\n    with a:\n        with b:\n            work()\ndef sequential():\n    with b:\n        work()\n    with a:\n        work()\n"
         let clean_commented_def = "# a, b = Lock(), Lock()\n\"\"\"x, y = Lock(), Lock()\"\"\"\ndef f1(a, b):\n    with a, b:\n        work()\ndef f2(a, b):\n    with b, a:\n        work()\n"
+        let clean_shadow_module = "from contextlib import nullcontext\nfrom threading import Lock\na, b = Lock(), Lock()\ndef f1():\n    with a:\n        with b:\n            work()\ndef f2():\n    a, b = nullcontext(), nullcontext()\n    with b:\n        with a:\n            work()\n"
+        let clean_shadow_local = "from contextlib import nullcontext\nfrom threading import Lock\ndef f1():\n    a = Lock()\n    b = Lock()\n    with a:\n        with b:\n            work()\ndef f2():\n    a, b = nullcontext(), nullcontext()\n    with b:\n        with a:\n            work()\n"
+        let clean_shadow_param = "from threading import Lock\na, b = Lock(), Lock()\ndef f1():\n    with a:\n        with b:\n            work()\ndef f2(a, b):\n    with b:\n        with a:\n            work()\n"
 
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("abba.py", abba_comma),
@@ -1778,6 +1781,9 @@ priv fn t34_1_python_lock_ctor_tracking() -> Result<str, str>
             ("clean_non_locks.py", clean_non_locks),
             ("clean_same_order.py", clean_same_order),
             ("clean_commented_def.py", clean_commented_def),
+            ("clean_shadow_module.py", clean_shadow_module),
+            ("clean_shadow_local.py", clean_shadow_local),
+            ("clean_shadow_param.py", clean_shadow_param),
         ])?
 
         let rep = scan_repo(ScanConfig {
@@ -1825,11 +1831,13 @@ priv fn t34_2_unlocked_rmw_through_atomic_write() -> Result<str, str>
         defer std.r#test.TempDir.close_quiet(move dir)
 
         let bump_atomic = "import json\ndef bump(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    atomic_write(state_path, data)\n"
+        let bump_after_with = "import json\ndef bump_after_with(path, lock):\n    with lock:\n        pass\n    data = json.loads(path.read_text())\n    data[\"n\"] += 1\n    atomic_write(path, json.dumps(data))\n\ndef bump_after_release(state_path, lock):\n    lock.acquire()\n    lock.release()\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    atomic_write(state_path, json.dumps(data))\n"
         let bump_variants = "import json, os\ndef bump_write_atomic(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    write_atomic(state_path, json.dumps(data))\n\ndef bump_replace(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    tmp_path = state_path.with_suffix(\".tmp\")\n    tmp_path.write_text(json.dumps(data))\n    os.replace(tmp_path, state_path)\n\ndef bump_path_replace(state_path, tmp_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    tmp_path.write_text(json.dumps(data))\n    tmp_path.replace(state_path)\n\ndef bump_write_text(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    state_path.write_text(json.dumps(data))\n\ndef bump_write_bytes(state_path):\n    data = json.loads(state_path.read_bytes())\n    data[\"n\"] += 1\n    state_path.write_bytes(json.dumps(data).encode())\n"
-        let clean_locked = "import json, fcntl\ndef bump_with_lock(state_path, lock):\n    with lock:\n        data = json.loads(state_path.read_text())\n        data[\"n\"] += 1\n        atomic_write(state_path, data)\n\ndef bump_with_flock(state_path, lock_fd):\n    fcntl.flock(lock_fd, fcntl.LOCK_EX)\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    atomic_write(state_path, data)\n\ndef bump_with_filelock(state_path):\n    with FileLock(str(state_path) + \".lock\"):\n        data = json.loads(state_path.read_text())\n        data[\"n\"] += 1\n        atomic_write(state_path, data)\n"
+        let clean_locked = "import json, fcntl\ndef bump_with_lock(state_path, lock):\n    with lock:\n        data = json.loads(state_path.read_text())\n        data[\"n\"] += 1\n        atomic_write(state_path, data)\n\ndef bump_with_flock(state_path, lock_fd):\n    fcntl.flock(lock_fd, fcntl.LOCK_EX)\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    atomic_write(state_path, data)\n\ndef bump_with_filelock(state_path):\n    with FileLock(str(state_path) + \".lock\"):\n        data = json.loads(state_path.read_text())\n        data[\"n\"] += 1\n        atomic_write(state_path, data)\n\ndef bump_with_acquire_finally(state_path, lock):\n    lock.acquire()\n    try:\n        data = json.loads(state_path.read_text())\n        data[\"n\"] += 1\n        atomic_write(state_path, data)\n    finally:\n        lock.release()\n"
 
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("bump.py", bump_atomic),
+            ("bump_after_with.py", bump_after_with),
             ("bump_variants.py", bump_variants),
             ("clean_locked.py", clean_locked),
         ])?
@@ -1842,6 +1850,8 @@ priv fn t34_2_unlocked_rmw_through_atomic_write() -> Result<str, str>
         })?
 
         let saw_bump = false
+        let saw_after_with = false
+        let saw_after_rel = false
         let saw_write_atomic = false
         let saw_os_replace = false
         let saw_path_replace = false
@@ -1853,6 +1863,8 @@ priv fn t34_2_unlocked_rmw_through_atomic_write() -> Result<str, str>
             }
             if f.hazard == "UNLOCKED_RMW" {
                 if f.file == "bump.py" && f.function == "bump" { saw_bump = true }
+                if f.file == "bump_after_with.py" && f.function == "bump_after_with" && f.severity == "HIGH" { saw_after_with = true }
+                if f.file == "bump_after_with.py" && f.function == "bump_after_release" && f.severity == "HIGH" { saw_after_rel = true }
                 if f.file == "bump_variants.py" && f.function == "bump_write_atomic" { saw_write_atomic = true }
                 if f.file == "bump_variants.py" && f.function == "bump_replace" { saw_os_replace = true }
                 if f.file == "bump_variants.py" && f.function == "bump_path_replace" { saw_path_replace = true }
@@ -1866,8 +1878,8 @@ priv fn t34_2_unlocked_rmw_through_atomic_write() -> Result<str, str>
                 }
             }
         }
-        if !(saw_bump && saw_write_atomic && saw_os_replace && saw_path_replace && saw_write_text && saw_write_bytes) {
-            return .Err("T34-2 missed UNLOCKED_RMW (bump=${saw_bump}, write_atomic=${saw_write_atomic}, os_replace=${saw_os_replace}, path_replace=${saw_path_replace}, write_text=${saw_write_text}, write_bytes=${saw_write_bytes}):\n${format_scan_text(rep)}")
+        if !(saw_bump && saw_after_with && saw_after_rel && saw_write_atomic && saw_os_replace && saw_path_replace && saw_write_text && saw_write_bytes) {
+            return .Err("T34-2 missed UNLOCKED_RMW (bump=${saw_bump}, after_with=${saw_after_with}, after_rel=${saw_after_rel}, write_atomic=${saw_write_atomic}, os_replace=${saw_os_replace}, path_replace=${saw_path_replace}, write_text=${saw_write_text}, write_bytes=${saw_write_bytes}):\n${format_scan_text(rep)}")
         }
         .Ok("UNLOCKED_RMW catches read-modify-write through atomic_write, write_atomic, os.replace, and Path.replace with 0 FPs on locked controls")
     } catch {
@@ -1884,15 +1896,19 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
 
         let bad_effect = "async function readSettings(signal) { return 7 }\nuseEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
         let bad_fetch_no_check = "useEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const res = await fetch('/api/settings', { signal: ac.signal })\n    const next = await res.json()\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let bad_wrong_signal = "async function loadSettings(other, state) {\n  const ac = new AbortController();\n  const data = await readSettings(ac.signal);\n  if (other.signal.aborted) return;\n  state.settings = data;\n}\n"
         let clean_aborted_return = "async function readSettings(signal) { return 7 }\nuseEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (ac.signal.aborted) return\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
         let clean_aborted_if = "useEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (!ac.signal.aborted) setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let clean_destructured_signal = "async function loadSettings(state) {\n  const ac = new AbortController();\n  const { signal } = ac;\n  const data = await readSettings(signal);\n  if (signal.aborted) return;\n  state.settings = data;\n}\n"
         let clean_cancelled_and_seq = "let seq = 0\nuseEffect(() => {\n  let cancelled = false\n  const cur = ++seq\n  async function load() {\n    const next = await readSettings()\n    if (cancelled || cur !== seq) return\n    setState(next)\n  }\n  load()\n  return () => { cancelled = true }\n}, [])\n"
 
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("effect.js", bad_effect),
             ("effect_fetch.js", bad_fetch_no_check),
+            ("effect_wrong_signal.js", bad_wrong_signal),
             ("clean_aborted_return.js", clean_aborted_return),
             ("clean_aborted_if.js", clean_aborted_if),
+            ("clean_destructured_signal.js", clean_destructured_signal),
             ("clean_cancelled_seq.js", clean_cancelled_and_seq),
         ])?
 
@@ -1905,6 +1921,7 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
 
         let saw_effect = false
         let saw_fetch = false
+        let saw_wrong_signal = false
         for f in rep.findings {
             if path_basename(f.file).starts_with("clean_") {
                 return .Err("T34-3 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
@@ -1912,6 +1929,7 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
             if f.hazard == "CANCELLED_STATE_COMMIT" {
                 if f.file == "effect.js" { saw_effect = true }
                 if f.file == "effect_fetch.js" { saw_fetch = true }
+                if f.file == "effect_wrong_signal.js" && f.severity == "HIGH" { saw_wrong_signal = true }
                 let .Some(p) = f.proof else {
                     return .Err("T34-3 expected STALE_ASYNC_OVERWRITE proof on CANCELLED_STATE_COMMIT")
                 }
@@ -1920,8 +1938,8 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
                 }
             }
         }
-        if !(saw_effect && saw_fetch) {
-            return .Err("T34-3 missed CANCELLED_STATE_COMMIT (effect=${saw_effect}, fetch=${saw_fetch}):\n${format_scan_text(rep)}")
+        if !(saw_effect && saw_fetch && saw_wrong_signal) {
+            return .Err("T34-3 missed CANCELLED_STATE_COMMIT (effect=${saw_effect}, fetch=${saw_fetch}, wrong_signal=${saw_wrong_signal}):\n${format_scan_text(rep)}")
         }
         .Ok("CANCELLED_STATE_COMMIT requires explicit post-await abort/cancel check even when ac.signal is passed as argument, with 0 FPs on guarded controls")
     } catch {
@@ -2113,4 +2131,111 @@ test "torture_34_5_cli_help_fail_on_and_critical_consistency" {
     let r = t34_5_cli_help_fail_on_and_critical_consistency()
     if r is .Err(msg) { dbg(msg.clone()) }
     assert r is .Ok(_)
+}
+
+test "qa_audit_4_scoped_python_lock_defs_and_shadowing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa-py-lock-scope-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mod_shadow = "from contextlib import nullcontext\nfrom threading import Lock\na, b = Lock(), Lock()\ndef f1():\n    with a:\n        with b:\n            work()\ndef f2():\n    a, b = nullcontext(), nullcontext()\n    with b:\n        with a:\n            work()\n"
+        let fn_local_shadow = "from contextlib import nullcontext\nfrom threading import Lock\ndef f1():\n    a = Lock()\n    b = Lock()\n    with a:\n        with b:\n            work()\ndef f2():\n    a, b = nullcontext(), nullcontext()\n    with b:\n        with a:\n            work()\n"
+        let param_shadow = "from threading import Lock\na, b = Lock(), Lock()\ndef f1():\n    with a:\n        with b:\n            work()\ndef f2(a, b):\n    with b:\n        with a:\n            work()\n"
+        let class_isolated = "from contextlib import nullcontext\nfrom threading import Lock\nclass Vault:\n    def __init__(self):\n        self.p = Lock()\n        self.q = Lock()\n    def f1(self):\n        with self.p:\n            with self.q:\n                work()\nclass SafeBox:\n    def __init__(self):\n        self.p = nullcontext()\n        self.q = nullcontext()\n    def f2(self):\n        with self.q:\n            with self.p:\n                work()\n"
+        let real_typed_param_inv = "from threading import Lock, RLock\na, b = Lock(), Lock()\ndef f1():\n    with a:\n        with b:\n            work()\ndef f2(a: Lock, b: RLock):\n    with b:\n        with a:\n            work()\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_mod_shadow.py", mod_shadow),
+            ("clean_fn_local_shadow.py", fn_local_shadow),
+            ("clean_param_shadow.py", param_shadow),
+            ("clean_class_isolated.py", class_isolated),
+            ("real_typed_param_inv.py", real_typed_param_inv),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let saw_real = false
+        for f in rep.findings {
+            assert !path_basename(f.file).starts_with("clean_")
+            if f.file == "real_typed_param_inv.py" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" {
+                saw_real = true
+            }
+        }
+        assert saw_real
+    }
+}
+
+test "qa_audit_5_block_scoped_rmw_lock_protection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa-rmw-scope-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let after_with = "import json\ndef bump(path, lock):\n    with lock:\n        pass\n    data = json.loads(path.read_text())\n    data[\"n\"] += 1\n    atomic_write(path, json.dumps(data))\n"
+        let after_release = "import json\ndef bump_rel(path, lock):\n    lock.acquire()\n    lock.release()\n    data = json.loads(path.read_text())\n    data[\"n\"] += 1\n    atomic_write(path, json.dumps(data))\n"
+        let split_locks = "import json\ndef bump_split(path, lock):\n    with lock:\n        data = json.loads(path.read_text())\n    data[\"n\"] += 1\n    with lock:\n        atomic_write(path, json.dumps(data))\n"
+        let clean_wrapped = "import json\ndef bump_ok(path, lock):\n    with lock:\n        data = json.loads(path.read_text())\n        data[\"n\"] += 1\n        atomic_write(path, json.dumps(data))\n\ndef bump_acq_ok(path, lock):\n    lock.acquire()\n    try:\n        data = json.loads(path.read_text())\n        data[\"n\"] += 1\n        atomic_write(path, json.dumps(data))\n    finally:\n        lock.release()\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("after_with.py", after_with),
+            ("after_release.py", after_release),
+            ("split_locks.py", split_locks),
+            ("clean_wrapped.py", clean_wrapped),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let saw_with = false
+        let saw_rel = false
+        let saw_split = false
+        for f in rep.findings {
+            assert f.file != "clean_wrapped.py"
+            if f.hazard == "UNLOCKED_RMW" && f.severity == "HIGH" {
+                if f.file == "after_with.py" { saw_with = true }
+                if f.file == "after_release.py" { saw_rel = true }
+                if f.file == "split_locks.py" { saw_split = true }
+            }
+        }
+        assert saw_with
+        assert saw_rel
+        assert saw_split
+    }
+}
+
+test "qa_audit_6_signal_matched_post_await_abort_guard" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa-signal-match-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_other = "async function load(other, state) {\n  const ac = new AbortController();\n  const data = await readSettings(ac.signal);\n  if (other.signal.aborted) return;\n  state.settings = data;\n}\n"
+        let bad_other_throw = "async function load2(other, state) {\n  const ac = new AbortController();\n  const res = await fetch('/api/settings', { signal: ac.signal });\n  const data = await res.json();\n  other.signal.throwIfAborted();\n  state.settings = data;\n}\n"
+        let bad_other_destruct = "async function load3(other, state) {\n  const ac = new AbortController();\n  const { signal } = ac;\n  const data = await readSettings(signal);\n  if (other.signal.aborted) return;\n  state.settings = data;\n}\n"
+        let clean_matching = "async function loadOk(state) {\n  const ac = new AbortController();\n  const data = await readSettings(ac.signal);\n  if (ac.signal.aborted) return;\n  state.settings = data;\n}\nasync function loadOkDestruct(state) {\n  const ac = new AbortController();\n  const { signal } = ac;\n  const data = await fetch('/api/settings', { signal });\n  if (signal.aborted) return;\n  state.settings = data;\n}\nasync function loadOkAliasThrow(state) {\n  const ac = new AbortController();\n  const sig = ac.signal;\n  const data = await readSettings(sig);\n  ac.signal.throwIfAborted();\n  state.settings = data;\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_other.js", bad_other),
+            ("bad_other_throw.js", bad_other_throw),
+            ("bad_other_destruct.js", bad_other_destruct),
+            ("clean_matching.js", clean_matching),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let saw_other = false
+        let saw_throw = false
+        let saw_destruct = false
+        for f in rep.findings {
+            assert f.file != "clean_matching.js"
+            if f.hazard == "CANCELLED_STATE_COMMIT" && f.severity == "HIGH" {
+                if f.file == "bad_other.js" { saw_other = true }
+                if f.file == "bad_other_throw.js" { saw_throw = true }
+                if f.file == "bad_other_destruct.js" { saw_destruct = true }
+            }
+        }
+        assert saw_other
+        assert saw_throw
+        assert saw_destruct
+    }
 }
