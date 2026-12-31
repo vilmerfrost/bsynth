@@ -485,6 +485,49 @@ priv fn f58_extract_bracket_key(code: str, start_after_ls: u64) -> str {
     }
 }
 
+/// Whole-file stateful JS/TS/Vue line cleaner that preserves exact byte offsets between each
+/// comment-stripped `SourceLine.code` and its whole-file string/template/regex-masked counterpart.
+/// Literal text inside multiline backtick template literals is masked across lines while `${...}`
+/// interpolation code and code after the closing backtick remain intact.
+priv fn f58_clean_js_lines_with_stripped(raw_text: str, lang: SourceLang) -> Vec<(SourceLine, str)> {
+    let eff_text = if lang == .Vue {
+        let (masked, _) = extract_vue_script_masked(raw_text)
+        masked
+    } else {
+        raw_text.clone()
+    }
+    let cleaned = js_strip_comments_and_mask_regexes(eff_text)
+    let stripped_all = web_strip_strings(cleaned)
+    let orig_lines = eff_text.lines()
+    let clean_lines = cleaned.lines()
+    let strip_lines = stripped_all.lines()
+    let out = Vec.new<(SourceLine, str)>()
+    for idx in 0..clean_lines.len() {
+        let cln = clean_lines[idx]
+        let cn = cln.len()
+        let lead: u64 = 0u64
+        while lead < cn && (cln.byte(lead) == 32u8 || cln.byte(lead) == 9u8 || cln.byte(lead) == 13u8) {
+            lead += 1u64
+        }
+        let tail_end = cn
+        while tail_end > lead && (cln.byte(tail_end - 1u64) == 32u8 || cln.byte(tail_end - 1u64) == 9u8 || cln.byte(tail_end - 1u64) == 13u8) {
+            tail_end -= 1u64
+        }
+        if tail_end > lead {
+            let line_no = idx + 1u64
+            let code = cln[lead..tail_end].clone()
+            let raw_ln = if idx < orig_lines.len() { orig_lines[idx] } else { cln }
+            let stripped = if idx < strip_lines.len() && tail_end <= strip_lines[idx].len() {
+                strip_lines[idx][lead..tail_end].clone()
+            } else {
+                web_strip_strings(code)
+            }
+            out.push((SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() }, stripped))
+        }
+    }
+    out
+}
+
 priv fn analyze_multi_tab_identity_race(
     rel_file: str,
     lang: SourceLang,
@@ -493,20 +536,22 @@ priv fn analyze_multi_tab_identity_race(
 ) {
     if lang != .JsTs && lang != .Vue { return }
     if !raw_text.contains("localStorage") { return }
-    let slines = f58_clean_lines(raw_text, lang)
-    if slines.is_empty() || f58_has_cross_tab_guard(slines) { return }
+    let pairs = f58_clean_js_lines_with_stripped(raw_text, lang)
+    if pairs.is_empty() { return }
+    let slines = Vec.with_capacity<SourceLine>(pairs.len())
+    for (ln, _) in pairs { slines.push(ln.clone()) }
+    if f58_has_cross_tab_guard(slines) { return }
 
     let fn_name = "<module>"
     let cached_read: Option<(u64, str, str)> = .None
     let reported_lines = Vec.new<u64>()
 
-    for idx in 0..slines.len() {
-        let ln = slines[idx]
-        let stripped = web_strip_strings(ln.code)
-        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+    for idx in 0..pairs.len() {
+        let (ln, stripped) = pairs[idx]
+        if web_detect_async_fn_header(stripped) is .Some(nm) {
             fn_name = nm
             cached_read = .None
-        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+        } else if detect_fn_header(stripped, .JsTs) is .Some(nm) {
             fn_name = nm
             cached_read = .None
         }
@@ -1508,40 +1553,59 @@ priv fn f58_brace_delta_and_min(stripped: str) -> (i64, i64) {
     (cur, min_d)
 }
 
-priv fn f58_js_is_inline_guarded_commit(
-    trimmed: str,
+priv fn f58_js_stmt_is_inline_guarded_commit(
+    stmt: str,
     has_current_flag: bool,
     has_counter_inc: bool,
     expected_signals: Vec<str>,
     aborted_aliases: Vec<(str, str)>,
     stale_aborted_vars: Vec<str>,
 ) -> bool {
-    let low = to_ascii_lower(trimmed)
+    let low = to_ascii_lower(stmt)
     if low.starts_with("console.") || low.starts_with("logger.") { return false }
-    if !f58_js_line_has_state_commit(trimmed) { return false }
-    // Logical AND guard: `!ac.signal.aborted && setItems(data)` (also `ok && !ac.signal.aborted && setItems(data)`)
-    let and_parts = f58_split_top_level_logical(trimmed, 38u8)
-    if and_parts.len() > 1u64 {
+    if !f58_js_line_has_state_commit(stmt) { return false }
+    let or_parts = f58_split_top_level_logical(stmt, 124u8)
+    if or_parts.len() > 1u64 {
+        // Logical OR guard: `ac.signal.aborted || setItems(data)` (RHS runs only when LHS is false).
         let commit_idx: Option<u64> = .None
-        for pi in 0..and_parts.len() {
-            if f58_js_line_has_state_commit(and_parts[pi]) {
+        for pi in 0..or_parts.len() {
+            if f58_js_line_has_state_commit(or_parts[pi]) {
                 commit_idx = .Some(pi)
                 break
             }
         }
         if commit_idx is .Some(ci) && ci > 0u64 {
             let lhs_parts = Vec.new<str>()
-            for k in 0..ci { lhs_parts.push(and_parts[k].clone()) }
-            let lhs = std.text.join(lhs_parts, " && ")
+            for k in 0..ci { lhs_parts.push(or_parts[k].clone()) }
+            let lhs = std.text.join(lhs_parts, " || ")
             let pol = f58_js_classify_cancel_polarity(lhs, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
-            if pol == .AbortedFalse { return true }
+            if pol == .AbortedTrue { return true }
+        }
+    } else {
+        // Logical AND guard: `!ac.signal.aborted && setItems(data)` (also `ok && !ac.signal.aborted && setItems(data)`)
+        let and_parts = f58_split_top_level_logical(stmt, 38u8)
+        if and_parts.len() > 1u64 {
+            let commit_idx: Option<u64> = .None
+            for pi in 0..and_parts.len() {
+                if f58_js_line_has_state_commit(and_parts[pi]) {
+                    commit_idx = .Some(pi)
+                    break
+                }
+            }
+            if commit_idx is .Some(ci) && ci > 0u64 {
+                let lhs_parts = Vec.new<str>()
+                for k in 0..ci { lhs_parts.push(and_parts[k].clone()) }
+                let lhs = std.text.join(lhs_parts, " && ")
+                let pol = f58_js_classify_cancel_polarity(lhs, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
+                if pol == .AbortedFalse { return true }
+            }
         }
     }
     // Ternary guard: `!ac.signal.aborted ? setItems(data) : null` OR `ac.signal.aborted ? log() : setItems(data)`
-    if find_substr(trimmed, "?") is .Some(qp) {
-        if !(qp + 1u64 < trimmed.len() && (trimmed.byte(qp + 1u64) == 46u8 || trimmed.byte(qp + 1u64) == 63u8)) {
-            let lhs = trimmed[0..qp].trim()
-            let rhs = trimmed[(qp + 1u64)..trimmed.len()].trim()
+    if find_substr(stmt, "?") is .Some(qp) {
+        if !(qp + 1u64 < stmt.len() && (stmt.byte(qp + 1u64) == 46u8 || stmt.byte(qp + 1u64) == 63u8)) {
+            let lhs = stmt[0..qp].trim()
+            let rhs = stmt[(qp + 1u64)..stmt.len()].trim()
             let pol = f58_js_classify_cancel_polarity(lhs, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
             if find_substr(rhs, ":") is .Some(cp) {
                 let then_arm = rhs[0..cp].trim()
@@ -1556,6 +1620,65 @@ priv fn f58_js_is_inline_guarded_commit(
         }
     }
     false
+}
+
+priv fn f58_js_is_inline_guarded_commit(
+    trimmed: str,
+    has_current_flag: bool,
+    has_counter_inc: bool,
+    expected_signals: Vec<str>,
+    aborted_aliases: Vec<(str, str)>,
+    stale_aborted_vars: Vec<str>,
+) -> bool {
+    if !f58_js_line_has_state_commit(trimmed) { return false }
+    // Evaluate `;`-separated statements independently so `!ac.signal.aborted && log(data); setItems(data);`
+    // only guards `log(data)` and NEVER excuses a subsequent unconditional `setItems(data);`.
+    let stmts = lc_split_top_level_semis(trimmed)
+    let saw_commit = false
+    for raw_stmt in stmts {
+        let stmt = raw_stmt.trim()
+        if stmt.is_empty() { continue }
+        if f58_js_line_has_state_commit(stmt) {
+            saw_commit = true
+            if !f58_js_stmt_is_inline_guarded_commit(
+                stmt, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars
+            ) {
+                return false
+            }
+        }
+    }
+    saw_commit
+}
+
+priv fn f58_collect_js_fn_header_norm(blk_lines: Vec<SourceLine>) -> str {
+    if blk_lines.is_empty() { return "" }
+    let buf = ""
+    let pdepth: i64 = 0i64
+    let saw_open = false
+    let limit = if blk_lines.len() < 20u64 { blk_lines.len() } else { 20u64 }
+    for i in 0..limit {
+        let part = f58_strip_opt_chain(web_strip_strings(blk_lines[i].code).trim())
+        if !buf.is_empty() { buf.push(" ") }
+        buf.push(part)
+        let stop_body = for k in 0..part.len() {
+            let b = part.byte(k)
+            if b == 40u8 {
+                saw_open = true
+                pdepth += 1i64
+            } else if b == 41u8 {
+                if pdepth > 0i64 { pdepth -= 1i64 }
+            } else if b == 123u8 {
+                // Stop if we entered the function body `{` (or an effect callback `=> {` on line 0).
+                if pdepth == 0i64 || (i == 0u64 && part.contains("=>")) {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if stop_body || (saw_open && pdepth <= 0i64) { break }
+    }
+    buf
 }
 
 priv fn f58_js_line_has_state_commit(stripped: str) -> bool {
@@ -1600,7 +1723,7 @@ priv fn f58_check_js_cancellable_block(
     let signal_params = Vec.new<str>()
     let signal_aliases = file_signal_aliases.clone()
     if !blk_lines.is_empty() {
-        let hdr_norm = f58_strip_opt_chain(web_strip_strings(blk_lines[0].code).trim())
+        let hdr_norm = f58_collect_js_fn_header_norm(blk_lines)
         f58_parse_js_fn_header_signal_params(hdr_norm, mut controllers, mut signal_params)
     }
 
@@ -1926,14 +2049,27 @@ priv fn analyze_cancelled_state_commit_js(
         if web_line_in_spans(slines[fi].line_no, effect_spans) { fi += 1u64; continue }
         if web_detect_async_fn_header(slines[fi].code) is .Some(fn_name) {
             let depth: i64 = 0i64
+            let pdepth: i64 = 0i64
             let saw_open = false
             let blk = Vec.new<SourceLine>()
             let j = fi
             while j < n && j < fi + 120u64 {
                 blk.push(slines[j].clone())
-                let (d, op) = count_braces_outside_strings(slines[j].code)
-                if op { saw_open = true }
-                depth = depth + d
+                let jstripped = web_strip_strings(slines[j].code)
+                for k in 0..jstripped.len() {
+                    let b = jstripped.byte(k)
+                    if !saw_open {
+                        if b == 40u8 { pdepth += 1i64 }
+                        else if b == 41u8 { if pdepth > 0i64 { pdepth -= 1i64 } }
+                        else if b == 123u8 && pdepth == 0i64 {
+                            saw_open = true
+                            depth = 1i64
+                        }
+                    } else {
+                        if b == 123u8 { depth += 1i64 }
+                        else if b == 125u8 { depth -= 1i64 }
+                    }
+                }
                 if saw_open && depth <= 0i64 { break }
                 j += 1u64
             }

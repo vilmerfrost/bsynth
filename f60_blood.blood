@@ -660,11 +660,34 @@ priv fn f60_line_indexes_col_with(stripped: str, col: str, cname: str) -> bool {
     false
 }
 
+priv fn f60_find_bounds_lt_polarity(stripped: str, col: str, cname: str, want_negated: bool) -> bool {
+    let patterns = [
+        "${cname} < ${col}.len()",
+        "${cname}<${col}.len()",
+        "${col}.len() > ${cname}",
+        "${col}.len()>${cname}",
+    ]
+    let slen = stripped.len()
+    for pat in patterns {
+        let plen = pat.len()
+        let pos: u64 = 0u64
+        while pos + plen <= slen {
+            let .Some(rel) = find_substr(stripped[pos..slen], pat) else { break }
+            let at = pos + rel
+            let j = at
+            while j > 0u64 && (stripped.byte(j - 1u64) == 32u8 || stripped.byte(j - 1u64) == 9u8 || stripped.byte(j - 1u64) == 40u8) {
+                j -= 1u64
+            }
+            let is_neg = j > 0u64 && stripped.byte(j - 1u64) == 33u8
+            if is_neg == want_negated { return true }
+            pos = at + 1u64
+        }
+    }
+    false
+}
+
 priv fn f60_line_has_bounds_lt_check(stripped: str, col: str, cname: str) -> bool {
-    stripped.contains("${cname} < ${col}.len()")
-        || stripped.contains("${cname}<${col}.len()")
-        || stripped.contains("${col}.len() > ${cname}")
-        || stripped.contains("${col}.len()>${cname}")
+    f60_find_bounds_lt_polarity(stripped, col, cname, false)
 }
 
 priv fn f60_line_has_bounds_ge_exit(blk: FnBlock, k: u64, stripped: str, col: str, cname: str) -> bool {
@@ -672,6 +695,7 @@ priv fn f60_line_has_bounds_ge_exit(blk: FnBlock, k: u64, stripped: str, col: st
         || stripped.contains("${cname}>=${col}.len()")
         || stripped.contains("${col}.len() <= ${cname}")
         || stripped.contains("${col}.len()<=${cname}")
+        || f60_find_bounds_lt_polarity(stripped, col, cname, true)
     if !has_ge { return false }
     if stripped.contains("return") || stripped.contains("break") || stripped.contains("continue") || stripped.contains("fail ") {
         return true
@@ -685,6 +709,18 @@ priv fn f60_line_has_bounds_ge_exit(blk: FnBlock, k: u64, stripped: str, col: st
     false
 }
 
+priv fn f60_same_line_lt_guards_index(cur_stripped: str, col: str, cname: str) -> bool {
+    if !f60_line_has_bounds_lt_check(cur_stripped, col, cname) { return false }
+    let needle = "${col}[${cname}]"
+    let .Some(use_pos) = find_substr(cur_stripped, needle) else { return true }
+    // Ensure `rows[i]` is NOT after a closed `}` of an earlier `if i < rows.len() { return 0 }; rows[i]`.
+    let before = cur_stripped[0..use_pos]
+    if find_substr(before, "}") is .Some(close_pos) {
+        return f60_line_has_bounds_lt_check(before[(close_pos + 1u64)..before.len()], col, cname)
+    }
+    true
+}
+
 priv fn f60_is_index_bounds_guarded(
     blk: FnBlock,
     drop_idx: u64,
@@ -693,14 +729,8 @@ priv fn f60_is_index_bounds_guarded(
     cname: str,
 ) -> bool {
     let cur_stripped = strip_string_literals(blk.lines[use_idx].code)
-    if f60_line_has_bounds_lt_check(cur_stripped, col, cname) {
+    if f60_same_line_lt_guards_index(cur_stripped, col, cname) {
         return true
-    }
-    if use_idx > 0u64 {
-        let prev_stripped = strip_string_literals(blk.lines[use_idx - 1u64].code)
-        if f60_line_has_bounds_lt_check(prev_stripped, col, cname) {
-            return true
-        }
     }
     if use_idx <= drop_idx + 1u64 { return false }
     for k in (drop_idx + 1u64)..use_idx {
@@ -713,7 +743,11 @@ priv fn f60_is_index_bounds_guarded(
             if saw_open && d0 > 0i64 {
                 let depth = d0
                 let still_open = for m in (k + 1u64)..use_idx {
-                    let (dm, _) = count_braces_outside_strings(blk.lines[m].code)
+                    let ms = strip_string_literals(blk.lines[m].code)
+                    let (dm, min_dm) = f58_brace_delta_and_min(ms)
+                    if depth + min_dm <= 0i64 {
+                        break false
+                    }
                     depth = depth + dm
                     if depth <= 0i64 {
                         break false
@@ -721,7 +755,12 @@ priv fn f60_is_index_bounds_guarded(
                 } else {
                     true
                 }
-                if still_open { return true }
+                if still_open {
+                    // If `use_idx` starts with `} else {`, we exited the `if i < rows.len()` block!
+                    if !cur_stripped.trim().starts_with("}") {
+                        return true
+                    }
+                }
             }
         }
     }

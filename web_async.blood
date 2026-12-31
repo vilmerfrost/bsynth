@@ -82,6 +82,16 @@ priv fn web_strip_strings(code: str) -> str {
                 i = i + 2u64
                 continue
             }
+            if b == 10u8 {
+                if js_state != 3u8 && !esc {
+                    js_state = 0u8
+                    vue_js_on_literal_end(mut st)
+                }
+                esc = false
+                out.push_byte(10u8)
+                i = i + 1u64
+                continue
+            }
             if esc {
                 esc = false
                 out.push_byte(32u8)

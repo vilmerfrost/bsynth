@@ -2557,8 +2557,75 @@ priv fn fn_has_fsync_guard(body_lower: str) -> bool {
     ])
 }
 
+priv fn has_fencing_word_use(body_lower: str, word: str) -> bool {
+    let n = body_lower.len()
+    let w = word.len()
+    if n < w { return false }
+    let pos: u64 = 0u64
+    while pos + w <= n {
+        let .Some(rel) = find_substr(body_lower[pos..n], word) else { break }
+        let at = pos + rel
+        let after = at + w
+        // Require strict identifier boundaries so `api_version = 1` or `auth_token` never matches bare `version`/`token`.
+        let left_ok = at == 0u64 || !is_ident_byte(body_lower.byte(at - 1u64))
+        let right_ok = after >= n || !is_ident_byte(body_lower.byte(after))
+        if left_ok && right_ok {
+            // Check right side: comparison (`==`, `!=`, `<`, `>`), increment (`+= 1`, `+ 1`), or keyword arg (`=`).
+            let r = after
+            while r < n && (body_lower.byte(r) == 32u8 || body_lower.byte(r) == 9u8) { r += 1u64 }
+            if r < n {
+                let rb = body_lower.byte(r)
+                let r2 = if r + 1u64 < n { body_lower.byte(r + 1u64) } else { 0u8 }
+                // Comparison: `version ==`, `version !=`, `version <`, `version >`
+                if (rb == 61u8 && r2 == 61u8)
+                    || (rb == 33u8 && r2 == 61u8)
+                    || rb == 60u8
+                    || rb == 62u8
+                {
+                    return true
+                }
+                // Monotonic increment: `version +=` or `version + 1`
+                if rb == 43u8 && (r2 == 61u8 || (r + 1u64 < n && body_lower[r..n].trim().starts_with("+ 1")) || r2 == 49u8) {
+                    return true
+                }
+                // Keyword argument in a call: `store.write(k, v, version=ver)` or `check(token=tok)`
+                // Require `(` or `,` immediately before `word` (ignoring spaces), NEVER a standalone assignment `version = 1`.
+                if rb == 61u8 && r2 != 61u8 {
+                    let l = at
+                    while l > 0u64 && (body_lower.byte(l - 1u64) == 32u8 || body_lower.byte(l - 1u64) == 9u8) {
+                        l -= 1u64
+                    }
+                    if l > 0u64 && (body_lower.byte(l - 1u64) == 40u8 || body_lower.byte(l - 1u64) == 44u8) {
+                        return true
+                    }
+                }
+            }
+            // Check left side: `== version`, `!= version`, `< version`, `> version`
+            let l = at
+            while l > 0u64 && (body_lower.byte(l - 1u64) == 32u8 || body_lower.byte(l - 1u64) == 9u8) {
+                l -= 1u64
+            }
+            if l >= 2u64 {
+                let lb1 = body_lower.byte(l - 1u64)
+                let lb2 = body_lower.byte(l - 2u64)
+                if (lb2 == 61u8 && lb1 == 61u8)
+                    || (lb2 == 33u8 && lb1 == 61u8)
+                    || (lb2 == 60u8 && lb1 == 61u8)
+                    || (lb2 == 62u8 && lb1 == 61u8)
+                    || lb1 == 60u8
+                    || lb1 == 62u8
+                {
+                    return true
+                }
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
 priv fn fn_has_fencing_guard(body_lower: str) -> bool {
-    has_any_marker(body_lower, [
+    if has_any_marker(body_lower, [
         "next_fence",
         "fencing",
         "fence_token",
@@ -2593,18 +2660,11 @@ priv fn fn_has_fencing_guard(body_lower: str) -> bool {
         "lease_version",
         "state_version",
         "row_version",
-        "version=",
-        "version =",
-        "version ==",
-        "version !=",
-        "== version",
-        "!= version",
-        "token ==",
-        "token !=",
-        "== token",
-        "!= token",
         "token_version",
-    ])
+    ]) {
+        return true
+    }
+    has_fencing_word_use(body_lower, "version") || has_fencing_word_use(body_lower, "token")
 }
 
 priv fn py_call_window_lower(lines: Vec<SourceLine>, idx: u64) -> str {
@@ -2651,7 +2711,119 @@ priv fn is_py_ttl_lease_acquire(lines: Vec<SourceLine>, idx: u64) -> bool {
     false
 }
 
-priv fn is_py_lease_protected_mutation(code: str, low: str) -> bool {
+priv fn py_extract_execute_sql_literal(src: str, open_paren_pos: u64) -> Option<str> {
+    let n = src.len()
+    let i = open_paren_pos + 1u64
+    while i < n && (src.byte(i) == 32u8 || src.byte(i) == 9u8) { i += 1u64 }
+    if i >= n { return .None }
+    // Allow up to 2 Python string prefix letters (`f`, `r`, `b`, `u`, `rf`, `fr`, `rb`, `br`) before a quote.
+    let qpos = i
+    let pcount: u64 = 0u64
+    while qpos < n && pcount < 2u64 {
+        let lb = std.text.ascii_lower(src.byte(qpos))
+        if lb == 102u8 || lb == 114u8 || lb == 98u8 || lb == 117u8 {
+            qpos += 1u64
+            pcount += 1u64
+        } else {
+            break
+        }
+    }
+    if qpos >= n { return .None }
+    let q = src.byte(qpos)
+    if q != 34u8 && q != 39u8 { return .None }
+    let is_triple = qpos + 2u64 < n && src.byte(qpos + 1u64) == q && src.byte(qpos + 2u64) == q
+    let start = if is_triple { qpos + 3u64 } else { qpos + 1u64 }
+    let j = start
+    let esc = false
+    while j < n {
+        let bj = src.byte(j)
+        if esc { esc = false; j += 1u64; continue }
+        if bj == 92u8 { esc = true; j += 1u64; continue }
+        if is_triple {
+            if bj == q && j + 2u64 < n && src.byte(j + 1u64) == q && src.byte(j + 2u64) == q {
+                return .Some(src[start..j].clone())
+            }
+        } else if bj == q {
+            return .Some(src[start..j].clone())
+        }
+        j += 1u64
+    }
+    if is_triple && start < n {
+        return .Some(src[start..n].clone())
+    }
+    .None
+}
+
+priv fn sql_literal_is_readonly(sql_raw: str) -> bool {
+    let s = to_ascii_lower(sql_raw).trim()
+    while s.starts_with("(") { s = s[1..s.len()].trim() }
+    if s.is_empty() { return false }
+    let wend: u64 = 0u64
+    while wend < s.len() && is_ident_byte(s.byte(wend)) { wend += 1u64 }
+    let first_word = s[0..wend]
+    let mutating_verbs = [
+        "insert", "update", "delete", "merge", "upsert", "replace",
+        "create", "drop", "alter", "truncate",
+    ]
+    if first_word == "select" || first_word == "show" || first_word == "describe"
+        || first_word == "desc" || first_word == "explain"
+    {
+        // Reject stacked multi-statement SQL like `SELECT 1; UPDATE ...`
+        if find_substr(s, ";") is .Some(sp) {
+            let tail = s[(sp + 1u64)..s.len()]
+            for mv in mutating_verbs {
+                if has_ident_word(tail, mv) { return false }
+            }
+        }
+        return true
+    }
+    if first_word == "with" {
+        for mv in mutating_verbs {
+            if has_ident_word(s, mv) { return false }
+        }
+        return has_ident_word(s, "select")
+    }
+    false
+}
+
+priv fn py_execute_is_mutating(code: str, raw: str) -> bool {
+    let low = to_ascii_lower(code)
+    let raw_low = to_ascii_lower(raw)
+    let n = low.len()
+    let pos: u64 = 0u64
+    let saw_exec = false
+    while pos + 9u64 <= n {
+        let .Some(rel) = find_substr(low[pos..n], ".execute(") else { break }
+        let at = pos + rel
+        saw_exec = true
+        let sql_opt: Option<str> = match py_extract_execute_sql_literal(code, at + 8u64) {
+            .Some(lit) => .Some(lit),
+            .None => {
+                // Fallback to `raw` in case single-line triple-quoted SQL was masked in `code`.
+                match find_substr(raw_low, ".execute(") {
+                    .Some(rat) => py_extract_execute_sql_literal(raw, rat + 8u64),
+                    .None => .None,
+                }
+            },
+        }
+        match sql_opt {
+            .Some(sql_lit) => {
+                if !sql_literal_is_readonly(sql_lit) {
+                    return true
+                }
+            },
+            .None => {
+                // Dynamic / non-literal SQL expression: conservatively treat as mutating.
+                return true
+            },
+        }
+        pos = at + 9u64
+    }
+    if !saw_exec { return false }
+    false
+}
+
+priv fn is_py_lease_protected_mutation(code: str, low: str, raw: str) -> bool {
     let t = low.trim()
     if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ")
         || t.starts_with("if ") || t.starts_with("elif ") || t.starts_with("while ")
@@ -2669,7 +2841,7 @@ priv fn is_py_lease_protected_mutation(code: str, low: str) -> bool {
     if is_takeover_mutation(code, .Python) {
         return true
     }
-    has_any_marker(t, [
+    if has_any_marker(t, [
         "persist(", ".persist(",
         ".write(", "write(", "write_state(", "write_record(", "write_data(", "write_row(", "write_value(",
         ".save(", "save(", "save_state(", "save_record(", "save_data(",
@@ -2677,8 +2849,14 @@ priv fn is_py_lease_protected_mutation(code: str, low: str) -> bool {
         ".commit(", "commit(",
         ".upsert(", "upsert(",
         ".set_state(", "set_state(",
-        ".put(", ".store(", ".execute(",
-    ])
+        ".put(", ".store(",
+    ]) {
+        return true
+    }
+    if t.contains(".execute(") {
+        return py_execute_is_mutating(code, raw)
+    }
+    false
 }
 
 priv fn is_ttl_or_stale_check(line_lower: str) -> bool {
@@ -4015,7 +4193,7 @@ priv fn analyze_fn_block(
                 if first_py_lease_line is .Some(lline) {
                     if ln.line_no > lline
                         && (ln.line_no - lline) <= 45u64
-                        && is_py_lease_protected_mutation(code, low)
+                        && is_py_lease_protected_mutation(code, low, ln.raw)
                     {
                         emitted_lease_here = true
                         first_py_lease_line = .None
@@ -6000,6 +6178,7 @@ priv fn mask_python_triple_strings_and_comments(raw_text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(n)
     let triple_q: u8 = 0u8
     let triple_is_fstr = false
+    let triple_is_raw = false
     let triple_f_depth: u64 = 0u64
     let sq_quote: u8 = 0u8
     let esc = false
@@ -6040,21 +6219,44 @@ priv fn mask_python_triple_strings_and_comments(raw_text: str) -> str {
                 i = i + 1u64
                 continue
             }
-            if esc {
-                esc = false
-                out.push_byte(32u8)
-                i = i + 1u64
-                continue
-            }
-            if b == 92u8 {
-                esc = true
-                out.push_byte(32u8)
-                i = i + 1u64
-                continue
+            if triple_is_raw {
+                if b == 92u8 {
+                    // In Python raw strings (`r`/`rf`/`fr`/`rb`/`br`), `\` never escapes `{` or `}`;
+                    // only `\\` and `\"` / `\'` (matching `triple_q`) consume the next byte.
+                    if i + 1u64 < n && (src[i + 1u64] == 92u8 || src[i + 1u64] == triple_q) {
+                        out.push_byte(32u8)
+                        out.push_byte(32u8)
+                        i = i + 2u64
+                        continue
+                    }
+                    out.push_byte(32u8)
+                    i = i + 1u64
+                    continue
+                }
+            } else {
+                if esc {
+                    esc = false
+                    out.push_byte(32u8)
+                    i = i + 1u64
+                    continue
+                }
+                if b == 92u8 {
+                    // Even in non-raw Python f-strings, `\{` does not escape `{` (only `{{` does).
+                    if triple_is_fstr && i + 1u64 < n && src[i + 1u64] == 123u8 {
+                        out.push_byte(32u8)
+                        i = i + 1u64
+                        continue
+                    }
+                    esc = true
+                    out.push_byte(32u8)
+                    i = i + 1u64
+                    continue
+                }
             }
             if b == triple_q && i + 2u64 < n && src[i + 1u64] == triple_q && src[i + 2u64] == triple_q {
                 triple_q = 0u8
                 triple_is_fstr = false
+                triple_is_raw = false
                 out.push_byte(32u8)
                 out.push_byte(32u8)
                 out.push_byte(32u8)
@@ -6112,6 +6314,7 @@ priv fn mask_python_triple_strings_and_comments(raw_text: str) -> str {
         {
             // Check up to 2 string prefix letters (`r`, `f`, `b`, `u`, `rf`, `fr`, etc.) before `i`.
             let is_f = false
+            let is_r = false
             let pstart = i
             while pstart > 0u64 && i - pstart < 2u64 {
                 let pb = std.text.ascii_lower(src[pstart - 1u64])
@@ -6125,10 +6328,12 @@ priv fn mask_python_triple_strings_and_comments(raw_text: str) -> str {
                 for pk in pstart..i {
                     let pb = std.text.ascii_lower(src[pk])
                     if pb == 102u8 { is_f = true }
+                    if pb == 114u8 { is_r = true }
                 }
             }
             triple_q = b
             triple_is_fstr = is_f
+            triple_is_raw = is_r
             triple_f_depth = 0u64
             esc = false
             out.push_byte(32u8)

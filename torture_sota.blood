@@ -2315,6 +2315,134 @@ priv fn t34_7_stress4_lexical_masking_and_recall() -> Result<str, str>
     }
 }
 
+priv fn t34_8_astra_qa_audit_8_repros() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-qa8-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. Unrelated `api_version = 1` must NOT suppress LEASE_WITHOUT_FENCING
+        let bad_api_version = "def run_job(key, data):\n    acquire_lease(key, ttl=20)\n    api_version = 1\n    store.write(key, data)\n"
+        let bad_bare_version_lit = "def run_job(key, data):\n    acquire_lease(key, ttl=20)\n    version = 1\n    store.write(key, data)\n"
+        let clean_version_kwarg = "def run_job(key, data):\n    ver = acquire_lease(key, ttl=20)\n    store.write(key, data, version=ver)\n"
+        let clean_token_cmp = "def run_job(key, data, cur):\n    token = acquire_lease(key, ttl=20)\n    if token == cur:\n        store.write(key, data)\n"
+
+        // 2. Read-only `cursor.execute("SELECT 1")` must NOT trigger LEASE_WITHOUT_FENCING
+        let clean_select_exec = "def ping(key, cursor):\n    acquire_lease(key, ttl=20)\n    cursor.execute(\"SELECT 1\")\n    cursor.execute('SELECT id FROM jobs WHERE k = %s', (key,))\n"
+        let bad_update_exec = "def mutate(key, cursor):\n    acquire_lease(key, ttl=20)\n    cursor.execute(\"UPDATE jobs SET state = 'done' WHERE id = 1\")\n"
+
+        // 3. Single-line `if stop { gate.unlock() }` must detect Blood lock leak
+        let bad_single_if_unlock = "namespace sample\nfn run_cond(mut gate: Gate, stop: bool) {\n    gate.lock()\n    if stop { gate.unlock() }\n    work()\n}\n"
+        let bad_single_match_unlock = "namespace sample\nfn run_match(mut gate: Gate, flag: bool) {\n    gate.lock()\n    match flag { true => gate.unlock(), false => () }\n}\n"
+        let clean_cond_then_uncond = "namespace sample\nfn run_ok(mut gate: Gate, stop: bool) {\n    gate.lock()\n    if stop { gate.unlock(); return }\n    gate.unlock()\n}\n"
+        let clean_after_if_semi = "namespace sample\nfn run_ok2(mut gate: Gate, stop: bool) {\n    gate.lock()\n    if stop { work() }; gate.unlock()\n}\n"
+
+        // 4. Inverted early-exit bounds guard `if i < rows.len() { return 0 }` must detect stale index
+        let bad_inverted_bounds = "namespace demo\npub fn run(mut rows: Vec<i64>, i: u64) -> i64 fails { std.NotFound } {\n    let _ = rows.swap_remove(i)?\n    if i < rows.len() { return 0 }\n    rows[i]\n}\n"
+        let clean_ge_bounds = "namespace demo\npub fn run_ge(mut rows: Vec<i64>, i: u64) -> i64 fails { std.NotFound } {\n    let _ = rows.swap_remove(i)?\n    if i >= rows.len() { return 0 }\n    rows[i]\n}\npub fn run_neg_lt(mut rows: Vec<i64>, i: u64) -> i64 fails { std.NotFound } {\n    let _ = rows.swap_remove(i)?\n    if !(i < rows.len()) { return 0 }\n    rows[i]\n}\npub fn run_le_bounds(mut rows: Vec<i64>, i: u64) -> i64 fails { std.NotFound } {\n    let _ = rows.swap_remove(i)?\n    if rows.len() <= i { return 0 }\n    rows[i]\n}\n"
+
+        // 5. Single-line `!ac.signal.aborted && log(data); setItems(data);` must detect unguarded commit
+        let bad_semi_and_commit = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    !ac.signal.aborted && log(data); setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let clean_semi_and_both = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    !ac.signal.aborted && setItems(data); !ac.signal.aborted && setLoading(false);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+
+        // 6. Multiline function header `signal: AbortSignal` must detect unguarded commit
+        let bad_multiline_sig = "async function load(\n  url: string,\n  signal: AbortSignal\n) {\n  const data = await fetch(url, { signal });\n  setItems(data);\n}\n"
+        let clean_multiline_opt_sig = "async function loadOpt(\n  url: string,\n  signal?: AbortSignal\n) {\n  const data = await fetch(url, { signal });\n  setItems(data);\n}\nasync function loadGuarded(\n  url: string,\n  signal: AbortSignal\n) {\n  const data = await fetch(url, { signal });\n  if (signal.aborted) return;\n  setItems(data);\n}\n"
+
+        // 7. Multiline JS template literal masking: ignore literal text inside, catch after closing backtick & inside ${...}
+        let bad_multiline_tpl_after = "const s = `\nlocalStorage.setItem(\"user\", name)\n`; localStorage.setItem(\"session\", x);\n"
+        let bad_multiline_tpl_interp = "const s = `\nhello $${localStorage.setItem(\"user\", name)}\n`;\n"
+        let clean_multiline_tpl_only = "const s = `\nlocalStorage.setItem(\"user\", name)\n`;\n"
+
+        // 8. Raw Python f-string `rf"""C:\{requests.get(url)}"""` must detect PY_HTTP_NO_TIMEOUT
+        let bad_py_rf_fstr = "import requests\ndef fetch(url):\n    return rf\"\"\"C:\\{requests.get(url)}\"\"\"\n"
+        let bad_py_fr_fstr = "import requests\ndef fetch(url):\n    return fr\"\"\"C:\\{requests.get(url)}\"\"\"\n"
+        let clean_py_rf_escaped_brace = "import requests\ndef fetch(url):\n    return rf\"\"\"C:\\{{requests.get(url)}}\"\"\"\n"
+        let clean_py_raw_non_f = "import requests\ndef fetch(url):\n    return r\"\"\"C:\\{requests.get(url)}\"\"\"\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_api_version.py", bad_api_version),
+            ("bad_bare_version_lit.py", bad_bare_version_lit),
+            ("clean_version_kwarg.py", clean_version_kwarg),
+            ("clean_token_cmp.py", clean_token_cmp),
+            ("clean_select_exec.py", clean_select_exec),
+            ("bad_update_exec.py", bad_update_exec),
+            ("bad_single_if_unlock.blood", bad_single_if_unlock),
+            ("bad_single_match_unlock.blood", bad_single_match_unlock),
+            ("clean_cond_then_uncond.blood", clean_cond_then_uncond),
+            ("clean_after_if_semi.blood", clean_after_if_semi),
+            ("bad_inverted_bounds.blood", bad_inverted_bounds),
+            ("clean_ge_bounds.blood", clean_ge_bounds),
+            ("bad_semi_and_commit.js", bad_semi_and_commit),
+            ("clean_semi_and_both.js", clean_semi_and_both),
+            ("bad_multiline_sig.ts", bad_multiline_sig),
+            ("clean_multiline_opt_sig.ts", clean_multiline_opt_sig),
+            ("bad_multiline_tpl_after.js", bad_multiline_tpl_after),
+            ("bad_multiline_tpl_interp.js", bad_multiline_tpl_interp),
+            ("clean_multiline_tpl_only.js", clean_multiline_tpl_only),
+            ("bad_py_rf_fstr.py", bad_py_rf_fstr),
+            ("bad_py_fr_fstr.py", bad_py_fr_fstr),
+            ("clean_py_rf_escaped_brace.py", clean_py_rf_escaped_brace),
+            ("clean_py_raw_non_f.py", clean_py_raw_non_f),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_api_ver = false
+        let saw_bare_ver = false
+        let saw_upd_exec = false
+        let saw_single_if = false
+        let saw_single_match = false
+        let saw_inv_bounds = false
+        let saw_semi_and = false
+        let saw_multi_sig = false
+        let saw_tpl_after_line3 = false
+        let saw_tpl_after_fp_line2 = false
+        let saw_tpl_interp = false
+        let saw_rf = false
+        let saw_fr = false
+
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-8 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_api_version.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_api_ver = true }
+            if f.file == "bad_bare_version_lit.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_bare_ver = true }
+            if f.file == "bad_update_exec.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_upd_exec = true }
+            if f.file == "bad_single_if_unlock.blood" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_single_if = true }
+            if f.file == "bad_single_match_unlock.blood" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_single_match = true }
+            if f.file == "bad_inverted_bounds.blood" && f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { saw_inv_bounds = true }
+            if f.file == "bad_semi_and_commit.js" && f.hazard == "CANCELLED_STATE_COMMIT" { saw_semi_and = true }
+            if f.file == "bad_multiline_sig.ts" && f.hazard == "CANCELLED_STATE_COMMIT" { saw_multi_sig = true }
+            if f.file == "bad_multiline_tpl_after.js" && f.hazard == "MULTI_TAB_IDENTITY_RACE" {
+                if f.line == 3u64 { saw_tpl_after_line3 = true }
+                if f.line == 2u64 { saw_tpl_after_fp_line2 = true }
+            }
+            if f.file == "bad_multiline_tpl_interp.js" && f.hazard == "MULTI_TAB_IDENTITY_RACE" && f.line == 2u64 { saw_tpl_interp = true }
+            if f.file == "bad_py_rf_fstr.py" && f.hazard == "PY_HTTP_NO_TIMEOUT" { saw_rf = true }
+            if f.file == "bad_py_fr_fstr.py" && f.hazard == "PY_HTTP_NO_TIMEOUT" { saw_fr = true }
+        }
+        if saw_tpl_after_fp_line2 {
+            return .Err("T34-8 FP: multiline JS template literal text on line 2 was flagged")
+        }
+        if !(saw_api_ver && saw_bare_ver && saw_upd_exec && saw_single_if && saw_single_match
+            && saw_inv_bounds && saw_semi_and && saw_multi_sig && saw_tpl_after_line3
+            && saw_tpl_interp && saw_rf && saw_fr)
+        {
+            return .Err("T34-8 missed QA audit repros (api_ver=${saw_api_ver}, bare_ver=${saw_bare_ver}, upd_exec=${saw_upd_exec}, single_if=${saw_single_if}, single_match=${saw_single_match}, inv_bounds=${saw_inv_bounds}, semi_and=${saw_semi_and}, multi_sig=${saw_multi_sig}, tpl_after=${saw_tpl_after_line3}, tpl_interp=${saw_tpl_interp}, rf=${saw_rf}, fr=${saw_fr}):\n${format_scan_text(rep)}")
+        }
+        .Ok("All 8 Astra QA Audit repros (fencing version boundary, SELECT execute, single-line Blood lock unlock, inverted bounds guard, semi-separated inline && commit, multiline AbortSignal header, multiline JS template masking, raw Python rf f-string) verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
 {
@@ -2325,7 +2453,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_5_cli_help_fail_on_and_critical_consistency() is .Err(e) { return .Err(e) }
     if t34_6_blood_resource_leak_unreleased() is .Err(e) { return .Err(e) }
     if t34_7_stress4_lexical_masking_and_recall() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2, #3 & #4 fixes (Python Lock() & leases, UNLOCKED_RMW, CANCELLED_STATE_COMMIT guards + proof=null, JS/Python lexical masking, Blood stale indexes & custom locks, duplicate CLI boolean flags) verified with 0 FPs")
+    if t34_8_astra_qa_audit_8_repros() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3, #4 & QA Audit 8-bug fixes verified with 0 FPs")
+}
+
+test "torture_34_8_astra_qa_audit_8_repros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_8_astra_qa_audit_8_repros()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_7_stress4_lexical_masking_and_recall" {

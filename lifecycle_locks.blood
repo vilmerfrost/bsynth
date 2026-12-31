@@ -510,6 +510,71 @@ priv fn lc_blood_line_releases_target(stripped: str, target_name: str, is_method
     }
 }
 
+/// True only when `stripped` contains a release of `target_name` outside any inline
+/// conditional/branch/loop/catch block (`if ... { ... }`, `else { ... }`, `match ... { ... }`,
+/// `while ... { ... }`, `for ... { ... }`, `catch { ... }`, or `=> ...` match/catch arms).
+priv fn lc_blood_line_has_unconditional_release(stripped: str, target_name: str, is_method_lock: bool) -> bool {
+    let n = stripped.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let block_stack = Vec.new<bool>()
+    let cond_depth: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let in_arm = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = stripped.byte(i)
+        if b == 123u8 {
+            let prefix = stripped[seg_start..i]
+            let is_cond = lc_blood_has_word(prefix, "if")
+                || lc_blood_has_word(prefix, "else")
+                || lc_blood_has_word(prefix, "match")
+                || lc_blood_has_word(prefix, "while")
+                || lc_blood_has_word(prefix, "for")
+                || lc_blood_has_word(prefix, "catch")
+            block_stack.push(is_cond)
+            if is_cond { cond_depth += 1u64 }
+            out.push_byte(32u8)
+            seg_start = i + 1u64
+            i += 1u64
+            continue
+        }
+        if b == 125u8 {
+            if !block_stack.is_empty() {
+                let was_cond = try {
+                    block_stack.pop()?
+                } catch {
+                    std.NotFound => false,
+                }
+                if was_cond && cond_depth > 0u64 { cond_depth -= 1u64 }
+            }
+            if block_stack.is_empty() { in_arm = false }
+            out.push_byte(32u8)
+            seg_start = i + 1u64
+            i += 1u64
+            continue
+        }
+        if b == 61u8 && i + 1u64 < n && stripped.byte(i + 1u64) == 62u8 {
+            in_arm = true
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            seg_start = i + 2u64
+            i += 2u64
+            continue
+        }
+        if b == 59u8 {
+            seg_start = i + 1u64
+        }
+        if cond_depth == 0u64 && !in_arm {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+        i += 1u64
+    }
+    let uncond = std.bytes.Bytes.into_str_lossy(move out)
+    lc_blood_line_releases_target(uncond, target_name, is_method_lock)
+}
+
 priv fn lc_blood_has_word(s: str, word: str) -> bool {
     let n = s.len()
     let w = word.len()
@@ -781,11 +846,11 @@ priv fn analyze_blood_resource_leak_unreleased(
                     let in_try = try_until_depth.is_some() || enters_try
 
                     if lc_blood_line_releases_target(k_stripped, fd_name, is_method_lock) {
-                        if k_depth <= acq_depth {
+                        if k_depth <= acq_depth && lc_blood_line_has_unconditional_release(k_stripped, fd_name, is_method_lock) {
                             found_uncond_unlock = true
                             break
-                        } else if branch_unlocked_depth.is_none() {
-                            branch_unlocked_depth = .Some(k_depth)
+                        } else if (k_depth > acq_depth || kd > 0i64) && branch_unlocked_depth.is_none() {
+                            branch_unlocked_depth = .Some(if k_depth > acq_depth { k_depth } else { k_depth + kd })
                         }
                     } else if branch_unlocked_depth.is_none() {
                         if lc_blood_line_has_unhandled_exit(k_stripped, fd_name, is_method_lock, has_errdefer_guard, in_try) {
