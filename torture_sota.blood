@@ -1466,6 +1466,60 @@ priv fn t33_4_upstream_for_update_and_precision_controls() -> Result<str, str>
     }
 }
 
+priv fn t33_5_vue_sfc_script_extraction_edge_cases() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t33-vue-sfc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let inline_bad = "<script setup>watch(() => props.id, async id => { const result = await fetchRows(id); if (result.count < 1) return; rows.value = result.items })</script>\n"
+        let open_line_bad = "<template><div/></template>\n<script lang=\"ts\" setup>watch(() => props.id, async id => {\n  const result = await fetchRows(id)\n  if (result.count < 1) return\n  rows.value = result.items\n})\n</script>\n"
+        let close_line_bad = "<template><div/></template>\n<script setup>\nwatch(() => props.id, async id => {\n  const result = await fetchRows(id)\n  if (result.count < 1) return\n  rows.value = result.items })</script   >\n"
+        let multi_block_bad = "<script lang=\"ts\">watch(() => props.first, async x => { const r = await fetchFirst(x); firstRows.value = r.items })</script>\n<template>\n  <div title=\"</template>\"><template v-if=\"ok\">\"<script setup>watch(() => props.fake, async f => { const r = await fetchFake(f); fake.value = r })</script>\"</template></div>\n</template>\n<style>/* <script setup>watch(() => props.css, async c => { const r = await fetchCss(c); css.value = r })</script> */</style>\n<!-- <script setup>watch(() => props.cmt, async c => { const r = await fetchCmt(c); cmt.value = r })</script> -->\n<script lang=\"ts\" setup>watch(() => props.second, async y => { const r = await fetchSecond(y); secondRows.value = r.items })</script  >\n"
+        let clean_inline_guarded = "<script setup>watch(() => props.id, async id => { const seq = ++run; const r = await fetchRows(id); if (seq !== run) return; rows.value = r.items })</script>\n"
+        let clean_non_script_traps = "<!--\n<script setup>\nwatch(() => props.id, async id => { const r = await fetchRows(id); rows.value = r.items })\n</script>\n-->\n<template>\n  <div title=\"</template>\">\n    <template v-if=\"show\">\n      <pre><script setup>watch(() => props.id, async id => { const r = await fetchRows(id); rows.value = r.items })</script></pre>\n    </template>\n  </div>\n</template>\n<style>\n/* <script setup>watch(() => props.id, async id => { const r = await fetchRows(id); rows.value = r.items })</script> */\n.doc::before { content: \"<script>\"; }\n</style>\n<script src=\"./external.ts\" />\n<script setup lang=\"ts\">const safe = 1</script>\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("Inline.vue", inline_bad),
+            ("OpenLine.vue", open_line_bad),
+            ("CloseLine.vue", close_line_bad),
+            ("MultiBlock.vue", multi_block_bad),
+            ("clean_inline_guarded.vue", clean_inline_guarded),
+            ("clean_non_script_traps.vue", clean_non_script_traps),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+        let saw_inline_l1 = false
+        let saw_open_l2 = false
+        let saw_close_l3 = false
+        let saw_multi_l1 = false
+        let saw_multi_l7 = false
+        let total_hits: u64 = 0u64
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T33-5 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.hazard == "VUE_ASYNC_RACE" {
+                total_hits += 1u64
+                if f.file == "Inline.vue" && f.line == 1u64 { saw_inline_l1 = true }
+                if f.file == "OpenLine.vue" && f.line == 2u64 { saw_open_l2 = true }
+                if f.file == "CloseLine.vue" && f.line == 3u64 { saw_close_l3 = true }
+                if f.file == "MultiBlock.vue" && f.line == 1u64 { saw_multi_l1 = true }
+                if f.file == "MultiBlock.vue" && f.line == 7u64 { saw_multi_l7 = true }
+            }
+        }
+        if total_hits != 5u64 || !saw_inline_l1 || !saw_open_l2 || !saw_close_l3 || !saw_multi_l1 || !saw_multi_l7 {
+            return .Err("T33-5 FAIL: Vue SFC script extraction edge cases mismatch (total=${total_hits}, inline=${saw_inline_l1}, open=${saw_open_l2}, close=${saw_close_l3}, multi1=${saw_multi_l1}, multi7=${saw_multi_l7}):\n${format_scan_text(rep)}")
+        }
+        .Ok("Vue SFC <script> extraction handles single-line, open-line, close-line, multi-block, attributes/spaces, and non-script traps with exact 1-based line numbers and 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_33_stress2_precision_and_pr_base() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
@@ -1473,7 +1527,8 @@ priv fn torture_33_stress2_precision_and_pr_base() -> Result<str, str>
     if t33_2_dict_get_vs_http_no_timeout() is .Err(e) { return .Err(e) }
     if t33_3_vue_async_staleness_guards() is .Err(e) { return .Err(e) }
     if t33_4_upstream_for_update_and_precision_controls() is .Err(e) { return .Err(e) }
-    .Ok("All Torture #33 Stress Test #2 regressions (pr-check --base threading, dict .get vs HTTP, Vue cleanup/current/++turn guards, upstream FOR UPDATE & precision controls) verified with 0 FPs")
+    if t33_5_vue_sfc_script_extraction_edge_cases() is .Err(e) { return .Err(e) }
+    .Ok("All Torture #33 Stress Test #2 regressions (pr-check --base threading, dict .get vs HTTP, Vue cleanup/current/++turn guards, Vue SFC single/open/close/multi <script> extraction, upstream FOR UPDATE & precision controls) verified with 0 FPs")
 }
 
 test "torture_33_1_pr_check_threads_base_and_changed_lines_only" {
@@ -1503,6 +1558,14 @@ test "torture_33_3_vue_async_staleness_guards" {
 test "torture_33_4_upstream_for_update_and_precision_controls" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = t33_4_upstream_for_update_and_precision_controls()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_33_5_vue_sfc_script_extraction_edge_cases" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t33_5_vue_sfc_script_extraction_edge_cases()
         if r is .Err(msg) { dbg(msg.clone()) }
         assert r is .Ok(_)
     }

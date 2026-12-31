@@ -1258,3 +1258,79 @@ test "scan_precision_polish_lease_toctou_rename_severity_and_fixture_helpers" {
         assert saw_real_non_atomic && saw_real_rmw && !saw_fixture_fp
     }
 }
+
+test "extract_vue_script_masked_handles_inline_open_close_multi_and_non_script_blocks" {
+    // 1. Single-line <script setup>...</script>
+    let (m1, ok1) = extract_vue_script_masked("<script setup>const a = 1</script>\n")
+    assert ok1
+    assert m1 == "const a = 1\n"
+
+    // 2. Code starting on opening tag line + closing tag with spaces
+    let (m2, ok2) = extract_vue_script_masked("<template><div/></template>\n<script lang=\"ts\" setup>const a = 1\nconst b = 2\n</script   >\n")
+    assert ok2
+    assert m2 == "\nconst a = 1\nconst b = 2\n\n"
+
+    // 3. Code ending on closing tag line
+    let (m3, ok3) = extract_vue_script_masked("<script setup>\nconst a = 1\nconst b = 2</script>\n")
+    assert ok3
+    assert m3 == "\nconst a = 1\nconst b = 2\n"
+
+    // 4. Multiple <script> + <script setup> blocks (including generic with `>` inside quotes)
+    let multi = "<script lang=\"ts\">export type Id = string</script>\n<script lang=\"ts\" setup generic=\"T extends Record<string, unknown>\">\nconst x = 1\n</script  >\n"
+    let (m4, ok4) = extract_vue_script_masked(multi)
+    assert ok4
+    assert m4 == "export type Id = string\n\nconst x = 1\n\n"
+
+    // 5. <template> (with nested <template> + quoted </template>), <style>, and HTML comments with literal <script>
+    let traps = "<!-- <script setup>badComment()</script> -->\n<template>\n  <div title=\"</template>\"><template v-if=\"ok\">\"<script setup>badTpl()</script>\"</template></div>\n</template>\n<style>\n/* <script setup>badStyle()</script> */\n.x::before { content: \"<script>\"; }\n</style>\n<script src=\"./external.ts\" />\n<script setup>const realLine = 10</script>\n"
+    let (m5, ok5) = extract_vue_script_masked(traps)
+    assert ok5
+    let lines5 = m5.lines()
+    assert lines5.len() == 10u64
+    for idx in 0..9u64 {
+        assert lines5[idx].is_empty()
+    }
+    assert lines5[9u64] == "const realLine = 10"
+}
+
+test "scan_vue_sfc_inline_and_edge_tags_catch_races_with_zero_fps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-vue-inline-sfc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let inline_repro = "<script setup>watch(() => props.id, async id => { const result = await fetchRows(id); if (result.count < 1) return; rows.value = result.items })</script>\n"
+        let inline_guarded = "<script setup>watch(() => props.id, async id => { const seq = ++run; const r = await fetchRows(id); if (seq !== run) return; rows.value = r.items })</script>\n"
+        let open_line_code = "<template><div/></template>\n<script setup lang=\"ts\">watch(() => props.id, async id => {\n  const result = await fetchRows(id)\n  if (result.count < 1) return\n  rows.value = result.items\n})\n</script>\n"
+        let close_line_code = "<template><div/></template>\n<script lang=\"ts\" setup>\nwatch(() => props.id, async id => {\n  const result = await fetchRows(id)\n  if (result.count < 1) return\n  rows.value = result.items })</script   >\n"
+        let multi_blocks = "<script lang=\"ts\">watch(() => props.a, async a => { const r = await fetchA(a); aRows.value = r.items })</script>\n<template><div>\"<script setup>watch(() => props.fake, async f => { const r = await fetchFake(f); fake.value = r })</script>\"</div></template>\n<style>.x::after { content: \"<script setup>watch(() => props.css, async c => { const r = await fetchCss(c); css.value = r })</script>\"; }</style>\n<!-- <script setup>watch(() => props.cmt, async c => { const r = await fetchCmt(c); cmt.value = r })</script> -->\n<script lang=\"ts\" setup generic=\"T extends Record<string, unknown>\">watch(() => props.b, async b => { const r = await fetchB(b); bRows.value = r.items })</script  >\n"
+
+        std.sys.write_text(dir.join("Inline.vue")?, inline_repro)?
+        std.sys.write_text(dir.join("InlineGuarded.vue")?, inline_guarded)?
+        std.sys.write_text(dir.join("OpenLine.vue")?, open_line_code)?
+        std.sys.write_text(dir.join("CloseLine.vue")?, close_line_code)?
+        std.sys.write_text(dir.join("MultiBlocks.vue")?, multi_blocks)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_inline_l1 = false
+        let saw_open_l2 = false
+        let saw_close_l3 = false
+        let saw_multi_l1 = false
+        let saw_multi_l5 = false
+        for f in rep.findings {
+            assert f.file != "InlineGuarded.vue"
+            if f.file == "Inline.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_inline_l1 = true }
+            if f.file == "OpenLine.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 2u64 { saw_open_l2 = true }
+            if f.file == "CloseLine.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 3u64 { saw_close_l3 = true }
+            if f.file == "MultiBlocks.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_multi_l1 = true }
+            if f.file == "MultiBlocks.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 5u64 { saw_multi_l5 = true }
+        }
+        assert saw_inline_l1 && saw_open_l2 && saw_close_l3 && saw_multi_l1 && saw_multi_l5
+        assert rep.total_hazards == 5u64
+    }
+}
