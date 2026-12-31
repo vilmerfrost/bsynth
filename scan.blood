@@ -4221,12 +4221,214 @@ priv fn vue_skip_html_comment(
     n
 }
 
+priv fn vue_is_tag_name_char(b: u8) -> bool {
+    vue_is_ascii_alpha(b)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 58u8
+        || b == 46u8
+}
+
+priv fn vue_match_close_tag_slice(
+    src: [u8],
+    pos: u64,
+    tag_start: u64,
+    tag_end: u64,
+) -> Option<u64> {
+    let n = src.len()
+    let tlen = tag_end - tag_start
+    let k = pos + 2u64 + tlen
+    if pos + 2u64 >= n || src[pos] != 60u8 || src[pos + 1u64] != 47u8 || k >= n {
+        return .None
+    }
+    for j in 0..tlen {
+        if vue_ascii_lower_byte(src[pos + 2u64 + j]) != vue_ascii_lower_byte(src[tag_start + j]) {
+            return .None
+        }
+    }
+    while k < n && vue_is_ascii_ws(src[k]) {
+        k = k + 1u64
+    }
+    if k < n && src[k] == 62u8 {
+        return .Some(k)
+    }
+    .None
+}
+
+priv fn vue_skip_raw_block(
+    src: [u8],
+    pos: u64,
+    tag_start: u64,
+    tag_end: u64,
+    mut out: std.bytes.Bytes,
+    mut line_has_code: bool,
+) -> u64 {
+    let n = src.len()
+    let k = pos
+    while k < n {
+        if src[k] == 60u8 {
+            if vue_match_close_tag_slice(src, k, tag_start, tag_end) is .Some(gt) {
+                vue_emit_newlines_range(src, k, gt, mut out, mut line_has_code)
+                return gt + 1u64
+            }
+        }
+        if src[k] == 10u8 {
+            out.push_byte(10u8)
+            line_has_code = false
+        }
+        k = k + 1u64
+    }
+    n
+}
+
+priv fn vue_tag_eq_ascii_ci(src: [u8], tag_start: u64, tag_end: u64, pat_lower: str) -> bool {
+    let tlen = tag_end - tag_start
+    if tlen != pat_lower.len() {
+        return false
+    }
+    for j in 0..tlen {
+        if vue_ascii_lower_byte(src[tag_start + j]) != pat_lower.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vue_is_template_raw_tag(src: [u8], tag_start: u64, tag_end: u64) -> bool {
+    vue_tag_eq_ascii_ci(src, tag_start, tag_end, "script")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "style")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "textarea")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "title")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "xmp")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "iframe")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "noembed")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "noframes")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "noscript")
+}
+
+priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
+    let n = src.len()
+    let k = pos + 2u64
+    let quote: u8 = 0u8
+    let esc = false
+    let in_line_cmt = false
+    let in_blk_cmt = false
+    let brace_depth: u64 = 0u64
+    let tpl_stack = Vec.new<u64>()
+
+    while k < n {
+        let b = src[k]
+        if in_line_cmt {
+            if b == 10u8 {
+                in_line_cmt = false
+            }
+            k = k + 1u64
+            continue
+        }
+        if in_blk_cmt {
+            if b == 42u8 && k + 1u64 < n && src[k + 1u64] == 47u8 {
+                in_blk_cmt = false
+                k = k + 2u64
+            } else {
+                k = k + 1u64
+            }
+            continue
+        }
+        if quote != 0u8 {
+            if esc {
+                esc = false
+                k = k + 1u64
+                continue
+            }
+            if b == 92u8 {
+                esc = true
+                k = k + 1u64
+                continue
+            }
+            if quote == 96u8 && b == 36u8 && k + 1u64 < n && src[k + 1u64] == 123u8 {
+                tpl_stack.push(brace_depth)
+                brace_depth = 0u64
+                quote = 0u8
+                k = k + 2u64
+                continue
+            }
+            if b == quote {
+                quote = 0u8
+            }
+            k = k + 1u64
+            continue
+        }
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            quote = b
+            k = k + 1u64
+            continue
+        }
+        if b == 47u8 && k + 1u64 < n && src[k + 1u64] == 47u8 {
+            in_line_cmt = true
+            k = k + 2u64
+            continue
+        }
+        if b == 47u8 && k + 1u64 < n && src[k + 1u64] == 42u8 {
+            in_blk_cmt = true
+            k = k + 2u64
+            continue
+        }
+        if b == 123u8 {
+            brace_depth = brace_depth + 1u64
+            k = k + 1u64
+            continue
+        }
+        if b == 125u8 {
+            if brace_depth > 0u64 {
+                brace_depth = brace_depth - 1u64
+                k = k + 1u64
+                continue
+            }
+            if !tpl_stack.is_empty() {
+                brace_depth = try {
+                    tpl_stack.pop()?
+                } catch {
+                    std.NotFound => 0u64,
+                }
+                quote = 96u8
+                k = k + 1u64
+                continue
+            }
+            if k + 1u64 < n && src[k + 1u64] == 125u8 {
+                return .Some(k + 1u64)
+            }
+        }
+        k = k + 1u64
+    }
+    .None
+}
+
+priv fn vue_finish_script_block(
+    mut out: std.bytes.Bytes,
+    js_state: u8,
+    line_cmt_start: u64,
+) {
+    if js_state == 4u8 {
+        if line_cmt_start < out.len() {
+            let seg = out.slice_mut(line_cmt_start, out.len())
+            for k in 0..seg.len() {
+                seg[k] = 32u8
+            }
+        }
+    } else if js_state == 5u8 {
+        out.push_str(" */ ")
+    }
+}
+
 priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
     let n = raw_text.len()
     let src: [u8] = raw_text
     let out = std.bytes.Bytes.with_capacity(n)
     let in_script = false
-    let in_style = false
+    let script_js_state: u8 = 0u8
+    let script_js_esc = false
+    let script_line_cmt_start: u64 = 0u64
     let template_depth: u64 = 0u64
     let found_script = false
     let line_has_code = false
@@ -4236,47 +4438,115 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
         if in_script {
             if src[i] == 60u8 {
                 if vue_match_close_tag(src, i, "script") is .Some(gt) {
+                    vue_finish_script_block(mut out, script_js_state, script_line_cmt_start)
                     vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
                     in_script = false
+                    script_js_state = 0u8
+                    script_js_esc = false
+                    script_line_cmt_start = 0u64
                     i = gt + 1u64
                     continue
                 }
             }
             let b = src[i]
+            if script_js_state == 4u8 {
+                out.push_byte(b)
+                if b == 10u8 {
+                    script_js_state = 0u8
+                    line_has_code = false
+                }
+                i = i + 1u64
+                continue
+            }
+            if script_js_state == 5u8 {
+                if b == 42u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
+                    out.push_byte(42u8)
+                    out.push_byte(47u8)
+                    script_js_state = 0u8
+                    i = i + 2u64
+                } else {
+                    out.push_byte(b)
+                    if b == 10u8 {
+                        line_has_code = false
+                    }
+                    i = i + 1u64
+                }
+                continue
+            }
+            if script_js_state == 1u8 || script_js_state == 2u8 || script_js_state == 3u8 {
+                out.push_byte(b)
+                if b == 10u8 {
+                    line_has_code = false
+                    if script_js_state != 3u8 && !script_js_esc {
+                        script_js_state = 0u8
+                    }
+                    script_js_esc = false
+                } else {
+                    if b != 13u8 && b != 32u8 && b != 9u8 {
+                        line_has_code = true
+                    }
+                    if script_js_esc {
+                        script_js_esc = false
+                    } else if b == 92u8 {
+                        script_js_esc = true
+                    } else if (script_js_state == 1u8 && b == 39u8)
+                        || (script_js_state == 2u8 && b == 34u8)
+                        || (script_js_state == 3u8 && b == 96u8)
+                    {
+                        script_js_state = 0u8
+                    }
+                }
+                i = i + 1u64
+                continue
+            }
+            if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
+                script_line_cmt_start = out.len()
+                script_js_state = 4u8
+                out.push_byte(47u8)
+                out.push_byte(47u8)
+                i = i + 2u64
+                continue
+            }
+            if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 42u8 {
+                script_js_state = 5u8
+                out.push_byte(47u8)
+                out.push_byte(42u8)
+                i = i + 2u64
+                continue
+            }
             out.push_byte(b)
             if b == 10u8 {
                 line_has_code = false
             } else if b != 13u8 && b != 32u8 && b != 9u8 {
                 line_has_code = true
-            }
-            i = i + 1u64
-            continue
-        }
-
-        if in_style {
-            if src[i] == 60u8 {
-                if vue_match_close_tag(src, i, "style") is .Some(gt) {
-                    vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
-                    in_style = false
-                    i = gt + 1u64
-                    continue
+                if b == 39u8 {
+                    script_js_state = 1u8
+                } else if b == 34u8 {
+                    script_js_state = 2u8
+                } else if b == 96u8 {
+                    script_js_state = 3u8
                 }
             }
-            if src[i] == 10u8 {
-                out.push_byte(10u8)
-                line_has_code = false
-            }
             i = i + 1u64
             continue
         }
 
-        // Skip HTML comments outside <script>/<style> (both top-level and inside <template>).
+        // Skip HTML comments outside <script>/raw-text blocks (both top-level and inside <template>).
         if src[i] == 60u8 && i + 3u64 < n && src[i + 1u64] == 33u8 && src[i + 2u64] == 45u8 && src[i + 3u64] == 45u8 {
             i = vue_skip_html_comment(src, i, mut out, mut line_has_code)
             continue
         }
 
         if template_depth > 0u64 {
+            if src[i] == 123u8 && i + 1u64 < n && src[i + 1u64] == 123u8 {
+                if vue_find_mustache_end(src, i) is .Some(end_incl) {
+                    vue_emit_newlines_range(src, i, end_incl, mut out, mut line_has_code)
+                    i = end_incl + 1u64
+                    continue
+                }
+                i = i + 2u64
+                continue
+            }
             if src[i] == 60u8 {
                 if vue_match_open_tag(src, i, "template") {
                     if vue_find_open_tag_end(src, i + 9u64, false) is .Some((gt, self_closing)) {
@@ -4293,12 +4563,23 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
                     i = gt + 1u64
                     continue
                 } else if i + 1u64 < n && vue_is_ascii_alpha(src[i + 1u64]) {
-                    // Skip HTML start tags inside <template> so quoted attributes like
-                    // `title="</template>"` cannot close <template> prematurely.
-                    if vue_find_open_tag_end(src, i + 1u64, true) is .Some((gt, _)) {
-                        vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
-                        i = gt + 1u64
-                        continue
+                    let tag_start = i + 1u64
+                    let tag_end = tag_start
+                    while tag_end < n && vue_is_tag_name_char(src[tag_end]) {
+                        tag_end = tag_end + 1u64
+                    }
+                    if tag_end < n && vue_tag_delim(src[tag_end]) {
+                        // Skip HTML start tags inside <template> so quoted attributes like
+                        // `title="</template>"` cannot close <template> prematurely, and skip
+                        // raw-text/RCDATA inner tags (`<textarea>`, `<script>`, `<style>`, etc.).
+                        if vue_find_open_tag_end(src, tag_end, true) is .Some((gt, self_closing)) {
+                            vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
+                            i = gt + 1u64
+                            if !self_closing && vue_is_template_raw_tag(src, tag_start, tag_end) {
+                                i = vue_skip_raw_block(src, i, tag_start, tag_end, mut out, mut line_has_code)
+                            }
+                            continue
+                        }
                     }
                 }
             }
@@ -4319,6 +4600,9 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
                     if !self_closing {
                         found_script = true
                         in_script = true
+                        script_js_state = 0u8
+                        script_js_esc = false
+                        script_line_cmt_start = 0u64
                         if line_has_code {
                             out.push_byte(59u8)
                             out.push_byte(32u8)
@@ -4335,21 +4619,23 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
                     }
                     continue
                 }
-            } else if vue_match_open_tag(src, i, "style") {
-                if vue_find_open_tag_end(src, i + 6u64, false) is .Some((gt, self_closing)) {
-                    vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
-                    i = gt + 1u64
-                    if !self_closing {
-                        in_style = true
-                    }
-                    continue
-                }
             } else if i + 1u64 < n && vue_is_ascii_alpha(src[i + 1u64]) {
-                // Skip non-script top-level tags so attribute values like `<custom x="<script>">` are ignored.
-                if vue_find_open_tag_end(src, i + 1u64, true) is .Some((gt, _)) {
-                    vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
-                    i = gt + 1u64
-                    continue
+                // Any other top-level SFC block (`<style>`, `<docs>`, `<i18n>`, `<route>`,
+                // `<custom-block>`, etc.) is raw-text per @vue/compiler-sfc until `</name>`.
+                let tag_start = i + 1u64
+                let tag_end = tag_start
+                while tag_end < n && vue_is_tag_name_char(src[tag_end]) {
+                    tag_end = tag_end + 1u64
+                }
+                if tag_end < n && vue_tag_delim(src[tag_end]) {
+                    if vue_find_open_tag_end(src, tag_end, true) is .Some((gt, self_closing)) {
+                        vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
+                        i = gt + 1u64
+                        if !self_closing {
+                            i = vue_skip_raw_block(src, i, tag_start, tag_end, mut out, mut line_has_code)
+                        }
+                        continue
+                    }
                 }
             }
         }

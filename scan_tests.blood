@@ -1334,3 +1334,102 @@ test "scan_vue_sfc_inline_and_edge_tags_catch_races_with_zero_fps" {
         assert rep.total_hazards == 5u64
     }
 }
+
+test "extract_vue_script_masked_handles_same_line_comments_mustache_raw_tags_and_custom_blocks" {
+    // 1. Same-line <script>//x</script><script setup>...</script>
+    let (m1, ok1) = extract_vue_script_masked("<script>//x</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok1
+    assert !m1.contains("//x")
+    assert m1.trim().starts_with("watch(id, async () =>")
+
+    // 1b. Code + trailing // comment on closing line before second <script>
+    let (m1b, ok1b) = extract_vue_script_masked("<script>const a = 1 // note</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok1b
+    assert !m1b.contains("// note")
+    assert m1b.contains("const a = 1")
+    assert m1b.contains("; watch(id, async () =>")
+
+    // 1c. Unclosed /* block comment at end of first <script>
+    let (m1c, ok1c) = extract_vue_script_masked("<script>/* unclosed</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok1c
+    assert m1c.contains("/* unclosed */ ")
+    assert m1c.contains("watch(id, async () =>")
+
+    // 2. Mustache with "<template>" and '<template>' + multiline line preservation
+    let (m2, ok2) = extract_vue_script_masked("<template>{{ \"<template>\" }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok2
+    assert m2 == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    let (m2s, ok2s) = extract_vue_script_masked("<template>\n{{\n  '<template>'\n}}</template>\n<script setup>const onLine5 = 5</script>\n")
+    assert ok2s
+    let lines2s = m2s.lines()
+    assert lines2s.len() == 5u64
+    assert lines2s[4u64] == "const onLine5 = 5"
+
+    // 3. Mustache containing "</template><script setup>...</script>"
+    let (m3, ok3) = extract_vue_script_masked("<template>{{ \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\" }}</template><script setup>0</script>")
+    assert ok3
+    assert m3 == "0"
+
+    // 3b. Mustache with template literal `${...}` + raw <textarea> inside <template>
+    let (m3b, ok3b) = extract_vue_script_masked("<template>{{ `a $${ok ? \"</template>\" : '<template>'}` }}<textarea></template><script setup>bad()</script></textarea></template><script setup>0</script>")
+    assert ok3b
+    assert m3b == "0"
+
+    // 4. Top-level SFC custom blocks (<docs>, <i18n>, <route>, self-closing <custom-block/>)
+    let (m4, ok4) = extract_vue_script_masked("<docs><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></docs><script setup>0</script>")
+    assert ok4
+    assert m4 == "0"
+
+    let (m4i, ok4i) = extract_vue_script_masked("<i18n lang=\"json\">\n{\"k\": \"<script setup>bad()</script>\"}\n</i18n>\n<route lang=\"yaml\">\nmeta: \"<script setup>bad2()</script>\"\n</route>\n<custom-block src=\"./x.json\" />\n<script setup>const onLine8 = 8</script>\n")
+    assert ok4i
+    let lines4i = m4i.lines()
+    assert lines4i.len() == 8u64
+    assert lines4i[7u64] == "const onLine8 = 8"
+}
+
+test "scan_vue_sfc_qa_recheck3_four_repros_and_variants" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-vue-recheck3-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let repro1 = "<script>//x</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let repro1_unclosed_blk = "<script>/* unclosed</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let repro2 = "<template>{{ \"<template>\" }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let repro2_sq = "<template>{{ '<template>' }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let repro3 = "<template>{{ \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\" }}</template><script setup>0</script>"
+        let repro4_docs = "<docs><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></docs><script setup>0</script>"
+        let repro4_i18n = "<i18n lang=\"json\">{\"ex\":\"<script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\"}</i18n><script setup>0</script>"
+        let repro_textarea_clean = "<template><textarea></template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></textarea></template><script setup>0</script>"
+
+        std.sys.write_text(dir.join("Case1LineComment.vue")?, repro1)?
+        std.sys.write_text(dir.join("Case1UnclosedBlock.vue")?, repro1_unclosed_blk)?
+        std.sys.write_text(dir.join("Case2MustacheOpenDq.vue")?, repro2)?
+        std.sys.write_text(dir.join("Case2MustacheOpenSq.vue")?, repro2_sq)?
+        std.sys.write_text(dir.join("clean_case3_mustache_close.vue")?, repro3)?
+        std.sys.write_text(dir.join("clean_case4_docs.vue")?, repro4_docs)?
+        std.sys.write_text(dir.join("clean_case4_i18n.vue")?, repro4_i18n)?
+        std.sys.write_text(dir.join("clean_textarea_trap.vue")?, repro_textarea_clean)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_c1 = false
+        let saw_c1_blk = false
+        let saw_c2 = false
+        let saw_c2_sq = false
+        for f in rep.findings {
+            assert !f.file.starts_with("clean_")
+            if f.file == "Case1LineComment.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c1 = true }
+            if f.file == "Case1UnclosedBlock.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c1_blk = true }
+            if f.file == "Case2MustacheOpenDq.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c2 = true }
+            if f.file == "Case2MustacheOpenSq.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c2_sq = true }
+        }
+        assert saw_c1 && saw_c1_blk && saw_c2 && saw_c2_sq
+        assert rep.total_hazards == 4u64
+    }
+}
