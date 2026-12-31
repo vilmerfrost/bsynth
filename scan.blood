@@ -172,8 +172,6 @@ pub fn HazardKind.chaos_models_for(h: HazardKind, detail: str) -> Option<(ModelI
             .Some((.LockLeaseBuggy, .LockLeaseFixed, 0x51a7000000000001u64)),
         .LeaseWithoutFencing =>
             .Some((.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64)),
-        .UnlockedRmw =>
-            .Some((.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64)),
         .RenameWithoutFsync =>
             .Some((.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64)),
         .ToctouCheckThenAct | .LockFileRace =>
@@ -210,7 +208,8 @@ pub fn HazardKind.chaos_models_for(h: HazardKind, detail: str) -> Option<(ModelI
                 .Some((.BicepDeployBuggy, .BicepDeployFixed, 0xf99b31a17e5d5e8bu64))
             }
         },
-        .MultiTabIdentityRace
+        .UnlockedRmw
+        | .MultiTabIdentityRace
         | .NonTerminalSqlUpdate
         | .FlakyTimerTest
         | .VacuousAssertion
@@ -1561,12 +1560,49 @@ priv fn mask_blood_multiline_strings_line(line: str, mut in_triple: bool, mut ra
     }
 }
 
+/// Returns true if a Blood function-header/signature line opens the function body `{`
+/// (as opposed to only containing `needs { ... }` or `fails { ... }` effect/error clauses).
+priv fn blood_line_opens_fn_body(code_raw: str) -> bool {
+    let stripped = strip_string_literals(code_raw)
+    let n = stripped.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = stripped.byte(i)
+        if b == 123u8 {
+            // Look left past whitespace for `needs` or `fails` keyword.
+            let end = i
+            while end > 0u64 && (stripped.byte(end - 1u64) == 32u8 || stripped.byte(end - 1u64) == 9u8) {
+                end -= 1u64
+            }
+            let start = end
+            while start > 0u64 && is_ident_byte(stripped.byte(start - 1u64)) {
+                start -= 1u64
+            }
+            let kw = if end > start { stripped[start..end] } else { "" }
+            if kw == "needs" || kw == "fails" {
+                let d: i64 = 1i64
+                i += 1u64
+                while i < n && d > 0i64 {
+                    if stripped.byte(i) == 123u8 { d += 1i64 }
+                    else if stripped.byte(i) == 125u8 { d -= 1i64 }
+                    i += 1u64
+                }
+                continue
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
     let blocks = Vec.new<FnBlock>()
     let cur_name = "<module>"
     let cur_header: u64 = 1u64
     let cur_lines = Vec.new<SourceLine>()
     let in_fn = false
+    let blood_saw_body = false
     let py_fn_indent: u64 = 0u64
     let py_paren_depth: i64 = 0i64
     let brace_depth: i64 = 0i64
@@ -1656,6 +1692,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
                     cur_header = line_no
                     fn_entry_depth = brace_depth
                     in_fn = true
+                    blood_saw_body = false
                 }
             }
             cur_lines.push(SourceLine {
@@ -1664,19 +1701,24 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
                 code: trimmed.clone(),
                 raw: raw_trim.clone(),
             })
-            brace_depth = brace_depth + delta
-            if in_fn && (saw_open || brace_depth <= fn_entry_depth) && brace_depth <= fn_entry_depth {
-                if saw_open || delta < 0i64 {
-                    blocks.push(FnBlock {
-                        name: cur_name.clone(),
-                        header_line: cur_header,
-                        lines: cur_lines,
-                    })
-                    cur_lines = Vec.new<SourceLine>()
-                    in_fn = false
-                    cur_name = "<module>"
-                    cur_header = line_no + 1u64
+            if in_fn && lang == .Blood && !blood_saw_body {
+                if delta > 0i64 || (saw_open && blood_line_opens_fn_body(code_raw)) {
+                    blood_saw_body = true
                 }
+            }
+            brace_depth = brace_depth + delta
+            let can_close = if lang == .Blood { blood_saw_body } else { saw_open || delta < 0i64 }
+            if in_fn && can_close && brace_depth <= fn_entry_depth {
+                blocks.push(FnBlock {
+                    name: cur_name.clone(),
+                    header_line: cur_header,
+                    lines: cur_lines,
+                })
+                cur_lines = Vec.new<SourceLine>()
+                in_fn = false
+                blood_saw_body = false
+                cur_name = "<module>"
+                cur_header = line_no + 1u64
             }
         }
     }

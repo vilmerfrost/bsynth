@@ -639,19 +639,21 @@ priv fn f58_set_pair(mut pairs: Vec<(str, str)>, k: str, v: str) {
 }
 
 priv fn f58_parse_signal_bindings(
-    trimmed_low_norm: str,
+    code_norm: str,
     mut controllers: Vec<str>,
     mut signal_aliases: Vec<(str, str)>,
     mut aborted_aliases: Vec<(str, str)>,
+    mut stale_aborted_vars: Vec<str>,
 ) {
-    let .Some(eq) = find_substr(trimmed_low_norm, "=") else { return }
-    if !web_is_single_assign_at(trimmed_low_norm, eq) { return }
-    let lhs = trimmed_low_norm[0..eq].trim()
-    let rhs = trimmed_low_norm[(eq + 1u64)..trimmed_low_norm.len()].trim()
+    let .Some(eq) = find_substr(code_norm, "=") else { return }
+    if !web_is_single_assign_at(code_norm, eq) { return }
+    let lhs = code_norm[0..eq].trim()
+    let rhs = code_norm[(eq + 1u64)..code_norm.len()].trim()
     if rhs.ends_with(";") { rhs = rhs[0..(rhs.len() - 1u64)].trim() }
+    let rhs_low = to_ascii_lower(rhs)
 
-    // 1. `const ac = new AbortController()`
-    if rhs.contains("new abortcontroller") || rhs.starts_with("abortcontroller(") {
+    // 1. `const ac = new AbortController()` (case-preserved controller identifier)
+    if rhs_low.contains("new abortcontroller") || rhs_low.starts_with("abortcontroller(") {
         let var_name = f58_strip_js_decl_lhs(lhs)
         f58_push_unique_str(mut controllers, var_name)
         return
@@ -680,6 +682,7 @@ priv fn f58_parse_signal_bindings(
                             f58_set_pair(mut signal_aliases, alias, rhs_chain)
                         } else if key == "aborted" {
                             f58_set_pair(mut aborted_aliases, alias, rhs_chain)
+                            stale_aborted_vars = lc_vec_without(stale_aborted_vars, alias)
                         }
                     }
                 }
@@ -691,7 +694,7 @@ priv fn f58_parse_signal_bindings(
     let var_name = f58_strip_js_decl_lhs(lhs)
     if var_name.is_empty() { return }
 
-    // 3. Direct signal alias: `const sig = ac.signal`
+    // 3. Direct signal / aborted alias: `const sig = ac.signal`, `const isAborted = ac.signal.aborted`
     let rhs_chain = f58_clean_ident_chain(rhs)
     if !rhs_chain.is_empty() && rhs_chain == rhs {
         if rhs_chain.ends_with(".signal") && rhs_chain.len() > 7u64 {
@@ -700,6 +703,7 @@ priv fn f58_parse_signal_bindings(
         } else if rhs_chain.ends_with(".aborted") && rhs_chain.len() > 8u64 {
             let sig_expr = rhs_chain[0..(rhs_chain.len() - 8u64)].clone()
             f58_set_pair(mut aborted_aliases, var_name, sig_expr)
+            stale_aborted_vars = lc_vec_without(stale_aborted_vars, var_name)
         }
     }
 }
@@ -736,25 +740,26 @@ priv fn f58_expand_expected_signals(
 }
 
 priv fn f58_is_signal_var_name(ident: str) -> bool {
-    ident == "signal"
-        || ident == "sig"
-        || ident == "abortsignal"
-        || ident.ends_with("signal")
-        || ident.ends_with("_sig")
-        || ident.starts_with("sig_")
+    let low = to_ascii_lower(ident)
+    low == "signal"
+        || low == "sig"
+        || low == "abortsignal"
+        || low.ends_with("signal")
+        || low.ends_with("_sig")
+        || low.starts_with("sig_")
 }
 
 priv fn f58_extract_awaited_signal_exprs(
-    low_norm: str,
+    code_norm: str,
     controllers: Vec<str>,
     signal_aliases: Vec<(str, str)>,
 ) -> Vec<str> {
     let raw = Vec.new<str>()
-    let .Some(aw) = find_substr(low_norm, "await ") else { return raw }
-    let tail = low_norm[(aw + 6u64)..low_norm.len()]
+    let .Some(aw) = find_substr(code_norm, "await ") else { return raw }
+    let tail = code_norm[(aw + 6u64)..code_norm.len()]
     let n = tail.len()
 
-    // Rule A: `<ident_chain>.signal` (e.g. `readSettings(ac.signal)`, `{ signal: ac.signal }`)
+    // Rule A: `<ident_chain>.signal` (case-preserved)
     let pos: u64 = 0u64
     while pos + 7u64 <= n {
         let .Some(rel) = find_substr(tail[pos..n], ".signal") else { break }
@@ -834,33 +839,68 @@ priv fn f58_extract_awaited_signal_exprs(
     f58_expand_expected_signals(raw, signal_aliases)
 }
 
-priv fn f58_has_bare_ident_word(s: str, word: str) -> bool {
+@derive(Copy, Eq)
+priv enum CancelCondPolarity {
+    None,
+    AbortedTrue,
+    AbortedFalse,
+}
+
+priv fn f58_is_expr_negated_at(cond: str, start_at: u64, end_at: u64) -> bool {
+    let bang_count: u64 = 0u64
+    let i = start_at
+    while i > 0u64 && (cond.byte(i - 1u64) == 32u8 || cond.byte(i - 1u64) == 9u8) {
+        i -= 1u64
+    }
+    while i > 0u64 && cond.byte(i - 1u64) == 33u8 {
+        bang_count += 1u64
+        i -= 1u64
+        while i > 0u64 && (cond.byte(i - 1u64) == 32u8 || cond.byte(i - 1u64) == 9u8) {
+            i -= 1u64
+        }
+    }
+    let neg = (bang_count % 2u64) == 1u64
+    let right = to_ascii_lower(cond[end_at..cond.len()].trim())
+    if right.starts_with("=== false") || right.starts_with("== false") {
+        let off = if right.starts_with("=== false") { 9u64 } else { 8u64 }
+        if off >= right.len() || !is_ident_byte(right.byte(off)) {
+            neg = !neg
+        }
+    }
+    let left = to_ascii_lower(cond[0..start_at].trim())
+    if left.ends_with("false ===") || left.ends_with("false ==") || left.ends_with("false===") || left.ends_with("false==") {
+        neg = !neg
+    }
+    neg
+}
+
+priv fn f58_find_bare_word_pos(s: str, word: str, start_pos: u64) -> Option<u64> {
     let nlen = word.len()
     let slen = s.len()
-    if slen < nlen { return false }
-    let pos: u64 = 0u64
+    if slen < nlen { return .None }
+    let pos = start_pos
     while pos + nlen <= slen {
-        let .Some(rel) = find_substr(s[pos..slen], word) else { return false }
+        let .Some(rel) = find_substr(s[pos..slen], word) else { return .None }
         let at = pos + rel
         let left_ok = at == 0u64 || (!is_ident_byte(s.byte(at - 1u64)) && s.byte(at - 1u64) != 46u8)
         let after = at + nlen
         let right_ok = after >= slen || !is_ident_byte(s.byte(after))
-        if left_ok && right_ok { return true }
+        if left_ok && right_ok { return .Some(at) }
         pos = at + 1u64
     }
-    false
+    .None
 }
 
 priv fn f58_js_line_has_matching_throw_if_aborted(
-    low_norm: str,
+    code_norm: str,
     expected_signals: Vec<str>,
 ) -> bool {
-    let n = low_norm.len()
+    let n = code_norm.len()
     let pos: u64 = 0u64
     while pos + 16u64 <= n {
-        let .Some(rel) = find_substr(low_norm[pos..n], ".throwifaborted(") else { break }
+        let .Some(rel) = find_substr(code_norm[pos..n], ".throwIfAborted(") else { break }
         let dot = pos + rel
-        let recv = f58_extract_receiver_chain(low_norm, dot)
+        let recv = f58_extract_receiver_chain(code_norm, dot)
         if expected_signals.is_empty() {
             if !recv.is_empty() { return true }
         } else if expected_signals.contains(recv) {
@@ -871,150 +911,268 @@ priv fn f58_js_line_has_matching_throw_if_aborted(
     false
 }
 
-priv fn f58_js_line_has_matching_abort_guard(
-    low_norm: str,
+priv fn f58_js_classify_cancel_polarity(
+    cond_raw: str,
+    has_current_flag: bool,
+    has_counter_inc: bool,
     expected_signals: Vec<str>,
     aborted_aliases: Vec<(str, str)>,
-) -> bool {
-    if f58_js_line_has_matching_throw_if_aborted(low_norm, expected_signals) {
-        return true
-    }
-    let n = low_norm.len()
+    stale_aborted_vars: Vec<str>,
+) -> CancelCondPolarity {
+    let code_norm = f58_strip_opt_chain(cond_raw.trim())
+    let low_norm = to_ascii_lower(code_norm)
+    let saw_aborted_true = false
+    let saw_aborted_false = false
+
+    // 1. Case-sensitive `<sig>.aborted` matching against `expected_signals`.
+    let n = code_norm.len()
     let pos: u64 = 0u64
     while pos + 8u64 <= n {
-        let .Some(rel) = find_substr(low_norm[pos..n], ".aborted") else { break }
+        let .Some(rel) = find_substr(code_norm[pos..n], ".aborted") else { break }
         let dot = pos + rel
         let after = dot + 8u64
-        let word_end = after >= n || !is_ident_byte(low_norm.byte(after))
+        let word_end = after >= n || !is_ident_byte(code_norm.byte(after))
         if word_end {
-            let recv = f58_extract_receiver_chain(low_norm, dot)
-            if expected_signals.is_empty() {
-                if !recv.is_empty() { return true }
-            } else if expected_signals.contains(recv) {
-                return true
+            let recv = f58_extract_receiver_chain(code_norm, dot)
+            let matches = if expected_signals.is_empty() {
+                !recv.is_empty()
+            } else {
+                expected_signals.contains(recv)
+            }
+            if matches {
+                let expr_start = if dot >= recv.len() { dot - recv.len() } else { 0u64 }
+                if f58_is_expr_negated_at(code_norm, expr_start, after) {
+                    saw_aborted_false = true
+                } else {
+                    saw_aborted_true = true
+                }
             }
         }
         pos = dot + 1u64
     }
+
+    // 2. Post-`await` case-sensitive `aborted` aliases (stale pre-`await` aliases were evicted on `await`).
     for (alias, sig_expr) in aborted_aliases {
-        if f58_has_bare_ident_word(low_norm, alias) {
-            if expected_signals.is_empty() || expected_signals.contains(sig_expr) {
-                return true
+        if expected_signals.is_empty() || expected_signals.contains(sig_expr) {
+            if f58_find_bare_word_pos(code_norm, alias, 0u64) is .Some(at) {
+                if f58_is_expr_negated_at(code_norm, at, at + alias.len()) {
+                    saw_aborted_false = true
+                } else {
+                    saw_aborted_true = true
+                }
             }
         }
     }
     if expected_signals.is_empty() {
-        if f58_has_bare_ident_word(low_norm, "aborted") || f58_has_bare_ident_word(low_norm, "isaborted") {
-            return true
+        for word in ["aborted", "isAborted"] {
+            if stale_aborted_vars.contains(word) { continue }
+            if f58_find_bare_word_pos(code_norm, word, 0u64) is .Some(at) {
+                if f58_is_expr_negated_at(code_norm, at, at + word.len()) {
+                    saw_aborted_false = true
+                } else {
+                    saw_aborted_true = true
+                }
+            }
         }
     }
-    false
-}
 
-priv fn f58_js_has_cancel_cond(
-    stripped_low: str,
-    has_current_flag: bool,
-    has_counter_inc: bool,
-    expected_signals: Vec<str>,
-    aborted_aliases: Vec<(str, str)>,
-) -> bool {
-    let low_norm = f58_strip_opt_chain(stripped_low)
-    if f58_js_line_has_matching_abort_guard(low_norm, expected_signals, aborted_aliases) {
-        return true
-    }
-    if web_has_any_ident_word(stripped_low, [
-        "cancelled",
-        "canceled",
-        "iscancelled",
-        "iscanceled",
-        "isunmounted",
-        "unmounted",
-        "disposed",
-        "isdisposed",
-        "ignored",
-        "isignored",
-        "stale",
-        "isstale",
-    ]) {
-        return true
-    }
-    for flag_tok in ["active", "isactive", "mounted", "ismounted", "ignore", "alive"] {
-        if web_has_bool_flag_cond(stripped_low, flag_tok) {
-            return true
+    // 3. Negative-polarity cancellation flags (true => cancelled/stale).
+    for neg_flag in [
+        "cancelled", "canceled", "iscancelled", "iscanceled",
+        "isunmounted", "unmounted", "disposed", "isdisposed",
+        "ignored", "isignored", "stale", "isstale",
+    ] {
+        if f58_find_bare_word_pos(low_norm, neg_flag, 0u64) is .Some(at) {
+            if f58_is_expr_negated_at(low_norm, at, at + neg_flag.len()) {
+                saw_aborted_false = true
+            } else {
+                saw_aborted_true = true
+            }
         }
     }
-    if has_current_flag
-        && (web_has_bool_flag_cond(stripped_low, "current") || web_has_bool_flag_cond(stripped_low, "iscurrent"))
-    {
-        return true
-    }
-    if has_any_marker(stripped_low, ["!==", "!=", "===", "=="])
-        && !web_line_is_status_or_null_check(stripped_low)
-    {
-        if has_counter_inc {
-            return true
+
+    // 4. Positive-polarity liveness flags (true => active/safe, negated => cancelled).
+    let wrapped_low = "(${low_norm})"
+    for pos_flag in ["active", "isactive", "mounted", "ismounted", "alive"] {
+        if web_has_bool_flag_cond(wrapped_low, pos_flag) {
+            let at_opt = f58_find_bare_word_pos(low_norm, pos_flag, 0u64)
+            let at = match at_opt {
+                .Some(p) => p,
+                .None => find_substr(low_norm, "this.${pos_flag}") ?? 0u64,
+            }
+            let end_at = at + pos_flag.len()
+            if bytes_match_at(low_norm, at, "this.${pos_flag}") { end_at = at + 5u64 + pos_flag.len() }
+            if end_at + 6u64 <= low_norm.len() && bytes_match_at(low_norm, end_at, ".value") { end_at += 6u64 }
+            if f58_is_expr_negated_at(low_norm, at, end_at) {
+                saw_aborted_true = true
+            } else {
+                saw_aborted_false = true
+            }
         }
-        if web_has_any_ident_word(stripped_low, [
+    }
+    if web_has_bool_flag_cond(wrapped_low, "ignore") {
+        if f58_find_bare_word_pos(low_norm, "ignore", 0u64) is .Some(at) {
+            let end_at = at + 6u64
+            if end_at + 6u64 <= low_norm.len() && bytes_match_at(low_norm, end_at, ".value") { end_at += 6u64 }
+            if f58_is_expr_negated_at(low_norm, at, end_at) {
+                saw_aborted_false = true
+            } else {
+                saw_aborted_true = true
+            }
+        }
+    }
+    if has_current_flag {
+        for cur_flag in ["current", "iscurrent"] {
+            if web_has_bool_flag_cond(wrapped_low, cur_flag) {
+                let at_opt = f58_find_bare_word_pos(low_norm, cur_flag, 0u64)
+                let at = match at_opt {
+                    .Some(p) => p,
+                    .None => find_substr(low_norm, "this.${cur_flag}") ?? 0u64,
+                }
+                let end_at = at + cur_flag.len()
+                if bytes_match_at(low_norm, at, "this.${cur_flag}") { end_at = at + 5u64 + cur_flag.len() }
+                if end_at + 6u64 <= low_norm.len() && bytes_match_at(low_norm, end_at, ".value") { end_at += 6u64 }
+                if f58_is_expr_negated_at(low_norm, at, end_at) {
+                    saw_aborted_true = true
+                } else {
+                    saw_aborted_false = true
+                }
+            }
+        }
+    }
+
+    // 5. Monotonic request sequence/token comparisons (`!==` => stale/AbortedTrue; `===` => fresh/AbortedFalse).
+    if has_any_marker(low_norm, ["!==", "!=", "===", "=="])
+        && !web_line_is_status_or_null_check(low_norm)
+    {
+        let is_seq_cmp = has_counter_inc || web_has_any_ident_word(low_norm, [
             "seq", "reqseq", "requestseq", "latestseq", "currentseq", "seqref",
             "reqid", "requestid", "latestid", "currentid", "runid", "loadid", "fetchid", "activeid", "curid",
             "reqtoken", "requesttoken", "latesttoken",
             "turn", "epoch", "rev", "revision", "gen", "generation",
-        ]) {
+        ])
+        if is_seq_cmp {
+            if has_any_marker(low_norm, ["!==", "!="]) {
+                saw_aborted_true = true
+            } else {
+                saw_aborted_false = true
+            }
+        }
+    }
+
+    if saw_aborted_true && !saw_aborted_false { return .AbortedTrue }
+    if saw_aborted_false && !saw_aborted_true { return .AbortedFalse }
+    if saw_aborted_true { return .AbortedTrue }
+    .None
+}
+
+priv fn f58_js_split_if_cond_and_tail(trimmed: str) -> Option<(str, str)> {
+    let lp_search_start: u64 = if trimmed.starts_with("if (") || trimmed.starts_with("if(") {
+        2u64
+    } else if trimmed.starts_with("else if (") || trimmed.starts_with("else if(") {
+        7u64
+    } else {
+        return .None
+    }
+    let .Some(rel) = find_substr(trimmed[lp_search_start..trimmed.len()], "(") else { return .None }
+    let lp = lp_search_start + rel
+    let depth: i64 = 0i64
+    let rp: u64 = lp
+    for i in lp..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 40u8 { depth += 1i64 }
+        else if b == 41u8 {
+            depth -= 1i64
+            if depth == 0i64 {
+                rp = i
+                break
+            }
+        }
+    }
+    if rp <= lp + 1u64 { return .None }
+    let cond = trimmed[(lp + 1u64)..rp].trim()
+    let tail = trimmed[(rp + 1u64)..trimmed.len()].trim()
+    .Some((cond, tail))
+}
+
+priv fn f58_js_stmt_is_uncond_exit(stmt_raw: str) -> bool {
+    let t = stmt_raw.trim()
+    if t.starts_with("{") && t.ends_with("}") && t.len() >= 2u64 {
+        t = t[1..(t.len() - 1u64)].trim()
+    }
+    for seg in lc_split_top_level_semis(t) {
+        let s = to_ascii_lower(seg.trim())
+        if s == "return" || s.starts_with("return ") || s.starts_with("return(")
+            || s == "break" || s.starts_with("break ")
+            || s == "continue" || s.starts_with("continue ")
+            || s.starts_with("throw ") || s.starts_with("throw(")
+        {
             return true
         }
     }
     false
 }
 
-priv fn f58_js_is_if_cond_line(trimmed_low: str) -> bool {
-    trimmed_low.starts_with("if (")
-        || trimmed_low.starts_with("if(")
-        || trimmed_low.starts_with("else if (")
-        || trimmed_low.starts_with("else if(")
-}
-
-priv fn f58_js_line_has_exit_stmt(trimmed_low: str) -> bool {
-    trimmed_low == "return" || trimmed_low == "return;"
-        || trimmed_low == "break" || trimmed_low == "break;"
-        || trimmed_low == "continue" || trimmed_low == "continue;"
-        || trimmed_low.starts_with("return ")
-        || trimmed_low.starts_with("throw ")
-        || trimmed_low.starts_with("break ")
-        || trimmed_low.starts_with("continue ")
-        || has_any_marker(trimmed_low, [") return", "){ return", ") { return", "; return", ") break", ") { break", "; break", ") throw ", ") { throw ", "; throw "])
-}
-
-priv fn f58_js_is_early_exit_guard(
-    blk_lines: Vec<SourceLine>,
-    idx: u64,
-    has_current_flag: bool,
-    has_counter_inc: bool,
-    expected_signals: Vec<str>,
-    aborted_aliases: Vec<(str, str)>,
-) -> bool {
-    let low = to_ascii_lower(web_strip_strings(blk_lines[idx].code)).trim()
-    let low_norm = f58_strip_opt_chain(low)
-    if f58_js_line_has_matching_throw_if_aborted(low_norm, expected_signals) { return true }
-    if !f58_js_is_if_cond_line(low)
-        || !f58_js_has_cancel_cond(low, has_current_flag, has_counter_inc, expected_signals, aborted_aliases)
-    {
-        return false
-    }
-    if f58_js_line_has_exit_stmt(low) { return true }
-    let (d0, saw_open) = count_braces_outside_strings(blk_lines[idx].code)
+priv fn f58_js_if_body_exits(blk_lines: Vec<SourceLine>, idx: u64, tail_raw: str) -> bool {
+    let tail = tail_raw.trim()
     let n = blk_lines.len()
-    if !saw_open {
+    if tail.is_empty() {
         if idx + 1u64 < n {
-            let next_low = to_ascii_lower(web_strip_strings(blk_lines[idx + 1u64].code)).trim()
-            return f58_js_line_has_exit_stmt(next_low)
+            let next_code = web_strip_strings(blk_lines[idx + 1u64].code).trim()
+            if !next_code.starts_with("{") {
+                return f58_js_stmt_is_uncond_exit(next_code)
+            }
+            let (nd, _) = count_braces_outside_strings(blk_lines[idx + 1u64].code)
+            if nd == 0i64 {
+                return f58_js_stmt_is_uncond_exit(next_code)
+            }
+            let depth = nd
+            let j = idx + 2u64
+            while j < n && j <= idx + 10u64 && depth > 0i64 {
+                let jcode = web_strip_strings(blk_lines[j].code).trim()
+                if depth == nd && f58_js_stmt_is_uncond_exit(jcode) { return true }
+                let (dj, _) = count_braces_outside_strings(blk_lines[j].code)
+                depth = depth + dj
+                j += 1u64
+            }
         }
         return false
     }
-    let depth = d0
+    if !tail.starts_with("{") {
+        // Strip optional inline `else ...` if someone wrote `if (c) return; else ...`
+        return f58_js_stmt_is_uncond_exit(tail)
+    }
+    let (td, _) = count_braces_outside_strings(tail)
+    if td <= 0i64 {
+        // Braced body closed on the same line: extract `{ ... }` interior before any `else`.
+        let bdepth: i64 = 0i64
+        let close_pos: u64 = 0u64
+        for i in 0..tail.len() {
+            let b = tail.byte(i)
+            if b == 123u8 { bdepth += 1i64 }
+            else if b == 125u8 {
+                bdepth -= 1i64
+                if bdepth == 0i64 {
+                    close_pos = i
+                    break
+                }
+            }
+        }
+        if close_pos > 0u64 {
+            return f58_js_stmt_is_uncond_exit(tail[1..close_pos])
+        }
+        return false
+    }
+    // Multi-line braced `if (...) { ... }`: require top-level exit statement inside this `if` block.
+    let rest_on_open = tail[1..tail.len()].trim()
+    if !rest_on_open.is_empty() && f58_js_stmt_is_uncond_exit(rest_on_open) {
+        return true
+    }
+    let depth = td
     let j = idx + 1u64
-    while j < n && j <= idx + 6u64 && depth > 0i64 {
-        let jlow = to_ascii_lower(web_strip_strings(blk_lines[j].code)).trim()
-        if f58_js_line_has_exit_stmt(jlow) { return true }
+    while j < n && j <= idx + 10u64 && depth > 0i64 {
+        let jcode = web_strip_strings(blk_lines[j].code).trim()
+        if depth == td && f58_js_stmt_is_uncond_exit(jcode) { return true }
         let (dj, _) = count_braces_outside_strings(blk_lines[j].code)
         depth = depth + dj
         j += 1u64
@@ -1022,23 +1180,73 @@ priv fn f58_js_is_early_exit_guard(
     false
 }
 
-priv fn f58_js_is_guarded_commit_line(
-    trimmed_low: str,
+priv fn f58_js_extract_else_tail(trimmed: str) -> Option<str> {
+    let t = trimmed.trim()
+    if t.starts_with("} else ") {
+        let rest = t[7..t.len()].trim()
+        if !rest.starts_with("if ") && !rest.starts_with("if(") { return .Some(rest) }
+        return .None
+    }
+    if t == "} else" || t == "} else{" {
+        return .Some(if t == "} else{" { "{" } else { "" })
+    }
+    if t.starts_with("}else ") {
+        let rest = t[6..t.len()].trim()
+        if !rest.starts_with("if ") && !rest.starts_with("if(") { return .Some(rest) }
+        return .None
+    }
+    if t == "}else{" { return .Some("{") }
+    if t.starts_with("else ") {
+        let rest = t[5..t.len()].trim()
+        if !rest.starts_with("if ") && !rest.starts_with("if(") { return .Some(rest) }
+        return .None
+    }
+    if t == "else" { return .Some("") }
+    if t.starts_with("else{") { return .Some(t[4..t.len()].trim()) }
+    // Also detect same-line `if (cond) { ... } else ...`
+    if find_substr(t, "} else") is .Some(ep) {
+        let rest = t[(ep + 6u64)..t.len()].trim()
+        if !rest.starts_with("if ") && !rest.starts_with("if(") { return .Some(rest) }
+    }
+    .None
+}
+
+priv fn f58_js_is_inline_guarded_commit(
+    trimmed: str,
     has_current_flag: bool,
     has_counter_inc: bool,
     expected_signals: Vec<str>,
     aborted_aliases: Vec<(str, str)>,
+    stale_aborted_vars: Vec<str>,
 ) -> bool {
-    if trimmed_low.starts_with("console.") || trimmed_low.starts_with("logger.") {
-        return false
+    let low = to_ascii_lower(trimmed)
+    if low.starts_with("console.") || low.starts_with("logger.") { return false }
+    if !f58_js_line_has_state_commit(trimmed) { return false }
+    // Logical AND guard: `!ac.signal.aborted && setItems(data)`
+    if find_substr(trimmed, "&&") is .Some(ap) {
+        let lhs = trimmed[0..ap].trim()
+        let pol = f58_js_classify_cancel_polarity(lhs, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
+        if pol == .AbortedFalse { return true }
     }
-    if !f58_js_has_cancel_cond(trimmed_low, has_current_flag, has_counter_inc, expected_signals, aborted_aliases) {
-        return false
+    // Ternary guard: `!ac.signal.aborted ? setItems(data) : null` OR `ac.signal.aborted ? log() : setItems(data)`
+    if find_substr(trimmed, "?") is .Some(qp) {
+        if !(qp + 1u64 < trimmed.len() && (trimmed.byte(qp + 1u64) == 46u8 || trimmed.byte(qp + 1u64) == 63u8)) {
+            let lhs = trimmed[0..qp].trim()
+            let rhs = trimmed[(qp + 1u64)..trimmed.len()].trim()
+            let pol = f58_js_classify_cancel_polarity(lhs, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
+            if find_substr(rhs, ":") is .Some(cp) {
+                let then_arm = rhs[0..cp].trim()
+                let else_arm = rhs[(cp + 1u64)..rhs.len()].trim()
+                if pol == .AbortedFalse && f58_js_line_has_state_commit(then_arm) && !f58_js_line_has_state_commit(else_arm) {
+                    return true
+                }
+                if pol == .AbortedTrue && f58_js_line_has_state_commit(else_arm) && !f58_js_line_has_state_commit(then_arm) {
+                    return true
+                }
+            }
+        }
     }
-    f58_js_is_if_cond_line(trimmed_low)
-        || trimmed_low.contains("&&")
-        || trimmed_low.contains(" ? ")
-        || trimmed_low.contains("?")
+    false
 }
 
 priv fn f58_js_line_has_state_commit(stripped: str) -> bool {
@@ -1100,6 +1308,7 @@ priv fn f58_check_js_cancellable_block(
     let controllers = Vec.new<str>()
     let signal_aliases = file_signal_aliases.clone()
     let aborted_aliases = Vec.new<(str, str)>()
+    let stale_aborted_vars = Vec.new<str>()
     let awaited_signals = Vec.new<str>()
 
     let saw_unguarded_await = false
@@ -1108,13 +1317,15 @@ priv fn f58_check_js_cancellable_block(
     let blk_brace_depth: i64 = 0i64
     let guarded_until_depth: Option<i64> = .None
     let guard_next_line = false
+    let aborted_true_if_depth: Option<i64> = .None
+    let pending_else_guard = false
 
     for idx in 0..blk_lines.len() {
         let ln = blk_lines[idx]
         let stripped = web_strip_strings(ln.code)
+        let trimmed = stripped.trim()
+        let code_norm = f58_strip_opt_chain(trimmed)
         let low = to_ascii_lower(stripped)
-        let trimmed_low = low.trim()
-        let low_norm = f58_strip_opt_chain(trimmed_low)
         let (d, _) = count_braces_outside_strings(ln.code)
 
         if cleanup_brace_depth > 0i64 {
@@ -1133,8 +1344,8 @@ priv fn f58_check_js_cancellable_block(
         }
 
         // Track `const ac = new AbortController()`, `const { signal } = ac`, `const sig = ac.signal`,
-        // and `const isAborted = ac.signal.aborted`.
-        f58_parse_signal_bindings(low_norm, mut controllers, mut signal_aliases, mut aborted_aliases)
+        // and `const isAborted = ac.signal.aborted` (case-preserved).
+        f58_parse_signal_bindings(code_norm, mut controllers, mut signal_aliases, mut aborted_aliases, mut stale_aborted_vars)
 
         let eff_expected = if !awaited_signals.is_empty() {
             awaited_signals.clone()
@@ -1153,26 +1364,100 @@ priv fn f58_check_js_cancellable_block(
             .None => false,
         }
 
-        if f58_js_is_early_exit_guard(blk_lines, idx, has_current_flag, has_counter_inc, eff_expected, aborted_aliases) {
+        // Check if this line starts/enters an `else` branch paired with an earlier non-exiting `if (<aborted>)`.
+        let entering_else_from_closing = match aborted_true_if_depth {
+            .Some(ad) => {
+                let closes_if = blk_brace_depth + d <= ad || (trimmed.starts_with("}") && blk_brace_depth - 1i64 <= ad)
+                closes_if && f58_js_extract_else_tail(trimmed).is_some()
+            },
+            .None => false,
+        }
+        if pending_else_guard || entering_else_from_closing {
+            if f58_js_extract_else_tail(trimmed) is .Some(else_tail) {
+                pending_else_guard = false
+                aborted_true_if_depth = .None
+                if else_tail.is_empty() {
+                    guard_next_line = true
+                } else if else_tail.starts_with("{") {
+                    let (ed, _) = count_braces_outside_strings(else_tail)
+                    if ed > 0i64 {
+                        // Net depth before `{` on `} else {` is `blk_brace_depth + d - ed`.
+                        guarded_until_depth = .Some(blk_brace_depth + d - ed)
+                    } else {
+                        line_guarded = true
+                    }
+                } else {
+                    line_guarded = true
+                }
+            } else if pending_else_guard {
+                pending_else_guard = false
+            }
+        }
+
+        // 1. `<sig>.throwIfAborted()` unconditionally aborts execution if cancelled.
+        if f58_js_line_has_matching_throw_if_aborted(code_norm, eff_expected) {
             checked_after_await = true
             line_guarded = true
-        } else if f58_js_is_guarded_commit_line(trimmed_low, has_current_flag, has_counter_inc, eff_expected, aborted_aliases) {
-            line_guarded = true
-            if f58_js_is_if_cond_line(trimmed_low) {
-                if d > 0i64 && guarded_until_depth.is_none() {
-                    guarded_until_depth = .Some(blk_brace_depth)
-                } else if d == 0i64 && !f58_js_line_has_state_commit(stripped) {
+        } else if f58_js_split_if_cond_and_tail(trimmed) is .Some((if_cond, if_tail)) {
+            let pol = f58_js_classify_cancel_polarity(
+                if_cond, has_current_flag, has_counter_inc, eff_expected, aborted_aliases, stale_aborted_vars
+            )
+            if pol == .AbortedTrue {
+                if f58_js_if_body_exits(blk_lines, idx, if_tail) {
+                    checked_after_await = true
+                    line_guarded = true
+                } else {
+                    // Non-exiting `if (ac.signal.aborted) ...` NEVER protects a subsequent unconditional state commit!
+                    // Only an explicit `else` branch paired with this `if` is protected.
+                    if f58_js_extract_else_tail(if_tail) is .Some(else_tail) {
+                        if else_tail.is_empty() {
+                            guard_next_line = true
+                        } else if else_tail.starts_with("{") {
+                            let (ed, _) = count_braces_outside_strings(else_tail)
+                            if ed > 0i64 {
+                                guarded_until_depth = .Some(blk_brace_depth + d - ed)
+                            } else if f58_js_line_has_state_commit(else_tail) {
+                                line_guarded = true
+                            }
+                        } else if f58_js_line_has_state_commit(else_tail) {
+                            line_guarded = true
+                        }
+                    } else if if_tail.starts_with("{") && d > 0i64 {
+                        aborted_true_if_depth = .Some(blk_brace_depth)
+                    } else if !if_tail.is_empty() {
+                        pending_else_guard = true
+                    }
+                }
+            } else if pol == .AbortedFalse {
+                // Inverted guard `if (!ac.signal.aborted)`: protects ONLY its own `then` branch!
+                if if_tail.is_empty() {
                     guard_next_line = true
+                } else if if_tail.starts_with("{") {
+                    if d > 0i64 && guarded_until_depth.is_none() {
+                        guarded_until_depth = .Some(blk_brace_depth)
+                    } else if d == 0i64 {
+                        line_guarded = true
+                    }
+                } else {
+                    // Single-line `if (!ac.signal.aborted) setItems(data);` guards THIS line only, never the next line!
+                    line_guarded = true
                 }
             }
+        } else if f58_js_is_inline_guarded_commit(trimmed, has_current_flag, has_counter_inc, eff_expected, aborted_aliases, stale_aborted_vars) {
+            line_guarded = true
         }
 
         if low.contains("await ") {
             if !web_is_trivial_await(low) {
-                let extracted = f58_extract_awaited_signal_exprs(low_norm, controllers, signal_aliases)
+                let extracted = f58_extract_awaited_signal_exprs(code_norm, controllers, signal_aliases)
                 if !extracted.is_empty() {
                     awaited_signals = extracted
                 }
+                // Any `const aborted = ac.signal.aborted` captured BEFORE `await` is now stale!
+                for (al, _) in aborted_aliases {
+                    f58_push_unique_str(mut stale_aborted_vars, al)
+                }
+                aborted_aliases = Vec.new<(str, str)>()
                 saw_unguarded_await = true
                 if !line_guarded && !in_guarded_block {
                     checked_after_await = false
@@ -1204,6 +1489,12 @@ priv fn f58_check_js_cancellable_block(
                 guarded_until_depth = .None
             }
         }
+        if aborted_true_if_depth is .Some(ad) {
+            if blk_brace_depth <= ad {
+                aborted_true_if_depth = .None
+                pending_else_guard = true
+            }
+        }
     }
 }
 
@@ -1219,11 +1510,19 @@ priv fn analyze_cancelled_state_commit_js(
     let file_controllers = Vec.new<str>()
     let file_signal_aliases = Vec.new<(str, str)>()
     let file_aborted_dummy = Vec.new<(str, str)>()
+    let file_stale_dummy = Vec.new<str>()
     for ln in slines {
-        let low = to_ascii_lower(web_strip_strings(ln.code))
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
         file_low.push(low)
         file_low.push("\n")
-        f58_parse_signal_bindings(f58_strip_opt_chain(low.trim()), mut file_controllers, mut file_signal_aliases, mut file_aborted_dummy)
+        f58_parse_signal_bindings(
+            f58_strip_opt_chain(stripped.trim()),
+            mut file_controllers,
+            mut file_signal_aliases,
+            mut file_aborted_dummy,
+            mut file_stale_dummy,
+        )
     }
     let has_file_unmount = has_any_marker(file_low, ["onunmounted(", "onbeforeunmount(", "onscopedispose("])
         && (file_low.contains(".abort(")

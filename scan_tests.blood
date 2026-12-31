@@ -110,18 +110,23 @@ test "scan_catches_all_four_hazard_classes_with_exact_file_line_fn_and_proves_le
         let saw_lease = false
 
         for f in report.findings {
-            // Every finding with --prove MUST carry a shrunk <=4-step CrashFs/DetClock proof + seed.
-            let .Some(p) = f.proof else {
-                assert false
-                return
+            if f.hazard == "UNLOCKED_RMW" {
+                // UNLOCKED_RMW has no dedicated lost-update chaos state machine; proof must stay null.
+                assert f.proof.is_none()
+            } else {
+                // Proven hazard classes with --prove MUST carry a shrunk <=4-step CrashFs/DetClock proof + seed.
+                let .Some(p) = f.proof else {
+                    assert false
+                    return
+                }
+                assert p.shrunk_steps >= 1u64
+                assert p.shrunk_steps <= 4u64
+                assert p.trace.len() == p.shrunk_steps
+                assert p.seed.starts_with("0x")
+                assert p.replay_command.contains("bsynth replay")
+                assert p.recommended_worker.contains("gpt-6.3-astra")
+                assert p.fix_recommendation.contains(f.file)
             }
-            assert p.shrunk_steps >= 1u64
-            assert p.shrunk_steps <= 4u64
-            assert p.trace.len() == p.shrunk_steps
-            assert p.seed.starts_with("0x")
-            assert p.replay_command.contains("bsynth replay")
-            assert p.recommended_worker.contains("gpt-6.3-astra")
-            assert p.fix_recommendation.contains(f.file)
 
             if f.hazard == "NON_ATOMIC_STATE_WRITE" && f.file == "hazards.py" && f.line == 5u64 && f.function == "write_receipt_direct" {
                 saw_non_atomic_py = true

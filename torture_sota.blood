@@ -1766,6 +1766,9 @@ priv fn t34_1_python_lock_ctor_tracking() -> Result<str, str>
         let abba_nested = "import threading\nx, y = threading.Lock(), threading.RLock()\ndef first():\n    with x:\n        with y:\n            work()\ndef second():\n    with y:\n        with x:\n            work()\n"
         let abba_self_and_alias = "from threading import Lock as L\nimport asyncio, multiprocessing\nclass Vault:\n    def __init__(self):\n        self.p = asyncio.Lock()\n        self.q = multiprocessing.Lock()\n    async def f1(self):\n        async with self.p:\n            async with self.q:\n                await run()\n    async def f2(self):\n        async with self.q, self.p:\n            await run()\n"
         let abba_alias = "from threading import Semaphore as S\nu, v = S(1), S(1)\ndef left():\n    with u, v:\n        work()\ndef right():\n    with v, u:\n        work()\n"
+        let abba_local_var_alias = "from threading import Lock\na = Lock()\nb = Lock()\ndef send():\n    with a, b: work()\ndef recv():\n    first = b\n    with first, a: work()\n"
+        let abba_tuple_and_semi = "from threading import Lock\nclass Pair:\n    def __init__(self):\n        self.a = Lock(); self.b = Lock()\n    def f1(self):\n        with self.a, self.b: work()\n    def f2(self):\n        x, y = self.b, self.a\n        with x, y: work()\n"
+        let clean_alias_nullcontext = "from contextlib import nullcontext\nfrom threading import Lock\na = Lock()\nb = Lock()\ndef send():\n    with a, b: work()\ndef recv():\n    first = nullcontext()\n    with first, a: work()\n"
         let clean_non_locks = "def read_both(f, g):\n    with open(f), open(g):\n        work()\ndef read_rev(f, g):\n    with open(g), open(f):\n        work()\ndef ctx_order(ctx_a, ctx_b):\n    with ctx_a, ctx_b:\n        work()\ndef ctx_rev(ctx_a, ctx_b):\n    with ctx_b, ctx_a:\n        work()\n"
         let clean_same_order = "from threading import Lock\na, b = Lock(), Lock()\ndef first():\n    with a, b:\n        work()\ndef second():\n    with a:\n        with b:\n            work()\ndef sequential():\n    with b:\n        work()\n    with a:\n        work()\n"
         let clean_commented_def = "# a, b = Lock(), Lock()\n\"\"\"x, y = Lock(), Lock()\"\"\"\ndef f1(a, b):\n    with a, b:\n        work()\ndef f2(a, b):\n    with b, a:\n        work()\n"
@@ -1778,6 +1781,9 @@ priv fn t34_1_python_lock_ctor_tracking() -> Result<str, str>
             ("abba_nested.py", abba_nested),
             ("abba_self.py", abba_self_and_alias),
             ("abba_alias.py", abba_alias),
+            ("abba_local_var_alias.py", abba_local_var_alias),
+            ("abba_tuple_and_semi.py", abba_tuple_and_semi),
+            ("clean_alias_nullcontext.py", clean_alias_nullcontext),
             ("clean_non_locks.py", clean_non_locks),
             ("clean_same_order.py", clean_same_order),
             ("clean_commented_def.py", clean_commented_def),
@@ -1797,6 +1803,8 @@ priv fn t34_1_python_lock_ctor_tracking() -> Result<str, str>
         let saw_nested = false
         let saw_self = false
         let saw_alias = false
+        let saw_local_var_alias = false
+        let saw_tuple_semi = false
         for f in rep.findings {
             if path_basename(f.file).starts_with("clean_") {
                 return .Err("T34-1 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
@@ -1812,12 +1820,14 @@ priv fn t34_1_python_lock_ctor_tracking() -> Result<str, str>
                 if f.file == "abba_nested.py" { saw_nested = true }
                 if f.file == "abba_self.py" { saw_self = true }
                 if f.file == "abba_alias.py" { saw_alias = true }
+                if f.file == "abba_local_var_alias.py" { saw_local_var_alias = true }
+                if f.file == "abba_tuple_and_semi.py" { saw_tuple_semi = true }
             }
         }
-        if !(saw_comma && saw_nested && saw_self && saw_alias) {
-            return .Err("T34-1 missed Python Lock() inversion (comma=${saw_comma}, nested=${saw_nested}, self=${saw_self}, alias=${saw_alias}):\n${format_scan_text(rep)}")
+        if !(saw_comma && saw_nested && saw_self && saw_alias && saw_local_var_alias && saw_tuple_semi) {
+            return .Err("T34-1 missed Python Lock() inversion (comma=${saw_comma}, nested=${saw_nested}, self=${saw_self}, alias=${saw_alias}, local_var_alias=${saw_local_var_alias}, tuple_semi=${saw_tuple_semi}):\n${format_scan_text(rep)}")
         }
-        .Ok("Python LOCK_ORDER_INVERSION tracks Lock/RLock/Semaphore/asyncio/multiprocessing/self/aliased constructors regardless of variable name with 0 FPs")
+        .Ok("Python LOCK_ORDER_INVERSION tracks Lock/RLock/Semaphore/asyncio/multiprocessing/self/aliased constructors, local aliases, tuple unpack, and `;`-separated statements with 0 FPs")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -1870,18 +1880,19 @@ priv fn t34_2_unlocked_rmw_through_atomic_write() -> Result<str, str>
                 if f.file == "bump_variants.py" && f.function == "bump_path_replace" { saw_path_replace = true }
                 if f.file == "bump_variants.py" && f.function == "bump_write_text" { saw_write_text = true }
                 if f.file == "bump_variants.py" && f.function == "bump_write_bytes" { saw_write_bytes = true }
-                let .Some(p) = f.proof else {
-                    return .Err("T34-2 expected chaos proof on UNLOCKED_RMW in ${f.file}")
-                }
-                if p.model != "lane-handoff-buggy" || p.invariant != "SPLIT_BRAIN_OWNER" {
-                    return .Err("T34-2 unexpected UNLOCKED_RMW proof: ${p.model}/${p.invariant}")
+                if f.proof.is_some() {
+                    return .Err("T34-2 UNLOCKED_RMW must keep proof=null (got unrelated proof on ${f.file})")
                 }
             }
         }
         if !(saw_bump && saw_after_with && saw_after_rel && saw_write_atomic && saw_os_replace && saw_path_replace && saw_write_text && saw_write_bytes) {
             return .Err("T34-2 missed UNLOCKED_RMW (bump=${saw_bump}, after_with=${saw_after_with}, after_rel=${saw_after_rel}, write_atomic=${saw_write_atomic}, os_replace=${saw_os_replace}, path_replace=${saw_path_replace}, write_text=${saw_write_text}, write_bytes=${saw_write_bytes}):\n${format_scan_text(rep)}")
         }
-        .Ok("UNLOCKED_RMW catches read-modify-write through atomic_write, write_atomic, os.replace, and Path.replace with 0 FPs on locked controls")
+        let json_out = format_scan_json(rep)
+        if !json_out.contains("\"proof\": null") {
+            return .Err("T34-2 expected explicit `\"proof\": null` in --prove --json output for UNLOCKED_RMW")
+        }
+        .Ok("UNLOCKED_RMW catches read-modify-write through atomic_write, write_atomic, os.replace, and Path.replace with honest proof=null and 0 FPs on locked controls")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -1897,8 +1908,13 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
         let bad_effect = "async function readSettings(signal) { return 7 }\nuseEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
         let bad_fetch_no_check = "useEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const res = await fetch('/api/settings', { signal: ac.signal })\n    const next = await res.json()\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
         let bad_wrong_signal = "async function loadSettings(other, state) {\n  const ac = new AbortController();\n  const data = await readSettings(ac.signal);\n  if (other.signal.aborted) return;\n  state.settings = data;\n}\n"
+        let bad_log_non_exit = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) console.log(\"late\");\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let bad_braced_log = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) { logger.warn(\"late\"); }\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let bad_case_mismatch = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (AC.signal.aborted) return;\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let bad_pre_await_snapshot = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const aborted = ac.signal.aborted;\n    const data = await fetch(url, { signal: ac.signal });\n    if (aborted) return;\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
         let clean_aborted_return = "async function readSettings(signal) { return 7 }\nuseEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (ac.signal.aborted) return\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
         let clean_aborted_if = "useEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (!ac.signal.aborted) setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let clean_aborted_else = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) {\n      console.log(\"late\");\n    } else {\n      setItems(data);\n    }\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
         let clean_destructured_signal = "async function loadSettings(state) {\n  const ac = new AbortController();\n  const { signal } = ac;\n  const data = await readSettings(signal);\n  if (signal.aborted) return;\n  state.settings = data;\n}\n"
         let clean_cancelled_and_seq = "let seq = 0\nuseEffect(() => {\n  let cancelled = false\n  const cur = ++seq\n  async function load() {\n    const next = await readSettings()\n    if (cancelled || cur !== seq) return\n    setState(next)\n  }\n  load()\n  return () => { cancelled = true }\n}, [])\n"
 
@@ -1906,8 +1922,13 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
             ("effect.js", bad_effect),
             ("effect_fetch.js", bad_fetch_no_check),
             ("effect_wrong_signal.js", bad_wrong_signal),
+            ("effect_log_non_exit.js", bad_log_non_exit),
+            ("effect_braced_log.js", bad_braced_log),
+            ("effect_case_mismatch.js", bad_case_mismatch),
+            ("effect_pre_await_snapshot.js", bad_pre_await_snapshot),
             ("clean_aborted_return.js", clean_aborted_return),
             ("clean_aborted_if.js", clean_aborted_if),
+            ("clean_aborted_else.js", clean_aborted_else),
             ("clean_destructured_signal.js", clean_destructured_signal),
             ("clean_cancelled_seq.js", clean_cancelled_and_seq),
         ])?
@@ -1922,6 +1943,10 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
         let saw_effect = false
         let saw_fetch = false
         let saw_wrong_signal = false
+        let saw_log_non_exit = false
+        let saw_braced_log = false
+        let saw_case_mismatch = false
+        let saw_pre_await_snap = false
         for f in rep.findings {
             if path_basename(f.file).starts_with("clean_") {
                 return .Err("T34-3 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
@@ -1930,6 +1955,10 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
                 if f.file == "effect.js" { saw_effect = true }
                 if f.file == "effect_fetch.js" { saw_fetch = true }
                 if f.file == "effect_wrong_signal.js" && f.severity == "HIGH" { saw_wrong_signal = true }
+                if f.file == "effect_log_non_exit.js" && f.severity == "HIGH" { saw_log_non_exit = true }
+                if f.file == "effect_braced_log.js" && f.severity == "HIGH" { saw_braced_log = true }
+                if f.file == "effect_case_mismatch.js" && f.severity == "HIGH" { saw_case_mismatch = true }
+                if f.file == "effect_pre_await_snapshot.js" && f.severity == "HIGH" { saw_pre_await_snap = true }
                 let .Some(p) = f.proof else {
                     return .Err("T34-3 expected STALE_ASYNC_OVERWRITE proof on CANCELLED_STATE_COMMIT")
                 }
@@ -1938,10 +1967,10 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
                 }
             }
         }
-        if !(saw_effect && saw_fetch && saw_wrong_signal) {
-            return .Err("T34-3 missed CANCELLED_STATE_COMMIT (effect=${saw_effect}, fetch=${saw_fetch}, wrong_signal=${saw_wrong_signal}):\n${format_scan_text(rep)}")
+        if !(saw_effect && saw_fetch && saw_wrong_signal && saw_log_non_exit && saw_braced_log && saw_case_mismatch && saw_pre_await_snap) {
+            return .Err("T34-3 missed CANCELLED_STATE_COMMIT (effect=${saw_effect}, fetch=${saw_fetch}, wrong_signal=${saw_wrong_signal}, log_non_exit=${saw_log_non_exit}, braced_log=${saw_braced_log}, case_mismatch=${saw_case_mismatch}, pre_await_snap=${saw_pre_await_snap}):\n${format_scan_text(rep)}")
         }
-        .Ok("CANCELLED_STATE_COMMIT requires explicit post-await abort/cancel check even when ac.signal is passed as argument, with 0 FPs on guarded controls")
+        .Ok("CANCELLED_STATE_COMMIT enforces control-flow abort guards (rejecting non-exiting logs, case mismatches, and pre-await snapshots) with 0 FPs on guarded controls")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -2084,6 +2113,64 @@ priv fn t34_5_cli_help_fail_on_and_critical_consistency() -> Result<str, str> {
     .Ok("CLI --help matches accepted flags (`scan --help` omits `--fail-on`; `pr-check --help` documents it) and CRITICAL descriptions match all 5 critical rules")
 }
 
+priv fn t34_6_blood_resource_leak_unreleased() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-blood-leak-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let bad_early_return = "namespace sample\nfn sync(fd: std.os.Fd, stop: bool)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    if stop { return }\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+        let bad_no_unlock = "namespace sample\nfn lock_forever(fd: std.os.Fd)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    do_work()\n}\n"
+        let bad_try_fallout = "namespace sample\nfn sync_try_leak(fd: std.os.Fd, path: str)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Shared)?\n    let _ = std.sys.Fs.read_text(path)?\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+        let clean_defer = "namespace sample\nfn sync_defer(fd: std.os.Fd, stop: bool)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    defer { _ = std.sys.Fs.lock(fd, .Unlock) }\n    if stop { return }\n    let _ = std.sys.Fs.read_text(\"cfg\")?\n}\n"
+        let clean_straight_line = "namespace sample\nfn sync_straight(fd: std.os.Fd)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    compute_local()\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+        let clean_comment_string = "namespace sample\n// std.sys.Fs.lock(fd, .Exclusive)?\nfn explain_lock() -> str {\n    \"std.sys.Fs.lock(fd, .Exclusive)?\"\n}\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_early_return.blood", bad_early_return),
+            ("bad_no_unlock.blood", bad_no_unlock),
+            ("bad_try_fallout.blood", bad_try_fallout),
+            ("clean_defer.blood", clean_defer),
+            ("clean_straight_line.blood", clean_straight_line),
+            ("clean_comment_string.blood", clean_comment_string),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_early = false
+        let saw_no_unlock = false
+        let saw_try_fallout = false
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-6 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                if f.severity != "HIGH" {
+                    return .Err("T34-6 expected HIGH severity on ${f.file}, got ${f.severity}")
+                }
+                if f.proof.is_some() {
+                    return .Err("T34-6 Blood RESOURCE_LEAK_UNRELEASED must not attach a chaos proof")
+                }
+                if f.file == "bad_early_return.blood" && f.function == "sync" { saw_early = true }
+                if f.file == "bad_no_unlock.blood" && f.function == "lock_forever" { saw_no_unlock = true }
+                if f.file == "bad_try_fallout.blood" && f.function == "sync_try_leak" { saw_try_fallout = true }
+            }
+        }
+        if !(saw_early && saw_no_unlock && saw_try_fallout) {
+            return .Err("T34-6 missed Blood RESOURCE_LEAK_UNRELEASED (early=${saw_early}, no_unlock=${saw_no_unlock}, try_fallout=${saw_try_fallout}):\n${format_scan_text(rep)}")
+        }
+        .Ok("Blood RESOURCE_LEAK_UNRELEASED detects Fs.lock(.Exclusive/.Shared) leaks on early return, ? fall-out, and missing unlock with 0 FPs on defer/straight-line controls")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
 {
@@ -2092,7 +2179,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_3_cancelled_state_commit_post_await_guard() is .Err(e) { return .Err(e) }
     if t34_4_accurate_prove_model_attribution() is .Err(e) { return .Err(e) }
     if t34_5_cli_help_fail_on_and_critical_consistency() is .Err(e) { return .Err(e) }
-    .Ok("All 5 Cold Astra Stress Test #2 fixes (Python Lock() tracking, UNLOCKED_RMW via atomic_write, CANCELLED_STATE_COMMIT post-await guard, accurate --prove model attribution, CLI/README --fail-on & CRITICAL consistency) verified with 0 FPs")
+    if t34_6_blood_resource_leak_unreleased() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2 & #3 fixes (Python Lock() & alias tracking, UNLOCKED_RMW via atomic_write with honest proof=null, CANCELLED_STATE_COMMIT control-flow abort guards, Blood Fs.lock RESOURCE_LEAK_UNRELEASED, accurate --prove attribution, CLI/README consistency) verified with 0 FPs")
+}
+
+test "torture_34_6_blood_resource_leak_unreleased" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_6_blood_resource_leak_unreleased()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_1_python_lock_ctor_tracking" {
@@ -2237,5 +2333,72 @@ test "qa_audit_6_signal_matched_post_await_abort_guard" {
         assert saw_other
         assert saw_throw
         assert saw_destruct
+    }
+}
+
+test "qa_stress3_all_four_repros_and_clean_controls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-stress3-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let py_alias = "from threading import Lock\na = Lock()\nb = Lock()\ndef send():\n    with a, b: work()\ndef recv():\n    first = b\n    with first, a: work()\n"
+        let py_semi_clean = "from contextlib import nullcontext\nfrom threading import Lock\nclass Box:\n    def __init__(self):\n        self.a = Lock(); self.b = Lock()\n    def ok1(self):\n        with self.a, self.b: work()\n    def ok2(self):\n        first = nullcontext()\n        with first, self.a: work()\n"
+        let js_log = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) console.log(\"late\");\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let js_clean_controls = "useEffect(() => {\n  const ac = new AbortController();\n  async function loadReturn() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) return;\n    setItems(data);\n  }\n  async function loadThrow() {\n    const data = await fetch(url, { signal: ac.signal });\n    ac.signal.throwIfAborted();\n    setItems(data);\n  }\n  async function loadInvertedBlock() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (!ac.signal.aborted) {\n      setItems(data);\n    }\n  }\n  async function loadElse() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) {\n      console.log(\"late\");\n    } else {\n      setItems(data);\n    }\n  }\n  loadReturn();\n  loadThrow();\n  loadInvertedBlock();\n  loadElse();\n  return () => ac.abort();\n}, [url]);\n"
+        let blood_leak = "namespace sample\nfn sync(fd: std.os.Fd, stop: bool)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    if stop { return }\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+        let blood_no_unlock = "namespace sample\nfn hold(fd: std.os.Fd)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n}\n"
+        let blood_clean = "namespace sample\nfn sync_defer(fd: std.os.Fd, stop: bool)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    defer { _ = std.sys.Fs.lock(fd, .Unlock) }\n    if stop { return }\n}\nfn sync_linear(fd: std.os.Fd)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    work()\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+        let py_rmw = "import json\ndef bump(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    atomic_write(state_path, data)\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("py_alias.py", py_alias),
+            ("clean_py_semi.py", py_semi_clean),
+            ("js_log.js", js_log),
+            ("clean_js_controls.js", js_clean_controls),
+            ("blood_leak.blood", blood_leak),
+            ("blood_no_unlock.blood", blood_no_unlock),
+            ("clean_blood.blood", blood_clean),
+            ("py_rmw.py", py_rmw),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_py_alias = false
+        let saw_js_log = false
+        let saw_blood_leak = false
+        let saw_blood_no_unlock = false
+        let saw_rmw_null_proof = false
+        for f in rep.findings {
+            assert !path_basename(f.file).starts_with("clean_")
+            if f.file == "py_alias.py" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" {
+                saw_py_alias = true
+            }
+            if f.file == "js_log.js" && f.hazard == "CANCELLED_STATE_COMMIT" && f.severity == "HIGH" {
+                saw_js_log = true
+            }
+            if f.file == "blood_leak.blood" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.severity == "HIGH" {
+                saw_blood_leak = true
+            }
+            if f.file == "blood_no_unlock.blood" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.severity == "HIGH" {
+                saw_blood_no_unlock = true
+            }
+            if f.file == "py_rmw.py" && f.hazard == "UNLOCKED_RMW" && f.proof.is_none() {
+                saw_rmw_null_proof = true
+            }
+        }
+        assert saw_py_alias
+        assert saw_js_log
+        assert saw_blood_leak
+        assert saw_blood_no_unlock
+        assert saw_rmw_null_proof
+
+        let json = format_scan_json(rep)
+        assert json.contains("\"hazard\": \"UNLOCKED_RMW\"")
+        assert json.contains("\"proof\": null")
     }
 }

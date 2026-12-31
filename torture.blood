@@ -403,6 +403,12 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
         if f.file.starts_with("clean.") || f.file.ends_with("/clean.yml") {
             return .Err("FALSE POSITIVE on hardened file ${f.file}:${f.line} (${f.function}): ${f.hazard}")
         }
+        if f.hazard == "UNLOCKED_RMW" {
+            if f.proof.is_some() {
+                return .Err("UNLOCKED_RMW must not attach an unrelated chaos proof on ${f.file}:${f.line}")
+            }
+            continue
+        }
         let .Some(p) = f.proof else {
             return .Err("missing --prove attachment on ${f.file}:${f.line}")
         }

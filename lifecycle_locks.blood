@@ -357,12 +357,405 @@ priv fn lc_lock_is_protected(
     false
 }
 
+priv fn lc_blood_is_acquire_mode(mode_arg: str) -> bool {
+    let m = mode_arg.trim()
+    if m.contains("RangeTestExclusive") || m.contains("Unlock") { return false }
+    m == ".Exclusive"
+        || m == ".Shared"
+        || m == ".ExclusiveNonBlocking"
+        || m == ".SharedNonBlocking"
+        || m.starts_with(".RangeExclusive")
+        || m.starts_with(".RangeShared")
+        || m.ends_with(".Exclusive")
+        || m.ends_with(".Shared")
+        || m.ends_with(".ExclusiveNonBlocking")
+        || m.ends_with(".SharedNonBlocking")
+        || m.contains(".RangeExclusive")
+        || m.contains(".RangeShared")
+}
+
+priv fn lc_blood_is_release_mode(mode_arg: str) -> bool {
+    let m = mode_arg.trim()
+    m == ".Unlock"
+        || m.starts_with(".RangeUnlock")
+        || m.ends_with(".Unlock")
+        || m.contains(".RangeUnlock")
+}
+
+priv fn lc_blood_ident_mentioned(text: str, ident: str) -> bool {
+    if ident.is_empty() || text.len() < ident.len() { return false }
+    let pos: u64 = 0u64
+    let ilen = ident.len()
+    let tlen = text.len()
+    while pos + ilen <= tlen {
+        let .Some(rel) = find_substr(text[pos..tlen], ident) else { return false }
+        let at = pos + rel
+        let after = at + ilen
+        let left_ok = at == 0u64 || (!is_ident_byte(text.byte(at - 1u64)) && text.byte(at - 1u64) != 46u8)
+        let right_ok = after >= tlen || !is_ident_byte(text.byte(after))
+        if left_ok && right_ok { return true }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn lc_blood_extract_fs_lock_calls(stripped: str) -> Vec<(str, bool)> {
+    let out = Vec.new<(str, bool)>()
+    let n = stripped.len()
+    let pos: u64 = 0u64
+    while pos + 8u64 <= n {
+        let .Some(rel) = find_substr(stripped[pos..n], "Fs.lock(") else { break }
+        let at = pos + rel
+        let left_ok = at == 0u64 || !is_ident_byte(stripped.byte(at - 1u64))
+        if left_ok {
+            let lp = at + 7u64
+            let depth: i64 = 0i64
+            let rp = lp
+            for i in lp..n {
+                let b = stripped.byte(i)
+                if b == 40u8 { depth += 1i64 }
+                else if b == 41u8 {
+                    depth -= 1i64
+                    if depth == 0i64 {
+                        rp = i
+                        break
+                    }
+                }
+            }
+            if rp > lp + 1u64 {
+                let args = lc_split_top_level_commas(stripped[(lp + 1u64)..rp])
+                if args.len() >= 2u64 {
+                    let fd_expr = args[0].trim()
+                    if fd_expr.starts_with("move ") { fd_expr = fd_expr[5..fd_expr.len()].trim() }
+                    else if fd_expr.starts_with("mut ") { fd_expr = fd_expr[4..fd_expr.len()].trim() }
+                    let mode_expr = args[1].trim()
+                    if !fd_expr.is_empty() {
+                        if lc_blood_is_acquire_mode(mode_expr) {
+                            out.push((fd_expr, true))
+                        } else if lc_blood_is_release_mode(mode_expr) {
+                            out.push((fd_expr, false))
+                        }
+                    }
+                }
+                pos = rp + 1u64
+                continue
+            }
+        }
+        pos = at + 8u64
+    }
+    out
+}
+
+priv fn lc_blood_line_releases_fd(stripped: str, fd_name: str) -> bool {
+    for (f, is_acq) in lc_blood_extract_fs_lock_calls(stripped) {
+        if !is_acq && f == fd_name { return true }
+    }
+    if lc_blood_ident_mentioned(stripped, fd_name) {
+        let low = to_ascii_lower(stripped)
+        if low.contains("close(") || low.contains("close_quiet(") || low.contains(".unlock(") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lc_blood_has_word(s: str, word: str) -> bool {
+    let n = s.len()
+    let w = word.len()
+    if n < w { return false }
+    let pos: u64 = 0u64
+    while pos + w <= n {
+        let .Some(rel) = find_substr(s[pos..n], word) else { return false }
+        let at = pos + rel
+        let after = at + w
+        let left_ok = at == 0u64 || (!is_ident_byte(s.byte(at - 1u64)) && s.byte(at - 1u64) != 46u8)
+        let right_ok = after >= n || !is_ident_byte(s.byte(after))
+        if left_ok && right_ok { return true }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn lc_blood_has_try_propagation(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 63u8 {
+            let prev_q = i > 0u64 && s.byte(i - 1u64) == 63u8
+            let next_q = i + 1u64 < n && s.byte(i + 1u64) == 63u8
+            if !prev_q && !next_q { return true }
+        }
+    }
+    false
+}
+
+priv fn lc_blood_line_has_unhandled_exit(
+    stripped: str,
+    fd_name: str,
+    has_errdefer: bool,
+    in_try_block: bool,
+) -> bool {
+    if lc_blood_line_releases_fd(stripped, fd_name) {
+        return false
+    }
+    if lc_blood_has_word(stripped, "return") {
+        return true
+    }
+    if !in_try_block && !has_errdefer {
+        if lc_blood_has_word(stripped, "fail") || lc_blood_has_try_propagation(stripped) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lc_blood_defer_releases_fd(defer_body: str, fd_name: str) -> bool {
+    if !lc_blood_ident_mentioned(defer_body, fd_name) { return false }
+    let low = to_ascii_lower(defer_body)
+    defer_body.contains(".Unlock")
+        || defer_body.contains(".RangeUnlock")
+        || low.contains("unlock")
+        || low.contains("close(")
+        || low.contains("close_quiet(")
+}
+
+priv struct BloodDeferEntry {
+    start_li: u64,
+    scope_depth: i64,
+    is_errdefer: bool,
+    body: str,
+}
+
+priv fn lc_blood_collect_defers(blk: FnBlock) -> Vec<BloodDeferEntry> {
+    let out = Vec.new<BloodDeferEntry>()
+    let depth: i64 = 0i64
+    let in_test_depth: Option<i64> = .None
+    let in_defer = false
+    let defer_is_err = false
+    let defer_start: u64 = 0u64
+    let defer_scope_depth: i64 = 0i64
+    let defer_body = ""
+
+    for li in 0..blk.lines.len() {
+        let ln = blk.lines[li]
+        let stripped = strip_string_literals(ln.code)
+        let trimmed = stripped.trim()
+        let (d, saw_open) = count_braces_outside_strings(ln.code)
+
+        if in_test_depth is .Some(td) {
+            depth = depth + d
+            if depth <= td { in_test_depth = .None }
+            continue
+        }
+        if blk.name == "<module>" && (trimmed.starts_with("test ") || trimmed.starts_with("test\"")) {
+            if saw_open && d > 0i64 {
+                in_test_depth = .Some(depth)
+            }
+            depth = depth + d
+            continue
+        }
+
+        if in_defer {
+            defer_body.push(" ")
+            defer_body.push(trimmed)
+            depth = depth + d
+            if depth <= defer_scope_depth {
+                out.push(BloodDeferEntry {
+                    start_li: defer_start,
+                    scope_depth: defer_scope_depth,
+                    is_errdefer: defer_is_err,
+                    body: defer_body.clone(),
+                })
+                in_defer = false
+                defer_body = ""
+            }
+            continue
+        }
+
+        let is_def = trimmed.starts_with("defer ") || trimmed.starts_with("defer{")
+        let is_err = trimmed.starts_with("errdefer ") || trimmed.starts_with("errdefer{")
+        if is_def || is_err {
+            if saw_open && d > 0i64 {
+                in_defer = true
+                defer_is_err = is_err
+                defer_start = li
+                defer_scope_depth = depth
+                defer_body = trimmed.clone()
+            } else {
+                out.push(BloodDeferEntry {
+                    start_li: li,
+                    scope_depth: depth,
+                    is_errdefer: is_err,
+                    body: trimmed.clone(),
+                })
+            }
+        }
+        depth = depth + d
+    }
+    out
+}
+
+priv fn analyze_blood_resource_leak_unreleased(
+    rel_file: str,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    for blk in blocks {
+        if blk.lines.len() < 2u64 { continue }
+        let fn_low = to_ascii_lower(blk.name)
+        let returns_val = blk.lines[0].code.contains("->")
+        if returns_val && (fn_low.starts_with("acquire") || fn_low.starts_with("lock_") || fn_low == "lock") {
+            continue
+        }
+        let body_low = ""
+        for ln in blk.lines {
+            body_low.push(to_ascii_lower(strip_string_literals(ln.code)))
+            body_low.push("\n")
+        }
+        if f60_is_test_block(rel_file, blk, body_low) { continue }
+        if !body_low.contains("fs.lock(") { continue }
+
+        let defers = lc_blood_collect_defers(blk)
+        let reported_fds = Vec.new<str>()
+        let depth: i64 = 0i64
+        let in_test_depth: Option<i64> = .None
+
+        for li in 0..blk.lines.len() {
+            let ln = blk.lines[li]
+            let stripped = strip_string_literals(ln.code)
+            let trimmed = stripped.trim()
+            let (d, saw_open) = count_braces_outside_strings(ln.code)
+
+            if in_test_depth is .Some(td) {
+                depth = depth + d
+                if depth <= td { in_test_depth = .None }
+                continue
+            }
+            if blk.name == "<module>" && (trimmed.starts_with("test ") || trimmed.starts_with("test\"")) {
+                if saw_open && d > 0i64 {
+                    in_test_depth = .Some(depth)
+                }
+                depth = depth + d
+                continue
+            }
+
+            let acq_depth = depth
+            depth = depth + d
+
+            if trimmed.starts_with("defer ") || trimmed.starts_with("defer{")
+                || trimmed.starts_with("errdefer ") || trimmed.starts_with("errdefer{")
+            {
+                continue
+            }
+
+            let calls = lc_blood_extract_fs_lock_calls(stripped)
+            for (fd_name, is_acq) in calls {
+                if !is_acq || reported_fds.contains(fd_name) { continue }
+
+                // Check if protected by `defer` (covering both `return` and `?`/`fail`) or `errdefer` (covering `?`/`fail`).
+                let has_defer_guard = false
+                let has_errdefer_guard = false
+                for def in defers {
+                    if def.scope_depth > acq_depth { continue }
+                    if !lc_blood_defer_releases_fd(def.body, fd_name) { continue }
+                    let reachable = if def.start_li <= li {
+                        true
+                    } else {
+                        for m in (li + 1u64)..def.start_li {
+                            let m_stripped = strip_string_literals(blk.lines[m].code)
+                            if lc_blood_line_has_unhandled_exit(m_stripped, fd_name, false, false) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    if reachable {
+                        if def.is_errdefer { has_errdefer_guard = true }
+                        else { has_defer_guard = true }
+                    }
+                }
+                if has_defer_guard { continue }
+
+                // Without `defer`, require an unconditional matching `.Unlock` / `close` at <= `acq_depth`
+                // with NO unguarded early `return` / `fail` / `?` between acquire and unlock.
+                let found_uncond_unlock = false
+                let saw_early_exit = false
+                let k_depth = depth
+                let try_until_depth: Option<i64> = .None
+                let branch_unlocked_depth: Option<i64> = .None
+
+                for k in (li + 1u64)..blk.lines.len() {
+                    let kln = blk.lines[k]
+                    let k_stripped = strip_string_literals(kln.code)
+                    let k_trim = k_stripped.trim()
+                    let (kd, k_saw_open) = count_braces_outside_strings(kln.code)
+
+                    if k_depth < acq_depth { break }
+
+                    if branch_unlocked_depth is .Some(bd) {
+                        if k_depth < bd { branch_unlocked_depth = .None }
+                    }
+
+                    let enters_try = lc_blood_has_word(k_trim, "try") && k_saw_open
+                    let in_try = try_until_depth.is_some() || enters_try
+
+                    if lc_blood_line_releases_fd(k_stripped, fd_name) {
+                        if k_depth <= acq_depth {
+                            found_uncond_unlock = true
+                            break
+                        } else if branch_unlocked_depth.is_none() {
+                            branch_unlocked_depth = .Some(k_depth)
+                        }
+                    } else if branch_unlocked_depth.is_none() {
+                        if lc_blood_line_has_unhandled_exit(k_stripped, fd_name, has_errdefer_guard, in_try) {
+                            saw_early_exit = true
+                        }
+                    }
+
+                    if enters_try && kd > 0i64 && try_until_depth.is_none() {
+                        try_until_depth = .Some(k_depth)
+                    }
+                    k_depth = k_depth + kd
+                    if try_until_depth is .Some(td) {
+                        if k_depth <= td { try_until_depth = .None }
+                    }
+                }
+
+                if !found_uncond_unlock || saw_early_exit {
+                    let why = if !found_uncond_unlock {
+                        "Acquires file lock on `${fd_name}` via `Fs.lock` in `${blk.name}` without a matching `.Unlock` or `defer` cleanup — lock leaks until descriptor close and can deadlock waiters"
+                    } else {
+                        "Acquires file lock on `${fd_name}` via `Fs.lock` in `${blk.name}` without `defer` cleanup — an early `return` or `?` propagation before `.Unlock` leaks the lock"
+                    }
+                    reported_fds.push(fd_name.clone())
+                    out.push(RawFinding {
+                        kind: .ResourceLeakUnreleased,
+                        severity: "HIGH",
+                        confidence: "high",
+                        file: rel_file.clone(),
+                        line: ln.line_no,
+                        function: blk.name.clone(),
+                        detail: why,
+                        snippet: redact_secret_snippet(ln.raw),
+                        evidence_target: fd_name.clone(),
+                        evidence_exception: "Fs.lock acquire without defer cleanup leaks lock on early return or ? error propagation",
+                    })
+                }
+            }
+        }
+    }
+}
+
 priv fn analyze_resource_leak_unreleased(
     rel_file: str,
     lang: SourceLang,
     blocks: Vec<FnBlock>,
     mut out: Vec<RawFinding>,
 ) {
+    if lang == .Blood {
+        analyze_blood_resource_leak_unreleased(rel_file, blocks, mut out)
+        return
+    }
     if lang != .Python && lang != .JsTs && lang != .Vue && lang != .Go { return }
     for blk in blocks {
         if blk.lines.len() < 2u64 { continue }
@@ -523,11 +916,13 @@ priv struct ClassLockSpan {
     start_line: u64,
     end_line: u64,
     attr_locks: Vec<str>,
+    attr_aliases: Vec<(str, str)>,
 }
 
 priv struct PyLockScopes {
     aliases: Vec<str>,
     module_locks: Vec<str>,
+    module_aliases: Vec<(str, str)>,
     class_spans: Vec<ClassLockSpan>,
 }
 
@@ -535,8 +930,10 @@ priv struct PyBlockLockEnv {
     active_vars: Vec<str>,
     local_vars: Vec<str>,
     shadowed_vars: Vec<str>,
+    var_bindings: Vec<(str, LockRef)>,
     active_attrs: Vec<str>,
     shadowed_attrs: Vec<str>,
+    attr_bindings: Vec<(str, LockRef)>,
     class_id: i64,
     fn_header_line: u64,
 }
@@ -544,6 +941,66 @@ priv struct PyBlockLockEnv {
 priv struct LockRef {
     key: str,
     display: str,
+}
+
+priv fn lc_set_binding(mut bindings: Vec<(str, LockRef)>, name: str, target: LockRef) {
+    if name.is_empty() || target.key.is_empty() { return }
+    for i in 0..bindings.len() {
+        if bindings[i].0 == name {
+            bindings[i] = (name.clone(), target.clone())
+            return
+        }
+    }
+    bindings.push((name.clone(), target.clone()))
+}
+
+priv fn lc_remove_binding(bindings: Vec<(str, LockRef)>, name: str) -> Vec<(str, LockRef)> {
+    let out = Vec.new<(str, LockRef)>()
+    for (k, v) in bindings {
+        if k != name { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+priv fn lc_lookup_binding(bindings: Vec<(str, LockRef)>, name: str) -> Option<LockRef> {
+    for (k, v) in bindings {
+        if k == name { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn lc_set_str_pair(mut pairs: Vec<(str, str)>, k: str, v: str) {
+    if k.is_empty() || v.is_empty() { return }
+    for i in 0..pairs.len() {
+        if pairs[i].0 == k {
+            pairs[i] = (k.clone(), v.clone())
+            return
+        }
+    }
+    pairs.push((k.clone(), v.clone()))
+}
+
+priv fn lc_remove_str_pair(pairs: Vec<(str, str)>, k: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for (pk, pv) in pairs {
+        if pk != k { out.push((pk.clone(), pv.clone())) }
+    }
+    out
+}
+
+priv fn lc_lookup_str_pair(pairs: Vec<(str, str)>, k: str) -> Option<str> {
+    for (pk, pv) in pairs {
+        if pk == k { return .Some(pv.clone()) }
+    }
+    .None
+}
+
+priv fn lc_has_lock_name_marker(name: str) -> bool {
+    let low = to_ascii_lower(name)
+    if has_any_marker(low, ["nullcontext", "unlock", "clock", "block"]) {
+        return false
+    }
+    has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"])
 }
 
 priv fn lc_vec_push_unique(mut xs: Vec<str>, item: str) {
@@ -613,17 +1070,35 @@ priv fn lc_is_py_lock_type_annotation(ptype: str, aliases: Vec<str>) -> bool {
     false
 }
 
-priv fn lc_rhs_is_active_lock_ref(raw: str, env: PyBlockLockEnv) -> bool {
+priv fn lc_resolve_rhs_lock_ref(raw: str, env: PyBlockLockEnv) -> Option<LockRef> {
     let t = lc_strip_matching_outer_parens(raw)
-    if t.starts_with("self.") {
-        let attr = t[5..t.len()].trim()
-        return !attr.is_empty() && env.active_attrs.contains(attr) && !env.shadowed_attrs.contains(attr)
+    if t.is_empty() || t.contains("(") { return .None }
+    if t.starts_with("self.") || t.starts_with("cls.") {
+        let attr = if t.starts_with("self.") { t[5..t.len()].trim() } else { t[4..t.len()].trim() }
+        if !lc_is_valid_lock_ident_path(attr) || env.shadowed_attrs.contains(attr) { return .None }
+        if lc_lookup_binding(env.attr_bindings, attr) is .Some(bound) {
+            return .Some(bound)
+        }
+        if env.active_attrs.contains(attr) || lc_has_lock_name_marker(attr) {
+            let k = if env.class_id >= 0i64 { "class#${env.class_id}.${attr}" } else { "self.${attr}" }
+            return .Some(LockRef { key: k, display: "self.${attr}" })
+        }
+        return .None
     }
-    if t.starts_with("cls.") {
-        let attr = t[4..t.len()].trim()
-        return !attr.is_empty() && env.active_attrs.contains(attr) && !env.shadowed_attrs.contains(attr)
+    if !lc_is_valid_lock_ident_path(t) || t.contains(".") || env.shadowed_vars.contains(t) {
+        return .None
     }
-    !t.is_empty() && env.active_vars.contains(t) && !env.shadowed_vars.contains(t)
+    if lc_lookup_binding(env.var_bindings, t) is .Some(bound) {
+        return .Some(bound)
+    }
+    if env.active_vars.contains(t) {
+        let k = if env.local_vars.contains(t) { "local#${env.fn_header_line}.${t}" } else { t.clone() }
+        return .Some(LockRef { key: k, display: t })
+    }
+    if lc_has_lock_name_marker(t) {
+        return .Some(LockRef { key: t.clone(), display: t })
+    }
+    .None
 }
 
 priv fn lc_rhs_is_lock_like_expr(raw: str) -> bool {
@@ -634,9 +1109,144 @@ priv fn lc_rhs_is_lock_like_expr(raw: str) -> bool {
     has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"])
 }
 
+priv fn lc_apply_py_scope_stmt(
+    seg: str,
+    is_in_def: bool,
+    aliases: Vec<str>,
+    class_stack: Vec<(u64, u64)>,
+    mut module_locks: Vec<str>,
+    mut module_aliases: Vec<(str, str)>,
+    mut class_spans: Vec<ClassLockSpan>,
+) {
+    let lhs_groups = Vec.new<str>()
+    let rest = seg.trim().clone()
+    while lc_find_top_level_assign_eq(rest) is .Some(eq) {
+        lhs_groups.push(rest[0..eq].trim())
+        rest = rest[(eq + 1u64)..rest.len()].trim()
+    }
+    if lhs_groups.is_empty() || rest.is_empty() { return }
+
+    let rhs_inner = lc_strip_outer_grouping(rest)
+    let rhs_parts = lc_split_top_level_commas(rhs_inner)
+    let is_lock_comp = rhs_parts.len() == 1u64
+        && find_substr(rhs_parts[0], " for ") is .Some(fp)
+        && lc_is_py_lock_ctor_expr(rhs_parts[0][0..fp].trim(), aliases)
+    let single_is_ctor = is_lock_comp
+        || (rhs_parts.len() == 1u64 && lc_is_py_lock_ctor_expr(rhs_parts[0], aliases))
+
+    // Snapshot RHS alias resolutions before mutating scope tables.
+    let mod_rhs_targets = Vec.new<str>()
+    let attr_rhs_targets = Vec.new<str>()
+    for rp in rhs_parts {
+        let rc = lc_strip_matching_outer_parens(rp)
+        let mod_t = if !rc.is_empty() && module_locks.contains(rc) {
+            lc_lookup_str_pair(module_aliases, rc) ?? rc.clone()
+        } else {
+            ""
+        }
+        mod_rhs_targets.push(mod_t)
+
+        let attr_t = ""
+        if !class_stack.is_empty() {
+            let top_idx = class_stack[class_stack.len() - 1u64].1
+            let cand = if rc.starts_with("self.") {
+                rc[5..rc.len()].trim()
+            } else if rc.starts_with("cls.") {
+                rc[4..rc.len()].trim()
+            } else if !is_in_def {
+                rc.clone()
+            } else {
+                ""
+            }
+            if !cand.is_empty() && class_spans[top_idx].attr_locks.contains(cand) {
+                attr_t = lc_lookup_str_pair(class_spans[top_idx].attr_aliases, cand) ?? cand
+            }
+        }
+        attr_rhs_targets.push(attr_t)
+    }
+
+    for lhs in lhs_groups {
+        let lhs_parts = lc_split_top_level_commas(lc_strip_outer_grouping(lhs))
+        if lhs_parts.is_empty() { continue }
+        for idx in 0..lhs_parts.len() {
+            let is_ctor = if single_is_ctor {
+                true
+            } else if lhs_parts.len() == rhs_parts.len() {
+                lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases)
+            } else {
+                false
+            }
+            let mod_alias = if rhs_parts.len() == 1u64 {
+                mod_rhs_targets[0]
+            } else if lhs_parts.len() == rhs_parts.len() {
+                mod_rhs_targets[idx]
+            } else {
+                ""
+            }
+            let attr_alias = if rhs_parts.len() == 1u64 {
+                attr_rhs_targets[0]
+            } else if lhs_parts.len() == rhs_parts.len() {
+                attr_rhs_targets[idx]
+            } else {
+                ""
+            }
+            let (is_attr, nm) = lc_extract_py_lhs_kind_and_name(lhs_parts[idx])
+            if nm.is_empty() { continue }
+            if is_attr {
+                if !class_stack.is_empty() {
+                    let top_idx = class_stack[class_stack.len() - 1u64].1
+                    if is_ctor {
+                        if !class_spans[top_idx].attr_locks.contains(nm) {
+                            class_spans[top_idx].attr_locks.push(nm.clone())
+                        }
+                        class_spans[top_idx].attr_aliases = lc_remove_str_pair(class_spans[top_idx].attr_aliases.clone(), nm)
+                    } else if !attr_alias.is_empty() {
+                        if !class_spans[top_idx].attr_locks.contains(nm) {
+                            class_spans[top_idx].attr_locks.push(nm.clone())
+                        }
+                        let aa = class_spans[top_idx].attr_aliases.clone()
+                        lc_set_str_pair(mut aa, nm, attr_alias)
+                        class_spans[top_idx].attr_aliases = aa
+                    }
+                }
+            } else if !is_in_def && class_stack.is_empty() {
+                if is_ctor {
+                    lc_vec_push_unique(mut module_locks, nm)
+                    module_aliases = lc_remove_str_pair(module_aliases, nm)
+                } else if !mod_alias.is_empty() {
+                    lc_vec_push_unique(mut module_locks, nm)
+                    lc_set_str_pair(mut module_aliases, nm, mod_alias)
+                } else {
+                    module_locks = lc_vec_without(module_locks, nm)
+                    module_aliases = lc_remove_str_pair(module_aliases, nm)
+                }
+            } else if !is_in_def && !class_stack.is_empty() {
+                let top_idx = class_stack[class_stack.len() - 1u64].1
+                if is_ctor {
+                    if !class_spans[top_idx].attr_locks.contains(nm) {
+                        class_spans[top_idx].attr_locks.push(nm.clone())
+                    }
+                    class_spans[top_idx].attr_aliases = lc_remove_str_pair(class_spans[top_idx].attr_aliases.clone(), nm)
+                } else if !attr_alias.is_empty() {
+                    if !class_spans[top_idx].attr_locks.contains(nm) {
+                        class_spans[top_idx].attr_locks.push(nm.clone())
+                    }
+                    let aa = class_spans[top_idx].attr_aliases.clone()
+                    lc_set_str_pair(mut aa, nm, attr_alias)
+                    class_spans[top_idx].attr_aliases = aa
+                } else {
+                    class_spans[top_idx].attr_locks = lc_vec_without(class_spans[top_idx].attr_locks.clone(), nm)
+                    class_spans[top_idx].attr_aliases = lc_remove_str_pair(class_spans[top_idx].attr_aliases.clone(), nm)
+                }
+            }
+        }
+    }
+}
+
 priv fn lc_collect_py_lock_scopes(raw_text: str) -> PyLockScopes {
     let aliases = Vec.new<str>()
     let module_locks = Vec.new<str>()
+    let module_aliases = Vec.new<(str, str)>()
     let class_spans = Vec.new<ClassLockSpan>()
     let class_stack = Vec.new<(u64, u64)>()
     let in_def_indent: Option<u64> = .None
@@ -662,34 +1272,23 @@ priv fn lc_collect_py_lock_scopes(raw_text: str) -> PyLockScopes {
             }
         }
 
-        // Track `from threading import Lock as L` aliases.
-        if stripped.starts_with("from ") && stripped.contains(" import ") {
-            if find_substr(stripped, " import ") is .Some(ip) {
-                let imported = stripped[(ip + 8u64)..stripped.len()].trim()
-                for item in lc_split_top_level_commas(lc_strip_matching_outer_parens(imported)) {
-                    let parts = item.split(" as ")
-                    if parts.len() == 2u64 {
-                        let orig = parts[0].trim()
-                        let alias = parts[1].trim()
-                        if lc_is_py_lock_ctor_name(orig) && !alias.is_empty() && !aliases.contains(alias) {
-                            aliases.push(alias)
-                        }
-                    }
-                }
-            }
-            py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
-            if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
-            continue
-        }
-
         if py_paren_depth <= 0i64 && stripped.starts_with("class ") {
             let span_idx = class_spans.len()
             class_spans.push(ClassLockSpan {
                 start_line: line_no,
                 end_line: 999999999u64,
                 attr_locks: Vec.new<str>(),
+                attr_aliases: Vec.new<(str, str)>(),
             })
             class_stack.push((ind, span_idx))
+            if lc_top_level_colon_pos(stripped) is .Some(cp) {
+                let inline_body = stripped[(cp + 1u64)..stripped.len()].trim()
+                if !inline_body.is_empty() {
+                    for seg in lc_split_top_level_semis(inline_body) {
+                        lc_apply_py_scope_stmt(seg, false, aliases, class_stack, mut module_locks, mut module_aliases, mut class_spans)
+                    }
+                }
+            }
             py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
             if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
             continue
@@ -699,87 +1298,62 @@ priv fn lc_collect_py_lock_scopes(raw_text: str) -> PyLockScopes {
             if in_def_indent.is_none() {
                 in_def_indent = .Some(ind)
             }
+            if lc_top_level_colon_pos(stripped) is .Some(cp) {
+                let inline_body = stripped[(cp + 1u64)..stripped.len()].trim()
+                if !inline_body.is_empty() {
+                    for seg in lc_split_top_level_semis(inline_body) {
+                        lc_apply_py_scope_stmt(seg, true, aliases, class_stack, mut module_locks, mut module_aliases, mut class_spans)
+                    }
+                }
+            }
             py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
             if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
             continue
         }
 
-        // Track module-level (`in_def_indent.is_none() && class_stack.is_empty()`) and
-        // class-attribute (`self.x = Lock()`, `cls.x = Lock()`, class-body `x = Lock()`) definitions.
-        let lhs_groups = Vec.new<str>()
-        let rest = stripped.clone()
-        while lc_find_top_level_assign_eq(rest) is .Some(eq) {
-            lhs_groups.push(rest[0..eq].trim())
-            rest = rest[(eq + 1u64)..rest.len()].trim()
-        }
-        if !lhs_groups.is_empty() && !rest.is_empty() {
-            let rhs_inner = lc_strip_outer_grouping(rest)
-            let rhs_parts = lc_split_top_level_commas(rhs_inner)
-            let is_lock_comp = rhs_parts.len() == 1u64
-                && find_substr(rhs_parts[0], " for ") is .Some(fp)
-                && lc_is_py_lock_ctor_expr(rhs_parts[0][0..fp].trim(), aliases)
-            let single_is_lock = is_lock_comp
-                || (rhs_parts.len() == 1u64 && lc_is_py_lock_ctor_expr(rhs_parts[0], aliases))
-
-            for lhs in lhs_groups {
-                let lhs_parts = lc_split_top_level_commas(lc_strip_outer_grouping(lhs))
-                if lhs_parts.is_empty() { continue }
-                for idx in 0..lhs_parts.len() {
-                    let is_lock_val = if single_is_lock {
-                        true
-                    } else if lhs_parts.len() == rhs_parts.len() {
-                        lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases)
-                    } else {
-                        false
-                    }
-                    let (is_attr, nm) = lc_extract_py_lhs_kind_and_name(lhs_parts[idx])
-                    if nm.is_empty() { continue }
-                    if is_attr {
-                        if is_lock_val && !class_stack.is_empty() {
-                            let top_idx = class_stack[class_stack.len() - 1u64].1
-                            if !class_spans[top_idx].attr_locks.contains(nm) {
-                                class_spans[top_idx].attr_locks.push(nm)
+        // Process semicolon-separated Python statements on the same line (e.g. `self.a = Lock(); self.b = Lock()`).
+        for seg in lc_split_top_level_semis(stripped) {
+            let seg_trim = seg.trim()
+            if seg_trim.starts_with("from ") && seg_trim.contains(" import ") {
+                if find_substr(seg_trim, " import ") is .Some(ip) {
+                    let imported = seg_trim[(ip + 8u64)..seg_trim.len()].trim()
+                    for item in lc_split_top_level_commas(lc_strip_matching_outer_parens(imported)) {
+                        let parts = item.split(" as ")
+                        if parts.len() == 2u64 {
+                            let orig = parts[0].trim()
+                            let alias = parts[1].trim()
+                            if lc_is_py_lock_ctor_name(orig) && !alias.is_empty() && !aliases.contains(alias) {
+                                aliases.push(alias)
                             }
-                        }
-                    } else if in_def_indent.is_none() && class_stack.is_empty() {
-                        if is_lock_val {
-                            lc_vec_push_unique(mut module_locks, nm)
-                        } else {
-                            module_locks = lc_vec_without(module_locks, nm)
-                        }
-                    } else if in_def_indent.is_none() && !class_stack.is_empty() {
-                        let top_idx = class_stack[class_stack.len() - 1u64].1
-                        if is_lock_val {
-                            if !class_spans[top_idx].attr_locks.contains(nm) {
-                                class_spans[top_idx].attr_locks.push(nm)
-                            }
-                        } else {
-                            class_spans[top_idx].attr_locks = lc_vec_without(class_spans[top_idx].attr_locks.clone(), nm)
                         }
                     }
                 }
+                continue
             }
+            lc_apply_py_scope_stmt(seg_trim, in_def_indent.is_some(), aliases, class_stack, mut module_locks, mut module_aliases, mut class_spans)
         }
 
         py_paren_depth = py_paren_depth + count_parens_outside_strings(code_no_doc)
         if py_paren_depth < 0i64 { py_paren_depth = 0i64 }
     }
 
-    PyLockScopes { aliases, module_locks, class_spans }
+    PyLockScopes { aliases, module_locks, module_aliases, class_spans }
 }
 
-priv fn lc_find_class_for_line(class_spans: Vec<ClassLockSpan>, line_no: u64) -> (i64, Vec<str>) {
+priv fn lc_find_class_for_line(class_spans: Vec<ClassLockSpan>, line_no: u64) -> (i64, Vec<str>, Vec<(str, str)>) {
     let best_id: i64 = -1i64
     let best_attrs = Vec.new<str>()
+    let best_aliases = Vec.new<(str, str)>()
     for idx in 0..class_spans.len() {
         let sp = class_spans[idx]
         if line_no >= sp.start_line && line_no <= sp.end_line {
             // Innermost class wins if nested
             best_id = idx.to_i64()
             best_attrs = sp.attr_locks.clone()
+            best_aliases = sp.attr_aliases.clone()
         }
     }
-    (best_id, best_attrs)
+    (best_id, best_attrs, best_aliases)
 }
 
 priv fn lc_extract_py_def_params(blk: FnBlock) -> (Vec<(str, str)>, u64) {
@@ -858,11 +1432,22 @@ priv fn lc_apply_py_local_assign(
     let is_lock_comp = rhs_parts.len() == 1u64
         && find_substr(rhs_parts[0], " for ") is .Some(fp)
         && lc_is_py_lock_ctor_expr(rhs_parts[0][0..fp].trim(), aliases)
-    let single_is_lock = is_lock_comp
-        || (rhs_parts.len() == 1u64
-            && (lc_is_py_lock_ctor_expr(rhs_parts[0], aliases)
-                || lc_rhs_is_active_lock_ref(rhs_parts[0], env)))
-    let single_is_lock_like = rhs_parts.len() == 1u64 && lc_rhs_is_lock_like_expr(rhs_parts[0])
+
+    // Snapshot all RHS lock-ctor and canonical LockRef resolutions BEFORE mutating `env`
+    // so simultaneous tuple assignments (`x, y = b, a` or `a, b = b, a`) preserve exact targets.
+    let rhs_is_ctor = Vec.new<bool>()
+    let rhs_alias_ref = Vec.new<Option<LockRef>>()
+    let rhs_lock_like = Vec.new<bool>()
+    for rp in rhs_parts {
+        let is_c = lc_is_py_lock_ctor_expr(rp, aliases)
+        rhs_is_ctor.push(is_c)
+        if is_c {
+            rhs_alias_ref.push(.None)
+        } else {
+            rhs_alias_ref.push(lc_resolve_rhs_lock_ref(rp, env))
+        }
+        rhs_lock_like.push(lc_rhs_is_lock_like_expr(rp))
+    }
 
     for lhs in lhs_groups {
         let lhs_parts = lc_split_top_level_commas(lc_strip_outer_grouping(lhs))
@@ -870,42 +1455,51 @@ priv fn lc_apply_py_local_assign(
         for idx in 0..lhs_parts.len() {
             let (is_attr, nm) = lc_extract_py_lhs_kind_and_name(lhs_parts[idx])
             if nm.is_empty() { continue }
-            let is_lock_val = if single_is_lock {
-                true
+
+            let is_ctor = false
+            let alias_target: Option<LockRef> = .None
+            let is_lock_like = false
+            if is_lock_comp {
+                is_ctor = true
+            } else if rhs_parts.len() == 1u64 {
+                is_ctor = rhs_is_ctor[0]
+                alias_target = rhs_alias_ref[0].clone()
+                is_lock_like = rhs_lock_like[0]
             } else if lhs_parts.len() == rhs_parts.len() {
-                lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases)
-                    || lc_rhs_is_active_lock_ref(rhs_parts[idx], env)
-            } else {
-                false
+                is_ctor = rhs_is_ctor[idx]
+                alias_target = rhs_alias_ref[idx].clone()
+                is_lock_like = rhs_lock_like[idx]
             }
-            let is_lock_like = if single_is_lock_like {
-                true
-            } else if lhs_parts.len() == rhs_parts.len() {
-                lc_rhs_is_lock_like_expr(rhs_parts[idx])
-            } else {
-                false
-            }
+
             if is_attr {
-                if is_lock_val {
+                if is_ctor {
                     lc_vec_push_unique(mut env.active_attrs, nm)
                     env.shadowed_attrs = lc_vec_without(env.shadowed_attrs, nm)
+                    env.attr_bindings = lc_remove_binding(env.attr_bindings, nm)
+                } else if alias_target is .Some(target) {
+                    lc_vec_push_unique(mut env.active_attrs, nm)
+                    env.shadowed_attrs = lc_vec_without(env.shadowed_attrs, nm)
+                    lc_set_binding(mut env.attr_bindings, nm, target)
                 } else if !is_lock_like {
                     env.active_attrs = lc_vec_without(env.active_attrs, nm)
+                    env.attr_bindings = lc_remove_binding(env.attr_bindings, nm)
                     lc_vec_push_unique(mut env.shadowed_attrs, nm)
                 }
             } else {
-                if is_lock_val {
-                    let is_ctor = is_lock_comp
-                        || (rhs_parts.len() == 1u64 && lc_is_py_lock_ctor_expr(rhs_parts[0], aliases))
-                        || (lhs_parts.len() == rhs_parts.len() && lc_is_py_lock_ctor_expr(rhs_parts[idx], aliases))
+                if is_ctor {
                     lc_vec_push_unique(mut env.active_vars, nm)
+                    lc_vec_push_unique(mut env.local_vars, nm)
                     env.shadowed_vars = lc_vec_without(env.shadowed_vars, nm)
-                    if is_ctor {
-                        lc_vec_push_unique(mut env.local_vars, nm)
-                    }
+                    env.var_bindings = lc_remove_binding(env.var_bindings, nm)
+                } else if alias_target is .Some(target) {
+                    lc_vec_push_unique(mut env.active_vars, nm)
+                    env.local_vars = lc_vec_without(env.local_vars, nm)
+                    env.shadowed_vars = lc_vec_without(env.shadowed_vars, nm)
+                    lc_set_binding(mut env.var_bindings, nm, target)
                 } else if !is_lock_like {
                     env.active_vars = lc_vec_without(env.active_vars, nm)
                     env.local_vars = lc_vec_without(env.local_vars, nm)
+                    env.var_bindings = lc_remove_binding(env.var_bindings, nm)
                     lc_vec_push_unique(mut env.shadowed_vars, nm)
                 }
             }
@@ -924,6 +1518,9 @@ priv fn lc_normalize_lock_ref(raw: str, lang: SourceLang, env: PyBlockLockEnv) -
             let attr = if t.starts_with("self.") { t[5..t.len()].trim() } else { t[4..t.len()].trim() }
             if !lc_is_valid_lock_ident_path(attr) { return LockRef { key: "", display: "" } }
             if env.shadowed_attrs.contains(attr) { return LockRef { key: "", display: "" } }
+            if lc_lookup_binding(env.attr_bindings, attr) is .Some(bound) {
+                return bound
+            }
             let low = to_ascii_lower(attr)
             let is_known = env.active_attrs.contains(attr)
                 || has_any_marker(low, ["lock", "mutex", "mu", "latch", "rwlock", "sem"])
@@ -933,6 +1530,9 @@ priv fn lc_normalize_lock_ref(raw: str, lang: SourceLang, env: PyBlockLockEnv) -
         }
         if !lc_is_valid_lock_ident_path(t) { return LockRef { key: "", display: "" } }
         if env.shadowed_vars.contains(t) { return LockRef { key: "", display: "" } }
+        if lc_lookup_binding(env.var_bindings, t) is .Some(bound) {
+            return bound
+        }
         if env.active_vars.contains(t) {
             let k = if env.local_vars.contains(t) { "local#${env.fn_header_line}.${t}" } else { t.clone() }
             return LockRef { key: k, display: t }
@@ -1074,10 +1674,12 @@ priv fn lc_extract_locks_on_line(stripped: str, lang: SourceLang, mut env: PyBlo
                     if !nm.is_empty() && !lc_rhs_is_lock_like_expr(clean) {
                         if is_attr {
                             env.active_attrs = lc_vec_without(env.active_attrs, nm)
+                            env.attr_bindings = lc_remove_binding(env.attr_bindings, nm)
                             lc_vec_push_unique(mut env.shadowed_attrs, nm)
                         } else {
                             env.active_vars = lc_vec_without(env.active_vars, nm)
                             env.local_vars = lc_vec_without(env.local_vars, nm)
+                            env.var_bindings = lc_remove_binding(env.var_bindings, nm)
                             lc_vec_push_unique(mut env.shadowed_vars, nm)
                         }
                     }
@@ -1123,17 +1725,30 @@ priv fn analyze_lock_order_inversion(
     for blk in blocks {
         if blk.lines.len() < 2u64 { continue }
 
-        let (class_id, class_attrs) = if lang == .Python {
+        let (class_id, class_attrs, class_attr_aliases) = if lang == .Python {
             lc_find_class_for_line(scopes.class_spans, blk.header_line)
         } else {
-            (-1i64, Vec.new<str>())
+            (-1i64, Vec.new<str>(), Vec.new<(str, str)>())
+        }
+        let init_var_bindings = Vec.new<(str, LockRef)>()
+        let init_attr_bindings = Vec.new<(str, LockRef)>()
+        if lang == .Python {
+            for (al, target) in scopes.module_aliases {
+                init_var_bindings.push((al.clone(), LockRef { key: target.clone(), display: target.clone() }))
+            }
+            for (al, target) in class_attr_aliases {
+                let k = if class_id >= 0i64 { "class#${class_id}.${target}" } else { "self.${target}" }
+                init_attr_bindings.push((al.clone(), LockRef { key: k, display: "self.${target}" }))
+            }
         }
         let env = PyBlockLockEnv {
             active_vars: if lang == .Python { scopes.module_locks.clone() } else { Vec.new<str>() },
             local_vars: Vec.new<str>(),
             shadowed_vars: Vec.new<str>(),
+            var_bindings: init_var_bindings,
             active_attrs: class_attrs,
             shadowed_attrs: Vec.new<str>(),
+            attr_bindings: init_attr_bindings,
             class_id,
             fn_header_line: blk.header_line,
         }
@@ -1145,9 +1760,11 @@ priv fn analyze_lock_order_inversion(
             for (pname, ptype) in params {
                 if !ptype.is_empty() && lc_is_py_lock_type_annotation(ptype, scopes.aliases) {
                     lc_vec_push_unique(mut env.active_vars, pname)
+                    env.var_bindings = lc_remove_binding(env.var_bindings, pname)
                 } else {
                     // Function parameter without lock type evidence shadows any module-level lock of the same name.
                     env.active_vars = lc_vec_without(env.active_vars, pname)
+                    env.var_bindings = lc_remove_binding(env.var_bindings, pname)
                 }
             }
         }
@@ -1314,7 +1931,12 @@ priv fn analyze_lifecycle_and_locks(
     let scopes = if lang == .Python {
         lc_collect_py_lock_scopes(raw_text)
     } else {
-        PyLockScopes { aliases: Vec.new<str>(), module_locks: Vec.new<str>(), class_spans: Vec.new<ClassLockSpan>() }
+        PyLockScopes {
+            aliases: Vec.new<str>(),
+            module_locks: Vec.new<str>(),
+            module_aliases: Vec.new<(str, str)>(),
+            class_spans: Vec.new<ClassLockSpan>(),
+        }
     }
     analyze_resource_leak_unreleased(rel_file, lang, blocks, mut out)
     analyze_lock_order_inversion(rel_file, lang, blocks, scopes, mut out)
