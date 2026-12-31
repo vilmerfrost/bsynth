@@ -2976,6 +2976,105 @@ priv fn t34_12_cold_stress7_five_fixes() -> Result<str, str>
     }
 }
 
+priv fn t34_13_cold_stress8_four_fixes() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-stress8-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. CRITICAL #1 & #2: Multiline `assert (...)` & tuple `assert (cond, msg)` in Python fencing
+        let bad_fence_multiline_or = "def job(key, data, current, force):\n    token = acquire_lease(key, ttl=30)\n    assert (token == current\n            or force)\n    store.write(key, data)\n"
+        let bad_fence_tuple_msg = "def job(key, data, current, force):\n    token = acquire_lease(key, ttl=30)\n    assert (token == current, \"expired\")\n    store.write(key, data)\n"
+        let bad_fence_tuple_one = "def job(key, data, current):\n    token = acquire_lease(key, ttl=30)\n    assert (token == current,)\n    store.write(key, data)\n"
+        let bad_fence_bs_or = "def job(key, data, current, force):\n    token = acquire_lease(key, ttl=30)\n    assert token == current \\\n        or force\n    store.write(key, data)\n"
+        let clean_fence_asserts = "def ok_msg(key, data, current):\n    token = acquire_lease(key, ttl=30)\n    assert token == current, \"expired\"\n    store.write(key, data)\n\ndef ok_paren_msg(key, data, current):\n    token = acquire_lease(key, ttl=30)\n    assert (token == current), \"expired\"\n    store.write(key, data)\n\ndef ok_multiline_and(key, data, current, ready):\n    token = acquire_lease(key, ttl=30)\n    assert (\n        token == current\n        and ready\n    )\n    store.write(key, data)\n\ndef ok_call_with_comma(key, data, current):\n    token = acquire_lease(key, ttl=30)\n    assert (check_fence(token, current))\n    store.write(key, data)\n"
+
+        // 2. HIGH #3: Potentially-throwing call / `await` before `release()` in JS/TS `finally { ... }`
+        let bad_js_fin_await = "async function run(lock) {\n  const release = await lock.acquire();\n  try { await work(); } finally { await audit(); release(); }\n}\n"
+        let bad_js_fin_sync = "async function run(lock) {\n  const release = await lock.acquire();\n  try { await work(); } finally { audit(); release(); }\n}\n"
+        let bad_js_fin_lock_await = "async function run(lock: Mutex) {\n  await lock.acquire();\n  try { await work(); } finally { await audit(); lock.release(); }\n}\n"
+        let bad_js_fin_bare_await = "async function run(lock: Mutex, pending: Promise<void>) {\n  const release = await lock.acquire();\n  try { await work(); } finally { await pending; release(); }\n}\n"
+        let clean_js_fin_order = "async function okReleaseFirst(lock) {\n  const release = await lock.acquire();\n  try { await work(); } finally { release(); await audit(); }\n}\nasync function okNestedFinally(lock) {\n  const release = await lock.acquire();\n  try { await work(); } finally { try { await audit(); } finally { release(); } }\n}\nasync function okNestedCatch(lock) {\n  const release = await lock.acquire();\n  try { await work(); } finally { try { await audit(); } catch (err) { console.error(err); } release(); }\n}\nasync function okLogBeforeRelease(lock) {\n  const release = await lock.acquire();\n  try { await work(); } finally { console.log(\"done\"); logger.info(\"release\"); release(); }\n}\nasync function okAwaitRelease(lock) {\n  const release = await lock.acquire();\n  try { await work(); } finally { await release(); }\n}\nasync function okCustomHandle(lock) {\n  const done = await lock.acquire();\n  try { await work(); } finally { done(); await audit(); }\n}\n"
+
+        // 3. HIGH #4: Multiline existence check in `TOCTOU_CHECK_THEN_ACT`
+        let bad_toctou_multi_py = "import os\ndef claim(p):\n    if not os.path.exists(\n        p\n    ):\n        return open(p, 'w')\n"
+        let bad_toctou_multi_inline = "import os\ndef claim(p):\n    if not os.path.exists(\n        p\n    ): open(p, 'w')\n"
+        let bad_toctou_multi_path = "from pathlib import Path\ndef claim(p):\n    if not Path(\n        p\n    ).exists():\n        return open(p, 'w')\n"
+        let bad_toctou_multi_access = "import os\ndef claim(p):\n    if not os.access(\n        p,\n        os.F_OK,\n    ):\n        return open(p, 'w')\n"
+        let bad_toctou_multi_js = "const fs = require('fs');\nfunction claim(p, data) {\n  if (!fs.existsSync(\n    p\n  )) {\n    fs.writeFileSync(p, data);\n  }\n}\n"
+        let clean_toctou_multi = "import os\ndef unrelated_inline(p, q):\n    if not os.path.exists(\n        p\n    ): open(q, 'w')\n\ndef unrelated_other(p, q):\n    if not os.path.exists(\n        p\n    ):\n        return open(q, 'w')\n\ndef atomic_excl(p):\n    if not os.path.exists(\n        p\n    ):\n        return open(p, 'x')\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_fence_multiline_or.py", bad_fence_multiline_or),
+            ("bad_fence_tuple_msg.py", bad_fence_tuple_msg),
+            ("bad_fence_tuple_one.py", bad_fence_tuple_one),
+            ("bad_fence_bs_or.py", bad_fence_bs_or),
+            ("clean_fence_asserts.py", clean_fence_asserts),
+            ("bad_js_fin_await.js", bad_js_fin_await),
+            ("bad_js_fin_sync.js", bad_js_fin_sync),
+            ("bad_js_fin_lock_await.ts", bad_js_fin_lock_await),
+            ("bad_js_fin_bare_await.ts", bad_js_fin_bare_await),
+            ("clean_js_fin_order.js", clean_js_fin_order),
+            ("bad_toctou_multi_py.py", bad_toctou_multi_py),
+            ("bad_toctou_multi_inline.py", bad_toctou_multi_inline),
+            ("bad_toctou_multi_path.py", bad_toctou_multi_path),
+            ("bad_toctou_multi_access.py", bad_toctou_multi_access),
+            ("bad_toctou_multi_js.js", bad_toctou_multi_js),
+            ("clean_toctou_multi.py", clean_toctou_multi),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_f_multi = false
+        let saw_f_tuple = false
+        let saw_f_tuple1 = false
+        let saw_f_bs = false
+        let saw_js_await = false
+        let saw_js_sync = false
+        let saw_js_lock = false
+        let saw_js_bare = false
+        let saw_toc_py = false
+        let saw_toc_inline = false
+        let saw_toc_path = false
+        let saw_toc_access = false
+        let saw_toc_js = false
+
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-13 FP on ${f.file}:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_fence_multiline_or.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" && f.line == 5u64 { saw_f_multi = true }
+            if f.file == "bad_fence_tuple_msg.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" && f.line == 4u64 { saw_f_tuple = true }
+            if f.file == "bad_fence_tuple_one.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" && f.line == 4u64 { saw_f_tuple1 = true }
+            if f.file == "bad_fence_bs_or.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" && f.line == 5u64 { saw_f_bs = true }
+            if f.file == "bad_js_fin_await.js" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.line == 2u64 { saw_js_await = true }
+            if f.file == "bad_js_fin_sync.js" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.line == 2u64 { saw_js_sync = true }
+            if f.file == "bad_js_fin_lock_await.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.line == 2u64 { saw_js_lock = true }
+            if f.file == "bad_js_fin_bare_await.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.line == 2u64 { saw_js_bare = true }
+            if f.file == "bad_toctou_multi_py.py" && f.hazard == "TOCTOU_CHECK_THEN_ACT" && f.line == 6u64 { saw_toc_py = true }
+            if f.file == "bad_toctou_multi_inline.py" && f.hazard == "TOCTOU_CHECK_THEN_ACT" && f.line == 5u64 { saw_toc_inline = true }
+            if f.file == "bad_toctou_multi_path.py" && f.hazard == "TOCTOU_CHECK_THEN_ACT" && f.line == 6u64 { saw_toc_path = true }
+            if f.file == "bad_toctou_multi_access.py" && f.hazard == "TOCTOU_CHECK_THEN_ACT" && f.line == 7u64 { saw_toc_access = true }
+            if f.file == "bad_toctou_multi_js.js" && f.hazard == "TOCTOU_CHECK_THEN_ACT" && f.line == 6u64 { saw_toc_js = true }
+        }
+        if !(saw_f_multi && saw_f_tuple && saw_f_tuple1 && saw_f_bs
+            && saw_js_await && saw_js_sync && saw_js_lock && saw_js_bare
+            && saw_toc_py && saw_toc_inline && saw_toc_path && saw_toc_access && saw_toc_js)
+        {
+            return .Err("T34-13 missed Stress #8 repros (fence=${saw_f_multi}/${saw_f_tuple}/${saw_f_tuple1}/${saw_f_bs}, js=${saw_js_await}/${saw_js_sync}/${saw_js_lock}/${saw_js_bare}, toctou=${saw_toc_py}/${saw_toc_inline}/${saw_toc_path}/${saw_toc_access}/${saw_toc_js}):\n${format_scan_text(rep)}")
+        }
+        .Ok("All 4 Cold Stress #8 fixes (multiline Python assert fencing, tuple assert no-op, JS/TS throwing/await before release in finally, multiline TOCTOU existence check) verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
 {
@@ -2991,7 +3090,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_10_qa6_exact_repro_regressions() is .Err(e) { return .Err(e) }
     if t34_11_cold_stress6_six_fixes() is .Err(e) { return .Err(e) }
     if t34_12_cold_stress7_five_fixes() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6, #7 & QA Audit regressions verified with 0 FPs")
+    if t34_13_cold_stress8_four_fixes() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6, #7, #8 & QA Audit regressions verified with 0 FPs")
+}
+
+test "torture_34_13_cold_stress8_four_fixes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_13_cold_stress8_four_fixes()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_12_cold_stress7_five_fixes" {

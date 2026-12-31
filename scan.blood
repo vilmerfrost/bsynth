@@ -3131,13 +3131,18 @@ priv fn py_extract_if_header(lines: Vec<SourceLine>, j: u64, write_idx: u64) -> 
     let is_if = first.starts_with("if ") || first.starts_with("if(")
     if !is_if && !is_elif { return .None }
     let joined = first.clone()
+    let ends_bs = joined.ends_with("\\")
+    if ends_bs { joined = joined[0..(joined.len() - 1u64)].trim() }
     let pdepth = count_parens_outside_strings(lines[j].code)
     let end_hdr = j
     let limit = if j + 12u64 < write_idx { j + 12u64 } else { write_idx }
-    while pdepth > 0i64 && end_hdr + 1u64 < limit {
+    while (pdepth > 0i64 || ends_bs) && end_hdr + 1u64 < limit {
         end_hdr += 1u64
+        let next_low = to_ascii_lower(strip_string_literals(lines[end_hdr].code)).trim()
+        ends_bs = next_low.ends_with("\\")
+        if ends_bs { next_low = next_low[0..(next_low.len() - 1u64)].trim() }
         joined.push(" ")
-        joined.push(to_ascii_lower(strip_string_literals(lines[end_hdr].code)).trim())
+        joined.push(next_low)
         pdepth = pdepth + count_parens_outside_strings(lines[end_hdr].code)
     }
     let kw_len = if is_elif { 4u64 } else { 2u64 }
@@ -3145,6 +3150,68 @@ priv fn py_extract_if_header(lines: Vec<SourceLine>, j: u64, write_idx: u64) -> 
     let cond_low = joined[kw_len..cp].trim()
     let inline_body = joined[(cp + 1u64)..joined.len()].trim()
     .Some((cond_low, inline_body, end_hdr, is_elif))
+}
+
+priv fn py_join_continued_stmt(lines: Vec<SourceLine>, start: u64, write_idx: u64) -> (str, u64) {
+    let first_code = lines[start].code
+    let joined = to_ascii_lower(strip_string_literals(first_code)).trim()
+    let pdepth = count_parens_outside_strings(first_code)
+    let ends_bs = joined.ends_with("\\")
+    if ends_bs {
+        joined = joined[0..(joined.len() - 1u64)].trim()
+    }
+    let end_idx = start
+    let limit = if start + 12u64 < write_idx { start + 12u64 } else { write_idx }
+    while (pdepth > 0i64 || ends_bs) && end_idx + 1u64 < limit {
+        end_idx += 1u64
+        let next_code = lines[end_idx].code
+        let next_low = to_ascii_lower(strip_string_literals(next_code)).trim()
+        ends_bs = next_low.ends_with("\\")
+        if ends_bs {
+            next_low = next_low[0..(next_low.len() - 1u64)].trim()
+        }
+        joined.push(" ")
+        joined.push(next_low)
+        pdepth = pdepth + count_parens_outside_strings(next_code)
+    }
+    (joined, end_idx)
+}
+
+/// True when a Python `assert` test expression is a non-empty parenthesized tuple literal
+/// such as `assert (token == current, "expired")` or `assert (token == current,)`,
+/// which is ALWAYS truthy in Python and never enforces the assertion.
+priv fn py_assert_expr_is_tuple(raw: str) -> bool {
+    let t = raw.trim()
+    while t.len() >= 2u64 && t.byte(0u64) == 40u8 && t.byte(t.len() - 1u64) == 41u8 {
+        let depth: i64 = 0i64
+        let wraps_all = for i in 0..t.len() {
+            let b = t.byte(i)
+            if b == 40u8 { depth += 1i64 }
+            else if b == 41u8 {
+                depth -= 1i64
+                if depth == 0i64 && i + 1u64 < t.len() {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if !wraps_all || depth != 0i64 {
+            return false
+        }
+        let inner = t[1..(t.len() - 1u64)].trim()
+        let idepth: i64 = 0i64
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b == 40u8 || b == 91u8 || b == 123u8 { idepth += 1i64 }
+            else if b == 41u8 || b == 93u8 || b == 125u8 { if idepth > 0i64 { idepth -= 1i64 } }
+            else if b == 44u8 && idepth == 0i64 {
+                return true
+            }
+        }
+        t = inner
+    }
+    false
 }
 
 priv fn fencing_rhs_is_monotonic_increment(rhs_low: str) -> bool {
@@ -3247,13 +3314,15 @@ priv fn write_is_fenced_py(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_i
         }
 
         // 2. Non-`if` statements at dominating scope (`assert`, boolean assignment tracking, standalone verify calls)
-        for seg in lc_split_top_level_semis(lj) {
+        let (stmt_low, end_stmt) = py_join_continued_stmt(blk.lines, j, write_idx)
+        for seg in lc_split_top_level_semis(stmt_low) {
             let st = seg.trim()
             if st.is_empty() { continue }
             if st.starts_with("assert ") || st.starts_with("assert(") {
                 let raw_aexpr = st[6..st.len()].trim()
                 let comma_parts = lc_split_top_level_commas(raw_aexpr)
                 let aexpr = if !comma_parts.is_empty() { comma_parts[0].trim() } else { raw_aexpr }
+                if py_assert_expr_is_tuple(aexpr) { continue }
                 let (is_f, _, allows_pos) = fencing_cond_sense(aexpr, bool_vars)
                 if is_f && allows_pos { return true }
                 continue
@@ -3281,7 +3350,7 @@ priv fn write_is_fenced_py(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_i
                 return true
             }
         }
-        j += 1u64
+        j = end_stmt + 1u64
     }
     // Check inline single-line `if <match>: store.write(...)` on `write_idx` itself.
     let wtrim = to_ascii_lower(strip_string_literals(blk.lines[write_idx].code)).trim()
@@ -3917,9 +3986,84 @@ priv fn is_valid_toctou_target(tok: str) -> bool {
     true
 }
 
+priv fn count_round_parens_outside_strings(line: str) -> i64 {
+    let delta: i64 = 0i64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if b == 92u8 && (in_sq || in_dq) {
+            esc = true
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            continue
+        }
+        if !in_sq && !in_dq {
+            if b == 40u8 {
+                delta = delta + 1i64
+            } else if b == 41u8 {
+                delta = delta - 1i64
+            }
+        }
+    }
+    delta
+}
+
+priv fn extract_toctou_check_at(lines: Vec<SourceLine>, idx: u64, lang: SourceLang) -> Option<ToctouCheck> {
+    let ln = lines[idx]
+    let code = ln.code
+    let pdepth = count_round_parens_outside_strings(code)
+    let trim = code.trim()
+    let ends_bs = lang == .Python && trim.ends_with("\\")
+    if pdepth <= 0i64 && !ends_bs {
+        return extract_toctou_check(code, lang, ln.line_no, ln.indent)
+    }
+    let starts_cond = trim.starts_with("if ")
+        || trim.starts_with("if(")
+        || trim.starts_with("elif ")
+        || trim.starts_with("elif(")
+        || trim.starts_with("else if ")
+        || trim.starts_with("else if(")
+        || trim.starts_with("while ")
+        || trim.starts_with("while(")
+    if !starts_cond {
+        return extract_toctou_check(code, lang, ln.line_no, ln.indent)
+    }
+    let joined = if ends_bs { trim[0..(trim.len() - 1u64)].trim() } else { code.clone() }
+    let end_idx = idx
+    let n = lines.len()
+    let limit = if idx + 8u64 < n { idx + 8u64 } else { n }
+    while (pdepth > 0i64 || ends_bs) && end_idx + 1u64 < limit {
+        end_idx += 1u64
+        let next_code = lines[end_idx].code
+        let next_trim = next_code.trim()
+        ends_bs = lang == .Python && next_trim.ends_with("\\")
+        joined.push(" ")
+        if ends_bs {
+            joined.push(next_trim[0..(next_trim.len() - 1u64)].trim())
+        } else {
+            joined.push(next_trim)
+        }
+        pdepth = pdepth + count_round_parens_outside_strings(next_code)
+    }
+    extract_toctou_check(joined, lang, lines[end_idx].line_no, ln.indent)
+}
+
 priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: u64) -> Option<ToctouCheck> {
     let candidate = match lang {
-        .Python => code.contains("exists(") || code.contains("isfile(") || code.contains("is_file("),
+        .Python => code.contains("exists(") || code.contains("isfile(") || code.contains("is_file(") || code.contains("os.access("),
         .JsTs | .Vue => code.contains("existsSync("),
         .Blood => code.contains("Fs.exists("),
         .Go => code.contains("os.Stat("),
@@ -3931,7 +4075,10 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
     let trim = stripped.trim()
     match lang {
         .Python => {
-            if !(trim.starts_with("if ") || trim.starts_with("elif ") || trim.starts_with("while ")) {
+            if !(trim.starts_with("if ") || trim.starts_with("if(")
+                || trim.starts_with("elif ") || trim.starts_with("elif(")
+                || trim.starts_with("while ") || trim.starts_with("while("))
+            {
                 return .None
             }
             if find_substr(stripped, "os.path.exists(") is .Some(pos) {
@@ -3950,6 +4097,13 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             if find_substr(stripped, "os.path.lexists(") is .Some(pos) {
                 let tok = extract_first_arg_expr(code, pos + 15u64)
+                if is_valid_toctou_target(tok) {
+                    let negated = py_prefix_negated(stripped, pos)
+                    return .Some(ToctouCheck { target: tok, line_no, indent, negated })
+                }
+            }
+            if find_substr(stripped, "os.access(") is .Some(pos) {
+                let tok = extract_first_arg_expr(code, pos + 9u64)
                 if is_valid_toctou_target(tok) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
@@ -5102,7 +5256,7 @@ priv fn analyze_fn_block(
         }
 
         // Record check-then-act exists() checks (always record negated lock checks for T1741 too).
-        if extract_toctou_check(code, lang, ln.line_no, ln.indent) is .Some(tc) {
+        if extract_toctou_check_at(blk.lines, idx, lang) is .Some(tc) {
             if !has_toctou_guard || (tc.negated && is_lock_target_expr(to_ascii_lower(tc.target))) {
                 toctou_checks.push(tc)
             }

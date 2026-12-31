@@ -2149,10 +2149,103 @@ priv fn lc_js_is_conditional_expr(expr: str) -> bool {
     false
 }
 
+priv fn lc_js_has_word(s: str, word: str) -> bool {
+    let wlen = word.len()
+    if wlen == 0u64 || s.len() < wlen { return false }
+    let b0 = word.byte(0u64)
+    for i in 0..(s.len() - wlen + 1u64) {
+        if s.byte(i) == b0 && lc_js_word_at(s, i, word) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lc_js_is_safe_log_call(st: str, dot_pos: u64, callee: str) -> bool {
+    let is_log_method = callee == "log" || callee == "debug" || callee == "info"
+        || callee == "warn" || callee == "warning" || callee == "error"
+        || callee == "trace" || callee == "fatal" || callee == "exception"
+        || callee == "critical"
+    if !is_log_method { return false }
+    let recv_end = if dot_pos > 0u64 && st.byte(dot_pos - 1u64) == 63u8 { dot_pos - 1u64 } else { dot_pos }
+    let recv = to_ascii_lower(extract_receiver_before(st, recv_end))
+    recv == "console" || recv == "logger" || recv == "log" || recv == "logging"
+        || recv.ends_with(".logger") || recv.ends_with(".log")
+}
+
+priv fn lc_js_stmt_is_only_await_release(st: str, known_handles: Vec<str>) -> bool {
+    let t = st.trim()
+    if !lc_js_word_at(t, 0u64, "await") { return false }
+    let rest = lc_strip_matching_outer_parens(t[5..t.len()].trim())
+    if rest.is_empty() || lc_js_word_at(rest, 0u64, "await") { return false }
+    let .Some(lp) = find_substr(rest, "(") else { return false }
+    let .Some(rp) = lc_js_match_delim(rest, lp, 40u8, 41u8) else { return false }
+    if !rest[(rp + 1u64)..rest.len()].trim().is_empty() { return false }
+    if lc_js_has_word(rest[(lp + 1u64)..rp], "await") { return false }
+    let callee_expr = rest[0..lp].trim()
+    if callee_expr.ends_with("?.") {
+        callee_expr = callee_expr[0..(callee_expr.len() - 2u64)].trim()
+    }
+    if callee_expr.ends_with(".release") || callee_expr.ends_with(".unlock") {
+        return true
+    }
+    callee_expr == "release" || callee_expr == "unlock" || known_handles.contains(callee_expr)
+}
+
+/// True when a JS/TS statement inside `finally { ... }` contains an unguarded call or `await`
+/// expression (excluding safe `console.*`/`logger.*` logging and the release call itself)
+/// that can throw or reject and skip subsequent `release()` / `lock.release()`.
+priv fn lc_js_stmt_can_throw(st: str, known_handles: Vec<str>) -> bool {
+    let n = st.len()
+    let i: u64 = 0u64
+    let has_await = false
+    while i < n {
+        if st.byte(i) == 97u8 && lc_js_word_at(st, i, "await") {
+            has_await = true
+        }
+        if st.byte(i) == 40u8 && i > 0u64 {
+            let end = i
+            while end > 0u64 && (st.byte(end - 1u64) == 32u8 || st.byte(end - 1u64) == 9u8) {
+                end -= 1u64
+            }
+            if end >= 2u64 && st.byte(end - 1u64) == 46u8 && st.byte(end - 2u64) == 63u8 {
+                end -= 2u64
+            }
+            let start = end
+            while start > 0u64 && is_ident_byte(st.byte(start - 1u64)) {
+                start -= 1u64
+            }
+            if end > start {
+                let callee = st[start..end]
+                let is_kw = callee == "if" || callee == "for" || callee == "while"
+                    || callee == "switch" || callee == "catch" || callee == "with"
+                    || callee == "return" || callee == "throw" || callee == "typeof"
+                    || callee == "void" || callee == "delete" || callee == "await"
+                    || callee == "yield" || callee == "of" || callee == "in"
+                    || callee == "instanceof" || callee == "case"
+                let is_dot = start > 0u64 && st.byte(start - 1u64) == 46u8
+                let is_dot_release = is_dot && (callee == "release" || callee == "unlock")
+                let is_bare_release = !is_dot && (callee == "release" || callee == "unlock" || known_handles.contains(callee))
+                let is_safe_log = is_dot && lc_js_is_safe_log_call(st, start - 1u64, callee)
+                if !is_kw && !is_dot_release && !is_bare_release && !is_safe_log {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    if has_await && !lc_js_stmt_is_only_await_release(st, known_handles) {
+        return true
+    }
+    false
+}
+
 priv fn lc_js_analyze_one_stmt(
     s: str,
     pos: u64,
     inside_loop: bool,
+    catch_call_throws: bool,
+    known_handles: Vec<str>,
     depth: u64,
     mut rel_locks: Vec<str>,
     mut rel_handles: Vec<str>,
@@ -2170,6 +2263,8 @@ priv fn lc_js_analyze_one_stmt(
             let term = lc_js_analyze_block(
                 s[(p + 1u64)..close],
                 inside_loop,
+                catch_call_throws,
+                known_handles,
                 depth + 1u64,
                 mut rel_locks,
                 mut rel_handles,
@@ -2186,11 +2281,16 @@ priv fn lc_js_analyze_one_stmt(
         let lp = lc_js_skip_ws(s, p + 2u64)
         if lp < n && s.byte(lp) == 40u8 {
             if lc_js_match_delim(s, lp, 40u8, 41u8) is .Some(rp) {
+                let cond = s[(lp + 1u64)..rp].trim()
+                if !catch_call_throws && lc_js_stmt_can_throw(cond, known_handles) {
+                    exit_locks.push(rel_locks.clone())
+                    exit_handles.push(rel_handles.clone())
+                }
                 let then_start = lc_js_skip_ws(s, rp + 1u64)
                 let t_locks = rel_locks.clone()
                 let t_handles = rel_handles.clone()
                 let (after_then, t_term) = lc_js_analyze_one_stmt(
-                    s, then_start, inside_loop, depth + 1u64, mut t_locks, mut t_handles, mut exit_locks, mut exit_handles,
+                    s, then_start, inside_loop, catch_call_throws, known_handles, depth + 1u64, mut t_locks, mut t_handles, mut exit_locks, mut exit_handles,
                 )
                 let maybe_else = lc_js_skip_ws(s, after_then)
                 if maybe_else < n && lc_js_word_at(s, maybe_else, "else") {
@@ -2198,7 +2298,7 @@ priv fn lc_js_analyze_one_stmt(
                     let e_locks = rel_locks.clone()
                     let e_handles = rel_handles.clone()
                     let (after_else, e_term) = lc_js_analyze_one_stmt(
-                        s, else_start, inside_loop, depth + 1u64, mut e_locks, mut e_handles, mut exit_locks, mut exit_handles,
+                        s, else_start, inside_loop, catch_call_throws, known_handles, depth + 1u64, mut e_locks, mut e_handles, mut exit_locks, mut exit_handles,
                     )
                     if t_term && e_term { return (after_else, true) }
                     if !t_term && !e_term {
@@ -2259,7 +2359,7 @@ priv fn lc_js_analyze_one_stmt(
                     let fl = rel_locks.clone()
                     let fh = rel_handles.clone()
                     inner_fin_term = lc_js_analyze_block(
-                        s[fs..fe], inside_loop, depth + 1u64, mut fl, mut fh, mut inner_fin_ex_locks, mut inner_fin_ex_handles,
+                        s[fs..fe], inside_loop, catch_call_throws, known_handles, depth + 1u64, mut fl, mut fh, mut inner_fin_ex_locks, mut inner_fin_ex_handles,
                     )
                     let fl_sets = inner_fin_ex_locks.clone()
                     let fh_sets = inner_fin_ex_handles.clone()
@@ -2275,8 +2375,9 @@ priv fn lc_js_analyze_one_stmt(
                 let raw_ex_handles = Vec.new<Vec<str>>()
                 let t_locks = rel_locks.clone()
                 let t_handles = rel_handles.clone()
+                let has_catch = catch_span.is_some()
                 let t_term = lc_js_analyze_block(
-                    s[(try_open + 1u64)..try_close], inside_loop, depth + 1u64, mut t_locks, mut t_handles, mut raw_ex_locks, mut raw_ex_handles,
+                    s[(try_open + 1u64)..try_close], inside_loop, catch_call_throws || has_catch, known_handles, depth + 1u64, mut t_locks, mut t_handles, mut raw_ex_locks, mut raw_ex_handles,
                 )
                 let fall_locks = Vec.new<Vec<str>>()
                 let fall_handles = Vec.new<Vec<str>>()
@@ -2288,7 +2389,7 @@ priv fn lc_js_analyze_one_stmt(
                     let c_locks = rel_locks.clone()
                     let c_handles = rel_handles.clone()
                     let c_term = lc_js_analyze_block(
-                        s[cs..ce], inside_loop, depth + 1u64, mut c_locks, mut c_handles, mut raw_ex_locks, mut raw_ex_handles,
+                        s[cs..ce], inside_loop, catch_call_throws, known_handles, depth + 1u64, mut c_locks, mut c_handles, mut raw_ex_locks, mut raw_ex_handles,
                     )
                     if !c_term {
                         fall_locks.push(c_locks)
@@ -2326,11 +2427,16 @@ priv fn lc_js_analyze_one_stmt(
         let lp = lc_js_skip_ws(s, p + loop_kw)
         if lp < n && s.byte(lp) == 40u8 {
             if lc_js_match_delim(s, lp, 40u8, 41u8) is .Some(rp) {
+                let hdr = s[(lp + 1u64)..rp].trim()
+                if !catch_call_throws && lc_js_stmt_can_throw(hdr, known_handles) {
+                    exit_locks.push(rel_locks.clone())
+                    exit_handles.push(rel_handles.clone())
+                }
                 let body_start = lc_js_skip_ws(s, rp + 1u64)
                 let l_locks = rel_locks.clone()
                 let l_handles = rel_handles.clone()
                 let (after_loop, _) = lc_js_analyze_one_stmt(
-                    s, body_start, true, depth + 1u64, mut l_locks, mut l_handles, mut exit_locks, mut exit_handles,
+                    s, body_start, true, catch_call_throws, known_handles, depth + 1u64, mut l_locks, mut l_handles, mut exit_locks, mut exit_handles,
                 )
                 return (after_loop, false)
             }
@@ -2355,6 +2461,11 @@ priv fn lc_js_analyze_one_stmt(
         exit_handles.push(rel_handles.clone())
         return (next_p, true)
     }
+    if !catch_call_throws && !st.is_empty() && lc_js_stmt_can_throw(st, known_handles) {
+        // An unguarded call or `await` inside `finally { ... }` can throw/reject before subsequent `release()`.
+        exit_locks.push(rel_locks.clone())
+        exit_handles.push(rel_handles.clone())
+    }
     if !st.is_empty() && !lc_js_is_conditional_expr(st) {
         lc_collect_method_releases_on_line(st, [".release(", ".unlock("], mut rel_locks)
         lc_collect_bare_calls_on_line(st, mut rel_handles)
@@ -2365,6 +2476,8 @@ priv fn lc_js_analyze_one_stmt(
 priv fn lc_js_analyze_block(
     body: str,
     inside_loop: bool,
+    catch_call_throws: bool,
+    known_handles: Vec<str>,
     depth: u64,
     mut rel_locks: Vec<str>,
     mut rel_handles: Vec<str>,
@@ -2377,7 +2490,7 @@ priv fn lc_js_analyze_block(
         let p = lc_js_skip_ws_and_semis(body, pos)
         if p >= n { break }
         let (next_p, term) = lc_js_analyze_one_stmt(
-            body, p, inside_loop, depth, mut rel_locks, mut rel_handles, mut exit_locks, mut exit_handles,
+            body, p, inside_loop, catch_call_throws, known_handles, depth, mut rel_locks, mut rel_handles, mut exit_locks, mut exit_handles,
         )
         if term { return true }
         pos = if next_p > p { next_p } else { p + 1u64 }
@@ -2385,13 +2498,13 @@ priv fn lc_js_analyze_block(
     false
 }
 
-priv fn lc_js_collect_finally_uncond_releases(fin_body: str) -> (Vec<str>, Vec<str>) {
+priv fn lc_js_collect_finally_uncond_releases(fin_body: str, known_handles: Vec<str>) -> (Vec<str>, Vec<str>) {
     let rel_locks = Vec.new<str>()
     let rel_handles = Vec.new<str>()
     let exit_locks = Vec.new<Vec<str>>()
     let exit_handles = Vec.new<Vec<str>>()
     let terminated = lc_js_analyze_block(
-        fin_body, false, 0u64, mut rel_locks, mut rel_handles, mut exit_locks, mut exit_handles,
+        fin_body, false, false, known_handles, 0u64, mut rel_locks, mut rel_handles, mut exit_locks, mut exit_handles,
     )
     let all_lock_paths = exit_locks.clone()
     let all_handle_paths = exit_handles.clone()
@@ -2402,7 +2515,7 @@ priv fn lc_js_collect_finally_uncond_releases(fin_body: str) -> (Vec<str>, Vec<s
     (lc_py_intersect_sets(all_lock_paths), lc_py_intersect_sets(all_handle_paths))
 }
 
-priv fn lc_js_collect_try_finally_spans(flat: str) -> Vec<JsTryFinallySpan> {
+priv fn lc_js_collect_try_finally_spans(flat: str, known_handles: Vec<str>) -> Vec<JsTryFinallySpan> {
     let spans = Vec.new<JsTryFinallySpan>()
     let n = flat.len()
     let depth: i64 = 0i64
@@ -2435,7 +2548,7 @@ priv fn lc_js_collect_try_finally_spans(flat: str) -> Vec<JsTryFinallySpan> {
                         if fin_open < n && flat.byte(fin_open) == 123u8 {
                             if lc_js_match_delim(flat, fin_open, 123u8, 125u8) is .Some(fin_close) {
                                 let fin_body = flat[(fin_open + 1u64)..fin_close]
-                                let (rel_locks, rel_handles) = lc_js_collect_finally_uncond_releases(fin_body)
+                                let (rel_locks, rel_handles) = lc_js_collect_finally_uncond_releases(fin_body, known_handles)
                                 spans.push(JsTryFinallySpan {
                                     try_kw_pos: i,
                                     try_depth: depth,
@@ -2598,15 +2711,24 @@ priv fn analyze_js_resource_leak_unreleased(
             raw_flat.push("\n")
         }
         let flat = web_strip_strings(raw_flat)
+        let known_handles = Vec.new<str>()
         let cur_depth: i64 = 0i64
         for li in 0..blk.lines.len() {
             line_depths.push(cur_depth)
             let ls = line_starts[li]
             let le = if li + 1u64 < blk.lines.len() { line_starts[li + 1u64] - 1u64 } else { flat.len() - 1u64 }
-            let (d, _) = count_braces_outside_strings(flat[ls..le])
+            let line_slice = flat[ls..le]
+            let (d, _) = count_braces_outside_strings(line_slice)
             cur_depth = cur_depth + d
+            if line_slice.contains(".acquire(") || line_slice.contains(".lock(") {
+                for (_, hname) in lc_extract_lock_acquires(line_slice, .JsTs) {
+                    if !hname.is_empty() {
+                        lc_vec_push_unique(mut known_handles, hname)
+                    }
+                }
+            }
         }
-        let spans = lc_js_collect_try_finally_spans(flat)
+        let spans = lc_js_collect_try_finally_spans(flat, known_handles)
         let reported_locks = Vec.new<str>()
 
         for li in 1..blk.lines.len() {

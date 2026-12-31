@@ -1708,3 +1708,32 @@ test "scan_vue_sfc_qa_recheck6_contextual_of_repros" {
         assert rep.total_hazards == 5u64
     }
 }
+
+test "cold_stress8_py_assert_tuple_and_js_finally_throw_helpers" {
+    // Python tuple assert detection
+    assert py_assert_expr_is_tuple("(token == current, \"\")")
+    assert py_assert_expr_is_tuple("(token == current,)")
+    assert py_assert_expr_is_tuple("((token == current, \"\"))")
+    assert !py_assert_expr_is_tuple("token == current")
+    assert !py_assert_expr_is_tuple("(token == current)")
+    assert !py_assert_expr_is_tuple("(token == current and ready)")
+    assert !py_assert_expr_is_tuple("(check_fence(token, current))")
+    assert !py_assert_expr_is_tuple("(token == current) and (ready)")
+
+    // JS/TS pre-release throwing call & await classification
+    let handles = Vec.new<str>()
+    handles.push("release")
+    handles.push("done")
+    assert lc_js_stmt_can_throw("await audit()", handles)
+    assert lc_js_stmt_can_throw("audit()", handles)
+    assert lc_js_stmt_can_throw("await pendingPromise", handles)
+    assert !lc_js_stmt_can_throw("release()", handles)
+    assert !lc_js_stmt_can_throw("release?.()", handles)
+    assert !lc_js_stmt_can_throw("done()", handles)
+    assert !lc_js_stmt_can_throw("lock.release()", handles)
+    assert !lc_js_stmt_can_throw("lock.unlock()", handles)
+    assert !lc_js_stmt_can_throw("await release()", handles)
+    assert !lc_js_stmt_can_throw("await lock.release()", handles)
+    assert !lc_js_stmt_can_throw("console.log(\"\")", handles)
+    assert !lc_js_stmt_can_throw("logger.warn(\"\")", handles)
+}
