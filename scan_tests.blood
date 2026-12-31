@@ -1536,3 +1536,72 @@ test "scan_vue_sfc_qa_recheck4_six_exact_repros" {
         assert rep.total_hazards == 4u64
     }
 }
+
+test "extract_vue_script_masked_handles_qa_recheck5_spread_regex_and_html5_tag_names" {
+    // 1. JS `...` spread operator enables regex literal in <script>
+    let (m1, ok1) = extract_vue_script_masked("<script setup>const a={.../'/};watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok1
+    assert m1 == "const a={.../ /};watch(id, async () => { rows.value = await fetchRows() })"
+
+    // 2. JS `...` spread operator enables regex literal inside {{ ... }} before "<template>"
+    let (m2, ok2) = extract_vue_script_masked("<template>{{ [.../'/.source, \"<template>\"] }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok2
+    assert m2 == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    // 3. JS `...` spread operator enables regex literal inside {{ ... }} before "</template><script setup>..."
+    let (m3, ok3) = extract_vue_script_masked("<template>{{ [.../'/.source, \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\"] }}</template><script setup>0</script>")
+    assert ok3
+    assert m3 == "0"
+
+    // 4. HTML5 / @vue/compiler-sfc tag-name grammar for custom raw SFC blocks (<docs+md>, <x:docs>, <my.block>, <meta@v2>)
+    let (m4, ok4) = extract_vue_script_masked("<docs+md><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></docs+md><script setup>0</script>")
+    assert ok4
+    assert m4 == "0"
+
+    let (m4v, ok4v) = extract_vue_script_masked("<x:docs><script setup>bad1()</script></x:docs><my.block><script setup>bad2()</script></my.block><meta@v2><script setup>bad3()</script></meta@v2><script setup>const ok = 1</script>")
+    assert ok4v
+    assert m4v == "const ok = 1"
+
+    // Single `.` property access still treats `/` as division, not regex start
+    let (m5, ok5) = extract_vue_script_masked("<script setup>const x = obj.return / 2; const y = a.b / c</script>")
+    assert ok5
+    assert m5 == "const x = obj.return / 2; const y = a.b / c"
+}
+
+test "scan_vue_sfc_qa_recheck5_four_exact_repros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-vue-recheck5-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let repro1 = "<script setup>const a={.../'/};watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let repro2 = "<template>{{ [.../'/.source, \"<template>\"] }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let repro3 = "<template>{{ [.../'/.source, \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\"] }}</template><script setup>0</script>"
+        let repro4 = "<docs+md><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></docs+md><script setup>0</script>"
+        let clean_colon = "<x:docs><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></x:docs><script setup>0</script>"
+        let clean_dot = "<my.block><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></my.block><script setup>0</script>"
+
+        std.sys.write_text(dir.join("Repro1SpreadScript.vue")?, repro1)?
+        std.sys.write_text(dir.join("Repro2SpreadMustacheOpen.vue")?, repro2)?
+        std.sys.write_text(dir.join("clean_repro3_spread_mustache_close.vue")?, repro3)?
+        std.sys.write_text(dir.join("clean_repro4_docs_plus_md.vue")?, repro4)?
+        std.sys.write_text(dir.join("clean_x_colon_docs.vue")?, clean_colon)?
+        std.sys.write_text(dir.join("clean_my_dot_block.vue")?, clean_dot)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_r1 = false
+        let saw_r2 = false
+        for f in rep.findings {
+            assert !f.file.starts_with("clean_")
+            if f.file == "Repro1SpreadScript.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_r1 = true }
+            if f.file == "Repro2SpreadMustacheOpen.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_r2 = true }
+        }
+        assert saw_r1 && saw_r2
+        assert rep.total_hazards == 2u64
+    }
+}
