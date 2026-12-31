@@ -537,6 +537,188 @@ priv fn web_line_is_status_or_null_check(low: str) -> bool {
     ])
 }
 
+/// True when `word` appears in `s` as a standalone ASCII identifier (neither preceded nor followed by `[A-Za-z0-9_]`).
+priv fn web_has_ident_word(s: str, word: str) -> bool {
+    let wlen = word.len()
+    let slen = s.len()
+    if wlen == 0u64 || wlen > slen {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + wlen <= slen {
+        let .Some(rel) = find_substr(s[pos..slen], word) else {
+            return false
+        }
+        let at = pos + rel
+        let after = at + wlen
+        let left_ok = at == 0u64 || !is_ident_byte(s.byte(at - 1u64))
+        let right_ok = after >= slen || !is_ident_byte(s.byte(after))
+        if left_ok && right_ok {
+            return true
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn web_has_any_ident_word(s: str, words: [str]) -> bool {
+    for w in words {
+        if web_has_ident_word(s, w) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `prefix` (e.g. `"props."`, `"this."`) appears on a strict left ASCII identifier boundary.
+priv fn web_has_ident_dot_prefix(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    let slen = s.len()
+    if plen == 0u64 || plen > slen {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + plen <= slen {
+        let .Some(rel) = find_substr(s[pos..slen], prefix) else {
+            return false
+        }
+        let at = pos + rel
+        if at == 0u64 || !is_ident_byte(s.byte(at - 1u64)) {
+            return true
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+/// True when `<word> = false` / `<word>=false` appears with strict ASCII identifier boundaries.
+priv fn web_has_ident_assign_false(s: str, word: str) -> bool {
+    let wlen = word.len()
+    let slen = s.len()
+    if wlen == 0u64 || wlen > slen {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + wlen <= slen {
+        let .Some(rel) = find_substr(s[pos..slen], word) else {
+            return false
+        }
+        let at = pos + rel
+        let after = at + wlen
+        let left_ok = at == 0u64 || !is_ident_byte(s.byte(at - 1u64))
+        let right_ok = after >= slen || !is_ident_byte(s.byte(after))
+        if left_ok && right_ok {
+            let k = after
+            while k < slen && (s.byte(k) == 32u8 || s.byte(k) == 9u8) { k = k + 1u64 }
+            if k < slen && web_is_single_assign_at(s, k) {
+                k = k + 1u64
+                while k < slen && (s.byte(k) == 32u8 || s.byte(k) == 9u8) { k = k + 1u64 }
+                if k + 5u64 <= slen && bytes_match_at(s, k, "false")
+                    && (k + 5u64 >= slen || !is_ident_byte(s.byte(k + 5u64)))
+                {
+                    return true
+                }
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+/// True when `word` appears on strict ASCII identifier boundaries as a boolean guard condition
+/// (e.g. `!active`, `if (active)`, `active &&`, `this.mounted`, `!isActive.value`), rejecting
+/// unrelated property accesses like `result.active` or `current.count < 1`.
+priv fn web_has_bool_flag_cond(low: str, word: str) -> bool {
+    let wlen = word.len()
+    let slen = low.len()
+    if wlen == 0u64 || wlen > slen {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + wlen <= slen {
+        let .Some(rel) = find_substr(low[pos..slen], word) else {
+            return false
+        }
+        let at = pos + rel
+        let after = at + wlen
+        let left_ok = at == 0u64 || !is_ident_byte(low.byte(at - 1u64))
+        let right_ok = after >= slen || !is_ident_byte(low.byte(after))
+        if left_ok && right_ok {
+            let end = after
+            let prop_access_other = false
+            if end < slen && low.byte(end) == 46u8 {
+                if end + 6u64 <= slen && bytes_match_at(low, end, ".value")
+                    && (end + 6u64 >= slen || !is_ident_byte(low.byte(end + 6u64)))
+                {
+                    end = end + 6u64
+                } else {
+                    prop_access_other = true
+                }
+            }
+            if !prop_access_other {
+                let p = at
+                while p > 0u64 && (low.byte(p - 1u64) == 32u8 || low.byte(p - 1u64) == 9u8) {
+                    p = p - 1u64
+                }
+                let prev_b: u8 = if p > 0u64 { low.byte(p - 1u64) } else { 0u8 }
+                let from_this_dot = prev_b == 46u8 && p >= 5u64 && bytes_match_at(low, p - 5u64, "this.")
+                    && (p == 5u64 || !is_ident_byte(low.byte(p - 6u64)))
+                let lhs_ok = prev_b != 46u8 || from_this_dot
+                if lhs_ok {
+                    if prev_b == 33u8 {
+                        return true
+                    }
+                    let q = end
+                    while q < slen && (low.byte(q) == 32u8 || low.byte(q) == 9u8) {
+                        q = q + 1u64
+                    }
+                    let next_b: u8 = if q < slen { low.byte(q) } else { 0u8 }
+                    let cond_before = prev_b == 0u8 || prev_b == 40u8 || prev_b == 38u8 || prev_b == 124u8 || from_this_dot
+                    let cond_after = next_b == 41u8 || next_b == 38u8 || next_b == 124u8 || next_b == 63u8
+                    if cond_before && cond_after {
+                        return true
+                    }
+                }
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+/// True when `word` appears on strict ASCII identifier boundaries immediately adjacent to `!=`/`==`.
+priv fn web_has_word_eq_cmp(low: str, word: str) -> bool {
+    let wlen = word.len()
+    let slen = low.len()
+    if wlen == 0u64 || wlen > slen {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + wlen <= slen {
+        let .Some(rel) = find_substr(low[pos..slen], word) else {
+            return false
+        }
+        let at = pos + rel
+        let after = at + wlen
+        let left_ok = at == 0u64 || !is_ident_byte(low.byte(at - 1u64))
+        let right_ok = after >= slen || !is_ident_byte(low.byte(after))
+        if left_ok && right_ok {
+            let q = after
+            while q < slen && (low.byte(q) == 32u8 || low.byte(q) == 9u8) { q = q + 1u64 }
+            if q + 1u64 < slen && (bytes_match_at(low, q, "!=") || bytes_match_at(low, q, "==")) {
+                return true
+            }
+            let p = at
+            while p > 0u64 && (low.byte(p - 1u64) == 32u8 || low.byte(p - 1u64) == 9u8) { p = p - 1u64 }
+            if p >= 2u64 && (bytes_match_at(low, p - 2u64, "!=") || bytes_match_at(low, p - 2u64, "==")) {
+                return true
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
 /// High-precision stale-request guard detector.
 /// Returns true iff the handler uses a real cancellation/fencing mechanism:
 /// - AbortController / AbortSignal / `.abort(` / `.aborted` / `{ signal }` / CancelToken
@@ -578,11 +760,14 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
             in_cleanup_return = true
         }
         if in_cleanup_return
-            && has_any_marker(low, [
-                "cancelled", "canceled", "ignore", "ignored", "stale", "isstale",
-                "active", "isactive", "mounted", "ismounted", "disposed", "isdisposed",
-                "aborted", "alive", "unmounted", "abort", "cancel", "++",
-            ])
+            && (low.contains("++")
+                || web_has_any_ident_word(low, [
+                    "cancelled", "canceled", "iscancelled", "iscanceled",
+                    "ignore", "ignored", "stale", "isstale",
+                    "active", "isactive", "mounted", "ismounted",
+                    "disposed", "isdisposed", "aborted", "isaborted",
+                    "alive", "unmounted", "isunmounted", "abort", "cancel",
+                ]))
         {
             return true
         }
@@ -590,8 +775,6 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
 
     // 1. AbortController / AbortSignal / CancelToken / Vue cleanup / concurrency combinators.
     if has_any_marker(full_no_str, [
-        "abortcontroller",
-        "abortsignal",
         ".abort(",
         ".aborted",
         ".signal",
@@ -601,7 +784,6 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
         ",signal",
         "signal:",
         "(signal",
-        "canceltoken",
         ".cancel(",
         "oncleanup(",
         "onwatchercleanup(",
@@ -611,6 +793,10 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
         "cleanup(() =>",
         "cleanup(()=>",
         "cleanup(function",
+    ]) || web_has_any_ident_word(full_no_str, [
+        "abortcontroller",
+        "abortsignal",
+        "canceltoken",
         "singleflight",
         "switchmap",
         "takelatest",
@@ -628,10 +814,8 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
     // Track whether a local boolean staleness flag `current` / `isCurrent` is explicitly flipped to `false`
     // (e.g. `let current = true; cleanup(() => { current = false })`) so we never confuse a fetched
     // object named `current` (`const current = await fetchItem(); if (current) ...`) with a cancel guard.
-    let has_current_flag_flip = has_any_marker(full_no_str, [
-        "current = false", "current=false",
-        "iscurrent = false", "iscurrent=false",
-    ])
+    let has_current_flag_flip = web_has_ident_assign_false(full_no_str, "current")
+        || web_has_ident_assign_false(full_no_str, "iscurrent")
 
     // 2. Post-await / `.then` boolean cancellation flag OR sequence/request-ID comparison.
     let seen_async = false
@@ -648,41 +832,50 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
         if !is_cond {
             continue
         }
-        // Boolean stale/cancelled/disposed/mounted/active/ignore flag check after await.
-        if has_any_marker(low, [
-            "cancelled", "canceled", "isstale", "stale", "disposed", "isdisposed",
+        // Boolean stale/cancelled/disposed/mounted/active/ignore flag check after await (strict word boundaries).
+        if web_has_any_ident_word(low, [
+            "cancelled", "canceled", "iscancelled", "iscanceled",
+            "isstale", "stale", "disposed", "isdisposed",
             "unmounted", "isunmounted", "aborted", "isaborted",
-            "!ignore", "if (ignore", "if(ignore", "ignored",
-            "!active", "if (active)", "if(active)", "active &&",
-            "!isactive", "if (isactive)", "if(isactive)", "isactive &&",
-            "!mounted", "if (mounted)", "if(mounted)", "mounted &&",
-            "!ismounted", "if (ismounted)", "if(ismounted)", "ismounted &&",
-            "!alive", "if (alive)", "if(alive)", "alive &&",
+            "ignored", "isignored",
         ]) {
             return true
         }
-        if has_current_flag_flip && has_any_marker(low, [
-            "!current", "if (current)", "if(current)", "if (current ", "if(current ", "current &&",
-            "!iscurrent", "if (iscurrent)", "if(iscurrent)", "if (iscurrent ", "if(iscurrent ", "iscurrent &&",
-        ]) {
+        for flag_tok in ["ignore", "active", "isactive", "mounted", "ismounted", "alive"] {
+            if web_has_bool_flag_cond(low, flag_tok) {
+                return true
+            }
+        }
+        if has_current_flag_flip
+            && (web_has_bool_flag_cond(low, "current") || web_has_bool_flag_cond(low, "iscurrent"))
+        {
             return true
         }
-        // Comparison guard (`!==`, `!=`, `===`, `==`, `<`, `>`) after await.
+        // Comparison guard (`!==`, `!=`, `===`, `==`, `<`, `>`) after await (strict ASCII identifier word boundaries).
         let has_cmp = has_any_marker(low, ["!==", "!=", "===", "==", " < ", " > "])
         if has_cmp && !web_line_is_status_or_null_check(low) {
             if has_counter_inc {
                 return true
             }
-            if has_any_marker(low, [
-                "seq", "reqid", "requestid", "fetchid", "loadid", "callid", "runid",
-                "generation", "epoch", "nonce", "latest", "current", "active", "version",
-                "revision", "turn",
+            if web_has_any_ident_word(low, [
+                "seq", "reqseq", "requestseq", "latestseq", "currentseq", "seqref", "fetchseq", "loadseq",
+                "reqid", "requestid", "fetchid", "loadid", "callid", "runid", "latestid", "currentid", "activeid",
+                "gen", "generation", "reqgen", "latestgen", "currentgen",
+                "epoch", "reqepoch", "latestepoch", "currentepoch",
+                "nonce", "reqnonce", "latestnonce", "currentnonce",
+                "latest", "latestrequest", "latestfetch", "latesttoken",
+                "current", "currentrequest", "currentfetch", "currenttoken",
+                "active", "activerequest", "activefetch", "activetoken",
+                "version", "latestversion", "currentversion", "reqversion",
+                "rev", "revision", "latestrev", "currentrev", "latestrevision", "currentrevision",
+                "turn", "latestturn", "currentturn", "myturn",
                 "reqtoken", "fetchtoken", "requesttoken",
-                "token !=", "token!=", "token ==", "token==",
-                "!= token", "!=token", "== token", "==token",
-                ".value !=", ".value!=", ".value ==", ".value==",
-                "props.", "this.",
-            ]) {
+            ])
+                || web_has_word_eq_cmp(low, "token")
+                || has_any_marker(low, [".value !=", ".value!=", ".value ==", ".value=="])
+                || web_has_ident_dot_prefix(low, "props.")
+                || web_has_ident_dot_prefix(low, "this.")
+            {
                 return true
             }
         }

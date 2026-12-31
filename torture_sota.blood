@@ -1352,8 +1352,8 @@ priv fn t33_2_dict_get_vs_http_no_timeout() -> Result<str, str>
     try {
         let dir = std.r#test.TempDir.with_prefix("bsynth-t33-http-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let clean_py = "def attach_items(repo, snapshots, region):\n    requests = repo.requests_for(snapshots, region)\n    cfg = {'mode': 'fast'}\n    http = repo.cache_map()\n    out = []\n    for sku, items in snapshots.items():\n        for item in items:\n            found = requests.get((sku, item['key'], item['rev']), [])\n            mode = cfg.get('mode', 'default')\n            cached = http.get('https://cache.local/k') or {}\n            out.append((found, mode, cached))\n    return out\n\ndef read_session_dict(session, db_session, user_id):\n    uid = session.get('user_id')\n    row = db_session.get(Account, user_id)\n    return uid, row\n\ndef safe_http_calls(url):\n    import requests, httpx\n    r1 = requests.get(url, timeout=(5, 15))\n    client = httpx.Client(timeout=10.0)\n    r2 = client.get(url)\n    return r1, r2\n"
-        let bad_py = "import requests, httpx\n\ndef unguarded_http_calls(url):\n    a = requests.get(url)\n    b = httpx.get(url)\n    session = requests.Session()\n    c = session.get(url)\n    return a, b, c\n"
+        let clean_py = "def attach_items(repo, snapshots, region):\n    requests = repo.requests_for(snapshots, region)\n    cfg = {'mode': 'fast'}\n    http = repo.cache_map()\n    out = []\n    for sku, items in snapshots.items():\n        for item in items:\n            found = requests.get((sku, item['key'], item['rev']), [])\n            mode = cfg.get('mode', 'default')\n            cached = http.get('https://cache.local/k') or {}\n            out.append((found, mode, cached))\n    return out\n\ndef read_session_dict(session, db_session, user_id):\n    uid = session.get('user_id')\n    row = db_session.get(Account, user_id)\n    return uid, row\n\nasync def safe_http_calls(url):\n    import requests, httpx, aiohttp\n    r1 = requests.get(url, timeout=(5, 15))\n    client = httpx.Client(timeout=10.0)\n    r2 = client.get(url)\n    r3 = httpx.Client(timeout=10.0).get(url)\n    r4 = await httpx.AsyncClient(timeout=5.0).post(url)\n    r5 = requests.Session().get(url, timeout=5)\n    r6 = await aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)).get(url)\n    r7 = httpx.Client(\n        headers={'X-Mode': 'safe'},\n        timeout=10.0,\n    ).get(url)\n    return r1, r2, r3, r4, r5, r6, r7\n"
+        let bad_py = "import requests, httpx, aiohttp\n\nasync def unguarded_http_calls(url):\n    a = requests.get(url)\n    b = httpx.get(url)\n    session = requests.Session()\n    c = session.get(url)\n    d = httpx.Client().get(url)\n    e = await aiohttp.ClientSession().get(url)\n    f = await httpx.AsyncClient().post(url)\n    g = requests.Session().delete(url)\n    h = httpx.Client(\n        headers={'X-Trace': '1'},\n    ).put(url)\n    return a, b, c, d, e, f, g, h\n"
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("clean_dict_lookup.py", clean_py),
             ("bad_http_calls.py", bad_py),
@@ -1373,10 +1373,10 @@ priv fn t33_2_dict_get_vs_http_no_timeout() -> Result<str, str>
                 bad_hits += 1u64
             }
         }
-        if bad_hits != 3u64 {
-            return .Err("T33-2 FAIL: expected 3 PY_HTTP_NO_TIMEOUT catches (requests/httpx/session), got ${bad_hits}:\n${format_scan_text(rep)}")
+        if bad_hits != 8u64 {
+            return .Err("T33-2 FAIL: expected 8 PY_HTTP_NO_TIMEOUT catches (direct + tracked + inline/multiline chained ctors), got ${bad_hits}:\n${format_scan_text(rep)}")
         }
-        .Ok("Dict .get(...) lookups produce 0 HTTP FPs while requests/httpx/session without timeout stay 100% caught")
+        .Ok("Dict .get(...) lookups & constructor-timeout chained calls produce 0 HTTP FPs while direct/tracked/chained calls without timeout stay 100% caught")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -1389,7 +1389,7 @@ priv fn t33_3_vue_async_staleness_guards() -> Result<str, str>
         let dir = std.r#test.TempDir.with_prefix("bsynth-t33-vue-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let clean_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch, onUnmounted } from 'vue'\nconst props = defineProps<{ itemId: string }>()\nconst summary = ref<any>(null)\nconst metrics = ref<any>(null)\nconst rows = ref<any[]>([])\nconst open = ref(false)\nlet turn = 0\n\nwatch([() => props.itemId], ([id], _, cleanup) => {\n  let current = true\n  cleanup(() => { current = false })\n  apiCache.load(id, () => fetchSummary(id)).then(ans => {\n    if (current) { summary.value = ans }\n  })\n})\n\nwatch(open, async (shown, _prev, onCleanup) => {\n  if (!shown) return\n  let current = true\n  onCleanup(() => { current = false })\n  const ans = await fetchMetrics(props.itemId)\n  if (!current) return\n  metrics.value = ans\n})\n\nasync function reloadRows() {\n  const mine = ++turn\n  const ans = await fetchRows(props.itemId)\n  if (mine !== turn) return\n  rows.value = ans\n}\n\nonUnmounted(() => { turn++ })\n</script>\n"
-        let bad_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst props = defineProps<{ itemId: string; tab: string }>()\nconst summary = ref<any>(null)\nconst rows = ref<any[]>([])\n\nwatch(() => props.itemId, async (id) => {\n  const current = await fetchSummary(id)\n  if (current) { summary.value = current }\n})\n\nwatch(() => props.tab, (tab) => {\n  apiClient.get('/api/rows/' + tab).then(res => {\n    rows.value = res\n  })\n})\n</script>\n"
+        let bad_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst props = defineProps<{ itemId: string; tab: string }>()\nconst summary = ref<any>(null)\nconst rows = ref<any[]>([])\nconst extra = ref<any[]>([])\nconst audit = ref<any[]>([])\n\nwatch(() => props.itemId, async (id) => {\n  const current = await fetchSummary(id)\n  if (current) { summary.value = current }\n})\n\nwatch(() => props.tab, (tab) => {\n  apiClient.get('/api/rows/' + tab).then(res => {\n    rows.value = res\n  })\n})\n\nwatch(() => props.itemId, async id => {\n  const result = await fetchRows(id)\n  if (result.count < 1) return\n  extra.value = result.items\n})\n\nwatch(() => props.tab, async tab => {\n  const res = await fetchRows(tab)\n  if (res.consequence < 1 || res.prevent !== true || res.reactive === false || res.concurrent > 0 || res.generic !== 'ok') return\n  audit.value = res.items\n})\n</script>\n"
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("clean_guarded_card.vue", clean_vue),
             ("bad_unguarded_card.vue", bad_vue),
@@ -1409,10 +1409,10 @@ priv fn t33_3_vue_async_staleness_guards() -> Result<str, str>
                 bad_hits += 1u64
             }
         }
-        if bad_hits < 2u64 {
-            return .Err("T33-3 FAIL: expected >= 2 unguarded Vue async catches, got ${bad_hits}:\n${format_scan_text(rep)}")
+        if bad_hits != 4u64 {
+            return .Err("T33-3 FAIL: expected 4 unguarded Vue async catches (including return/word-boundary traps), got ${bad_hits}:\n${format_scan_text(rep)}")
         }
-        .Ok("Guarded Vue watch cleanup/current/++turn patterns produce 0 FPs while unguarded watches stay 100% caught")
+        .Ok("Guarded Vue watch cleanup/current/++turn patterns produce 0 FPs while unguarded watches (including return & word-boundary traps) stay 100% caught")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -1428,7 +1428,7 @@ priv fn t33_4_upstream_for_update_and_precision_controls() -> Result<str, str>
         let clean_sql = "BEGIN;\nSELECT state FROM invoices WHERE id = $1 FOR UPDATE;\nUPDATE invoices SET state = 'paid' WHERE id = $1;\nCOMMIT;\n"
         let clean_sw = "export async function storeEntry(key: string, res: Response, epoch: number) {\n  const cache = await caches.open('media-v1')\n  await cache.put(key, res)\n  if (epoch !== currentEpoch) {\n    await cache.delete(key).catch(() => undefined)\n  }\n}\nexport async function purgeCaches(cacheStorage: CacheStorage, names: string[], reportError: any) {\n  try {\n    await Promise.all(names.map(n => cacheStorage.delete(n)))\n  } catch (err) {\n    reportError('purge', err)\n  }\n}\n"
         let clean_blood = "namespace help_doc\nconst HELP_TEXT: str = \"\"\"\n  embed  Uses os.fork() pool and os.path.realpath(python_exe)\n  c.execute('DELETE FROM scratch_items')\n\"\"\"\npub fn show() -> str { HELP_TEXT.clone() }\n"
-        let bad_py = "def unlocked_cancel(conn, order_id):\n    conn.execute(\"UPDATE orders SET state = 'cancelled' WHERE id = %s\", (order_id,))\n\ndef wrong_table_lock(conn, order_id):\n    conn.execute(\"SELECT id FROM customers WHERE id = %s FOR UPDATE\", (order_id,))\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = %s\", (order_id,))\n\ndef lock_after_update(conn, order_id):\n    conn.execute(\"UPDATE orders SET state = 'done' WHERE id = %s\", (order_id,))\n    conn.execute(\"SELECT id FROM orders WHERE id = %s FOR UPDATE\", (order_id,))\n\ndef unsafe_sqli(cursor, user_email):\n    cursor.execute(f\"SELECT id FROM accounts WHERE email = '{user_email}'\")\n"
+        let bad_py = "def unlocked_cancel(conn, order_id):\n    conn.execute(\"UPDATE orders SET state = 'cancelled' WHERE id = %s\", (order_id,))\n\ndef wrong_table_lock(conn, order_id):\n    conn.execute(\"SELECT id FROM customers WHERE id = %s FOR UPDATE\", (order_id,))\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = %s\", (order_id,))\n\ndef unlocked_select_before_other_for_update(conn):\n    conn.execute(\"SELECT id FROM orders WHERE id = 1\")\n    conn.execute(\"SELECT id FROM customers WHERE id = 1 FOR UPDATE\")\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = 1\")\n\ndef unlocked_same_line_semicolon(conn):\n    conn.execute(\"SELECT id FROM orders WHERE id = 1\"); conn.execute(\"SELECT id FROM customers WHERE id = 1 FOR UPDATE\")\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = 1\")\n\ndef unlocked_for_update_of_other_alias(conn):\n    conn.execute(\"SELECT o.id FROM orders o JOIN customers c ON o.cid = c.id WHERE o.id = 1 FOR UPDATE OF c\")\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = 1\")\n\ndef lock_after_update(conn, order_id):\n    conn.execute(\"UPDATE orders SET state = 'done' WHERE id = %s\", (order_id,))\n    conn.execute(\"SELECT id FROM orders WHERE id = %s FOR UPDATE\", (order_id,))\n\ndef unsafe_sqli(cursor, user_email):\n    cursor.execute(f\"SELECT id FROM accounts WHERE email = '{user_email}'\")\n"
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("clean_for_update.py", clean_py),
             ("clean_for_update.sql", clean_sql),
@@ -1451,10 +1451,10 @@ priv fn t33_4_upstream_for_update_and_precision_controls() -> Result<str, str>
             if f.file == "bad_unlocked_updates.py" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { bad_sql_upd += 1u64 }
             if f.file == "bad_unlocked_updates.py" && f.hazard == "PY_SQL_FSTRING_INJECT" { bad_sqli += 1u64 }
         }
-        if bad_sql_upd != 3u64 || bad_sqli != 1u64 {
-            return .Err("T33-4 FAIL: expected 3 NON_TERMINAL_SQL_UPDATE + 1 PY_SQL_FSTRING_INJECT, got upd=${bad_sql_upd} sqli=${bad_sqli}:\n${format_scan_text(rep)}")
+        if bad_sql_upd != 6u64 || bad_sqli != 1u64 {
+            return .Err("T33-4 FAIL: expected 6 NON_TERMINAL_SQL_UPDATE + 1 PY_SQL_FSTRING_INJECT, got upd=${bad_sql_upd} sqli=${bad_sqli}:\n${format_scan_text(rep)}")
         }
-        .Ok("Upstream FOR UPDATE, ON CONFLICT DO UPDATE, parameterized 2nd-arg f-strings, SW rollback & Blood multiline strings verified with 0 FPs")
+        .Ok("Upstream per-statement FOR UPDATE, ON CONFLICT DO UPDATE, parameterized 2nd-arg f-strings, SW rollback & Blood multiline strings verified with 0 FPs")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -1499,5 +1499,83 @@ test "torture_33_4_upstream_for_update_and_precision_controls" {
         let r = t33_4_upstream_for_update_and_precision_controls()
         if r is .Err(msg) { dbg(msg.clone()) }
         assert r is .Ok(_)
+    }
+}
+
+test "qa_audit_1_vue_return_does_not_match_turn_or_other_guard_substrings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa-vue-turn-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exact_repro = "<script setup>\nwatch(() => props.id, async id => {\n  const result = await fetchRows(id)\n  if (result.count < 1) return\n  rows.value = result.items\n})\n</script>\n"
+        let cancel_substring_trap = "<script setup>\nwatch(() => props.id, async (id, _prev, onCleanup) => {\n  let cancelled = false\n  onCleanup(() => { cancelled = true })\n  const res = await fetchRows(id)\n  if (res.reactive && res.returnValue !== 0) {\n    rows.value = res.items\n  }\n})\n</script>\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("repro_return.vue", exact_repro),
+            ("repro_cancel_sub.vue", cancel_substring_trap),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let saw_vue_race = false
+        let saw_cancelled_commit = false
+        for f in rep.findings {
+            if f.file == "repro_return.vue" && f.hazard == "VUE_ASYNC_RACE" { saw_vue_race = true }
+            if f.file == "repro_cancel_sub.vue" && f.hazard == "CANCELLED_STATE_COMMIT" { saw_cancelled_commit = true }
+        }
+        assert saw_vue_race
+        assert saw_cancelled_commit
+    }
+}
+
+test "qa_audit_2_sql_for_update_strict_per_statement_binding" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa-sql-for-upd-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exact_repro = "def wrong(conn):\n    conn.execute(\"SELECT id FROM orders WHERE id = 1\")\n    conn.execute(\"SELECT id FROM customers WHERE id = 1 FOR UPDATE\")\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = 1\")\n\ndef wrong_single_string_multi_stmt(conn):\n    conn.execute(\"SELECT id FROM orders WHERE id = 1; SELECT id FROM customers WHERE id = 1 FOR UPDATE\")\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = 1\")\n\ndef wrong_after_commit(conn):\n    conn.execute(\"SELECT id FROM orders WHERE id = 1 FOR UPDATE\")\n    conn.commit()\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = 1\")\n\ndef wrong_subquery_table(conn):\n    conn.execute(\"SELECT id FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE id = 1) FOR UPDATE\")\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = 1\")\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("repro_for_update.py", exact_repro),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hits: u64 = 0u64
+        for f in rep.findings {
+            if f.file == "repro_for_update.py" && f.hazard == "NON_TERMINAL_SQL_UPDATE" {
+                hits += 1u64
+            }
+        }
+        assert hits == 4u64
+    }
+}
+
+test "qa_audit_3_inline_chained_http_client_calls_without_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-qa-http-chain-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exact_repro = "import requests, httpx, aiohttp\nasync def fetch(url):\n    requests.get(url)\n    httpx.Client().get(url)\n    await aiohttp.ClientSession().get(url)\n"
+        let ctor_timeout_safe = "import requests, httpx, aiohttp\nasync def fetch_safe(url):\n    requests.get(url, timeout=5)\n    httpx.Client(timeout=10).get(url)\n    await httpx.AsyncClient(timeout=10).post(url)\n    requests.Session().get(url, timeout=5)\n    await aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)).get(url)\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("repro_http_chain.py", exact_repro),
+            ("safe_http_chain.py", ctor_timeout_safe),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hits: u64 = 0u64
+        for f in rep.findings {
+            assert f.file != "safe_http_chain.py"
+            if f.file == "repro_http_chain.py" && f.hazard == "PY_HTTP_NO_TIMEOUT" {
+                hits += 1u64
+            }
+        }
+        assert hits == 3u64
     }
 }

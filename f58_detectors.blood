@@ -427,7 +427,7 @@ priv fn f58_has_cross_tab_guard(slines: Vec<SourceLine>) -> bool {
         return true
     }
     // Version / tab-token verification alongside localStorage (in real code, never inside strings).
-    if has_any_marker(code_low, [
+    if web_has_any_ident_word(code_low, [
         "tabtoken", "tab_token", "tabid", "tab_id", "sessionversion", "session_version",
         "authversion", "auth_version", "identityversion", "identity_version",
         "storageversion", "storage_version", "synctabs", "sync_tabs",
@@ -555,52 +555,47 @@ priv fn analyze_multi_tab_identity_race(
 // ============================================================================
 
 priv fn f58_js_has_cancel_cond(stripped_low: str, has_current_flag: bool, has_counter_inc: bool) -> bool {
-    if has_any_marker(stripped_low, [
-        ".aborted",
+    if web_has_any_ident_word(stripped_low, [
+        "aborted",
         "isaborted",
-        "signal?.aborted",
         "cancelled",
         "canceled",
+        "iscancelled",
+        "iscanceled",
         "isunmounted",
         "unmounted",
         "disposed",
         "isdisposed",
-        "isactive",
-        "ismounted",
-        "active",
-        "mounted",
-        "ignore",
         "ignored",
+        "isignored",
         "stale",
         "isstale",
-        "!== reqseq",
-        "!== seq",
-        "!== requestid",
-        "!== reqid",
-        "!== latestid",
-        "!== currentid",
-        "!== seqref",
-        "=== reqseq",
-        "=== seq",
-        "=== requestid",
-        "=== reqid",
-        "=== latestid",
-        "=== currentid",
-        "=== seqref",
     ]) {
         return true
     }
-    if has_current_flag && has_any_marker(stripped_low, [
-        "!current", "if (current)", "if(current)", "if (current ", "if(current ", "current &&",
-        "!iscurrent", "if (iscurrent)", "if(iscurrent)", "if (iscurrent ", "if(iscurrent ", "iscurrent &&",
-    ]) {
-        return true
+    for flag_tok in ["active", "isactive", "mounted", "ismounted", "ignore", "alive"] {
+        if web_has_bool_flag_cond(stripped_low, flag_tok) {
+            return true
+        }
     }
-    if has_counter_inc
-        && has_any_marker(stripped_low, ["!==", "!=", "===", "=="])
-        && !web_line_is_status_or_null_check(stripped_low)
+    if has_current_flag
+        && (web_has_bool_flag_cond(stripped_low, "current") || web_has_bool_flag_cond(stripped_low, "iscurrent"))
     {
         return true
+    }
+    if has_any_marker(stripped_low, ["!==", "!=", "===", "=="])
+        && !web_line_is_status_or_null_check(stripped_low)
+    {
+        if has_counter_inc {
+            return true
+        }
+        if web_has_any_ident_word(stripped_low, [
+            "seq", "reqseq", "requestseq", "latestseq", "currentseq", "seqref",
+            "reqid", "requestid", "latestid", "currentid",
+            "turn", "epoch", "rev", "revision", "gen", "generation",
+        ]) {
+            return true
+        }
     }
     false
 }
@@ -726,9 +721,8 @@ priv fn f58_check_js_cancellable_block(
             "return function",
         ])
     if !has_cancellable_ctx || !blk_low.contains("await ") { return }
-    let has_current_flag = has_any_marker(blk_low, [
-        "current = false", "current=false", "iscurrent = false", "iscurrent=false",
-    ])
+    let has_current_flag = web_has_ident_assign_false(blk_low, "current")
+        || web_has_ident_assign_false(blk_low, "iscurrent")
     let has_counter_inc = has_any_marker(blk_low, ["++", "+= 1", "+=1"])
 
     let saw_unguarded_await = false
@@ -839,11 +833,13 @@ priv fn analyze_cancelled_state_commit_js(
         file_low.push("\n")
     }
     let has_file_unmount = has_any_marker(file_low, ["onunmounted(", "onbeforeunmount(", "onscopedispose("])
-        && has_any_marker(file_low, [
-            "unmounted", "ismounted", "mounted = false", "mounted=false",
-            "cancelled", "canceled", "disposed", "abortcontroller", ".abort(",
-            "isactive = false", "isactive=false", "active = false", "active=false",
-        ])
+        && (file_low.contains(".abort(")
+            || web_has_any_ident_word(file_low, [
+                "unmounted", "ismounted", "cancelled", "canceled", "disposed", "abortcontroller",
+            ])
+            || web_has_ident_assign_false(file_low, "mounted")
+            || web_has_ident_assign_false(file_low, "isactive")
+            || web_has_ident_assign_false(file_low, "active"))
     let reported_lines = Vec.new<u64>()
     let effect_spans = Vec.new<WebSpan>()
     let n = slines.len()
@@ -926,11 +922,11 @@ priv fn analyze_cancelled_state_commit_py(
             }
             let stripped = strip_string_literals(ln.code)
             let low = to_ascii_lower(stripped).trim()
-            let has_py_cancel_cond = has_any_marker(low, [
-                ".is_set()", ".aborted", ".cancelled()", ".is_cancelled",
-                "cancelled", "canceled", "cancel_event", "stop_event",
-                "abort_event", "cancel_token",
-            ])
+            let has_py_cancel_cond = has_any_marker(low, [".is_set()", ".cancelled()"])
+                || web_has_any_ident_word(low, [
+                    "aborted", "is_cancelled", "cancelled", "canceled",
+                    "cancel_event", "stop_event", "abort_event", "cancel_token",
+                ])
             let is_py_if = low.starts_with("if ") || low.starts_with("elif ")
             if is_py_if && has_py_cancel_cond {
                 let same_line_exit = has_any_marker(low, [": return", ": break", ": raise", ": continue"])
@@ -1476,6 +1472,168 @@ priv fn f58_sql_stmt_has_for_update(norm: str) -> bool {
     norm.contains(" for update") || norm.contains(" for no key update")
 }
 
+/// Splits a single `;`-delimited normalized SQL chunk on any top-level standalone `SELECT`
+/// boundary (outside parentheses and not preceded by `UNION`/`INTERSECT`/`EXCEPT`/`AS`/`INTO`/`VIEW`),
+/// preventing concatenated adjacent SQL strings from bleeding `FOR UPDATE` onto an earlier `SELECT`.
+priv fn f58_sql_split_top_level_selects(norm: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = norm.len()
+    let depth: i64 = 0i64
+    let seen_top_select = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = norm.byte(i)
+        if b == 40u8 {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 {
+            if depth > 0i64 { depth -= 1i64 }
+            i += 1u64
+            continue
+        }
+        if depth == 0i64
+            && i + 6u64 <= n
+            && bytes_match_at(norm, i, "select")
+            && (i == 0u64 || !is_ident_byte(norm.byte(i - 1u64)))
+            && (i + 6u64 >= n || !is_ident_byte(norm.byte(i + 6u64)))
+        {
+            if seen_top_select {
+                let pfx = norm[start..i]
+                let is_set_op = sota_ends_with_sql_word(pfx, "union")
+                    || sota_ends_with_sql_word(pfx, "all")
+                    || sota_ends_with_sql_word(pfx, "intersect")
+                    || sota_ends_with_sql_word(pfx, "except")
+                    || sota_ends_with_sql_word(pfx, "as")
+                    || sota_ends_with_sql_word(pfx, "into")
+                    || sota_ends_with_sql_word(pfx, "view")
+                if !is_set_op {
+                    let seg = norm[start..i].trim()
+                    if !seg.is_empty() { out.push(seg) }
+                    start = i
+                }
+            } else {
+                seen_top_select = true
+            }
+            i += 6u64
+            continue
+        }
+        i += 1u64
+    }
+    let tail = norm[start..n].trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+priv fn f58_sql_is_clause_stop_word(w: str) -> bool {
+    w == "where" || w == "join" || w == "inner" || w == "left" || w == "right"
+        || w == "full" || w == "outer" || w == "cross" || w == "on" || w == "using"
+        || w == "group" || w == "order" || w == "limit" || w == "offset"
+        || w == "for" || w == "having" || w == "union" || w == "intersect"
+        || w == "except" || w == "set" || w == "returning" || w == "nowait"
+        || w == "skip" || w == "locked" || w == "wait" || w == "of"
+}
+
+/// Extracts `(table_name, optional_alias)` pairs from top-level `FROM`/`JOIN` clauses (paren depth 0),
+/// ignoring tables referenced only inside CTEs or subqueries.
+priv fn f58_sql_extract_top_level_from_tables_with_aliases(norm: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let n = norm.len()
+    let depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b = norm.byte(i)
+        if b == 40u8 { depth += 1i64; i += 1u64; continue }
+        if b == 41u8 { if depth > 0i64 { depth -= 1i64 }; i += 1u64; continue }
+        if depth == 0i64 {
+            let kw_len: u64 = if i + 5u64 <= n && bytes_match_at(norm, i, "from ")
+                && (i == 0u64 || !is_ident_byte(norm.byte(i - 1u64)))
+            {
+                5u64
+            } else if i + 5u64 <= n && bytes_match_at(norm, i, "join ")
+                && (i == 0u64 || !is_ident_byte(norm.byte(i - 1u64)))
+            {
+                5u64
+            } else {
+                0u64
+            }
+            if kw_len > 0u64 {
+                let rest = norm[(i + kw_len)..n].trim()
+                if rest.starts_with("only ") { rest = rest[5..rest.len()].trim() }
+                let end: u64 = 0u64
+                while end < rest.len() {
+                    let cb = rest.byte(end)
+                    if cb == 32u8 || cb == 59u8 || cb == 40u8 || cb == 41u8 || cb == 44u8 { break }
+                    end += 1u64
+                }
+                if end > 0u64 {
+                    let tbl = f58_sql_norm_table_ident(rest[0..end])
+                    if !tbl.is_empty() && tbl != "select" {
+                        let alias = ""
+                        let tail = rest[end..rest.len()].trim()
+                        if tail.starts_with("as ") { tail = tail[3..tail.len()].trim() }
+                        let aend: u64 = 0u64
+                        while aend < tail.len() && is_ident_byte(tail.byte(aend)) { aend += 1u64 }
+                        if aend > 0u64 {
+                            let cand = tail[0..aend].clone()
+                            if !f58_sql_is_clause_stop_word(cand) { alias = cand }
+                        }
+                        out.push((tbl, alias))
+                    }
+                }
+                i += kw_len
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Extracts tables strictly locked by a single `FOR UPDATE` / `FOR NO KEY UPDATE` statement.
+/// Honors `FOR UPDATE OF <table_or_alias>` when present, and only binds tables from the specific
+/// `SELECT` statement that actually carries the `FOR UPDATE` clause.
+priv fn f58_sql_extract_for_update_tables(norm: str) -> Vec<str> {
+    let locked = Vec.new<str>()
+    for seg in f58_sql_split_top_level_selects(norm) {
+        if !f58_sql_stmt_has_for_update(seg) { continue }
+        let pairs = f58_sql_extract_top_level_from_tables_with_aliases(seg)
+        let of_tail: Option<str> = if find_substr(seg, " for no key update of ") is .Some(p) {
+            .Some(seg[(p + 22u64)..seg.len()].trim())
+        } else if find_substr(seg, " for update of ") is .Some(p) {
+            .Some(seg[(p + 15u64)..seg.len()].trim())
+        } else {
+            .None
+        }
+        if of_tail is .Some(tail) {
+            let cut = tail.len()
+            for stop in [" nowait", " skip ", ";"] {
+                if find_substr(tail, stop) is .Some(sp) && sp < cut { cut = sp }
+            }
+            let targets = tail[0..cut].clone()
+            for raw_item in targets.split(",") {
+                let target = f58_sql_norm_table_ident(raw_item)
+                if target.is_empty() || f58_sql_is_clause_stop_word(target) { continue }
+                let resolved = target.clone()
+                for (tbl, alias) in pairs {
+                    if target == tbl || (!alias.is_empty() && target == alias) {
+                        resolved = tbl.clone()
+                        break
+                    }
+                }
+                if !locked.contains(resolved) { locked.push(resolved) }
+            }
+            continue
+        }
+        for (tbl, _) in pairs {
+            if !locked.contains(tbl) { locked.push(tbl.clone()) }
+        }
+    }
+    locked
+}
+
 priv fn f58_check_sql_statement_with_locks(
     rel_file: str,
     line_no: u64,
@@ -1549,7 +1707,7 @@ priv fn f58_record_raw_sql_lock_stmt(stmt: str, mut locked_tables: Vec<str>) {
         return
     }
     if f58_sql_stmt_has_for_update(norm) {
-        for tbl in f58_sql_extract_from_tables(norm) {
+        for tbl in f58_sql_extract_for_update_tables(norm) {
             if !locked_tables.contains(tbl) { locked_tables.push(tbl.clone()) }
         }
     }
@@ -1848,6 +2006,164 @@ priv fn f58_expand_sql_interpolations(sql: str, consts: Map<str, str>, lang: Sou
     cur
 }
 
+/// Splits a balanced host-language statement chunk on top-level `;` outside quotes and parentheses
+/// so same-line statements like `conn.execute("SELECT ... FROM a"); conn.execute("SELECT ... FROM b FOR UPDATE")`
+/// never bleed `FOR UPDATE` across separate calls.
+priv fn f58_split_host_stmts(chunk: str, lang: SourceLang) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = chunk.len()
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let triple_q: u8 = 0u8
+    let esc = false
+    let paren_depth: i64 = 0i64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = chunk.byte(i)
+        if triple_q != 0u8 {
+            if b == 92u8 && i + 1u64 < n { i += 2u64; continue }
+            if b == triple_q && i + 2u64 < n && chunk.byte(i + 1u64) == triple_q && chunk.byte(i + 2u64) == triple_q {
+                triple_q = 0u8
+                i += 3u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if in_bt {
+            if b == 92u8 && i + 1u64 < n { i += 2u64; continue }
+            if b == 96u8 { in_bt = false }
+            i += 1u64
+            continue
+        }
+        if esc { esc = false; i += 1u64; continue }
+        if (in_sq || in_dq) && b == 92u8 { esc = true; i += 1u64; continue }
+        if in_sq {
+            if b == 39u8 { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if b == 34u8 { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if (lang == .Python || lang == .Blood) && b == 34u8 && i + 2u64 < n && chunk.byte(i + 1u64) == 34u8 && chunk.byte(i + 2u64) == 34u8 {
+            triple_q = 34u8
+            i += 3u64
+            continue
+        }
+        if lang == .Python && b == 39u8 && i + 2u64 < n && chunk.byte(i + 1u64) == 39u8 && chunk.byte(i + 2u64) == 39u8 {
+            triple_q = 39u8
+            i += 3u64
+            continue
+        }
+        if (lang == .JsTs || lang == .Vue || lang == .Go) && b == 96u8 {
+            in_bt = true
+            i += 1u64
+            continue
+        }
+        if b == 39u8 { in_sq = true; i += 1u64; continue }
+        if b == 34u8 { in_dq = true; i += 1u64; continue }
+        if b == 40u8 { paren_depth += 1i64 }
+        else if b == 41u8 { if paren_depth > 0i64 { paren_depth -= 1i64 } }
+        else if b == 59u8 && paren_depth == 0i64 {
+            let seg = chunk[start..i].trim()
+            if !seg.is_empty() { out.push(seg) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail = chunk[start..n].trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+/// Groups `slines[start_idx..end_idx]` into individual host-language statement/call chunks and
+/// extracts tables strictly locked by each statement's own `FOR UPDATE` / `FOR NO KEY UPDATE`
+/// (never bleeding `FOR UPDATE` from one statement onto an earlier unlocked `SELECT ... FROM <table>`).
+priv fn f58_collect_locked_tables_per_stmt(
+    slines: Vec<SourceLine>,
+    start_idx: u64,
+    end_idx: u64,
+    lang: SourceLang,
+    query_helper_tables: Vec<(str, Vec<str>)>,
+    lock_fn_tables: Vec<(str, Vec<str>)>,
+    include_orm_wildcard: bool,
+) -> Vec<str> {
+    let locked = Vec.new<str>()
+    let k = start_idx
+    while k < end_idx {
+        let st = SqlCollectState {}
+        let chunk = slines[k].code.clone()
+        f58_sql_feed_line(mut st, slines[k].code, lang)
+        let j = k + 1u64
+        while j < end_idx && j < k + 40u64 {
+            let next_trim = slines[j].code.trim()
+            let cur_trim = slines[j - 1u64].code.trim()
+            let need_more = st.triple_q != 0u8
+                || st.in_bt
+                || st.paren_depth > 0i64
+                || cur_trim.ends_with("+")
+                || cur_trim.ends_with("\\")
+                || f58_line_continues_sql_expr(next_trim)
+            if !need_more { break }
+            chunk.push("\n")
+            chunk.push(slines[j].code)
+            f58_sql_feed_line(mut st, slines[j].code, lang)
+            j += 1u64
+        }
+        for stmt_chunk in f58_split_host_stmts(chunk, lang) {
+            let low = to_ascii_lower(stmt_chunk)
+            if f58_sql_is_log_or_doc_line(low) { continue }
+            // Transaction boundary releases prior row locks.
+            if low.contains(".commit(") || low.contains(".rollback(") {
+                locked.clear()
+                continue
+            }
+            if low.contains("for update") || low.contains("for no key update") {
+                let extracted = f58_extract_embedded_sql_fragments(stmt_chunk)
+                for sql_stmt in f58_mask_and_split_sql(extracted) {
+                    let norm = f58_collapse_ws(to_ascii_lower(sql_stmt))
+                    if norm.starts_with("commit") || norm.starts_with("rollback") || norm == "end" || norm.starts_with("end ") {
+                        locked.clear()
+                        continue
+                    }
+                    if f58_sql_stmt_has_for_update(norm) {
+                        for tbl in f58_sql_extract_for_update_tables(norm) {
+                            if !locked.contains(tbl) { locked.push(tbl.clone()) }
+                        }
+                    }
+                }
+                // Bind query helper tables ONLY when THIS statement chunk itself passes `FOR UPDATE`.
+                for (qh_name, qh_tbls) in query_helper_tables {
+                    if stmt_chunk.contains("${qh_name}(") {
+                        for tbl in qh_tbls {
+                            if !locked.contains(tbl) { locked.push(tbl.clone()) }
+                        }
+                    }
+                }
+            }
+            if include_orm_wildcard
+                && (low.contains(".select_for_update(") || low.contains(".with_for_update(") || low.contains("pg_advisory_xact_lock("))
+            {
+                if !locked.contains("*") { locked.push("*") }
+            }
+            for (lfn, ltbls) in lock_fn_tables {
+                if stmt_chunk.contains("${lfn}(") {
+                    for tbl in ltbls {
+                        if !locked.contains(tbl) { locked.push(tbl.clone()) }
+                    }
+                }
+            }
+        }
+        k = j
+    }
+    locked
+}
+
 priv struct ForUpdateLockIndex {
     /// Query helper functions (e.g. `_rows`) mapped to the tables they `SELECT ... FROM <table>`.
     query_helper_tables: Vec<(str, Vec<str>)>,
@@ -1902,20 +2218,9 @@ priv fn f58_build_for_update_index(slines: Vec<SourceLine>, lang: SourceLang) ->
         let has_for_upd = body_low.contains("for update") || body_low.contains("for no key update")
             || body_low.contains("select_for_update(") || body_low.contains("with_for_update(")
         if !has_for_upd { continue }
-        let extracted = f58_collapse_ws(to_ascii_lower(f58_extract_embedded_sql_fragments(body)))
-        let locked = Vec.new<str>()
-        for tbl in f58_sql_extract_from_tables(extracted) {
-            if !locked.contains(tbl) { locked.push(tbl.clone()) }
-        }
-        // Also resolve tables via same-file query helpers called with `FOR UPDATE` (e.g. `_rows(desk, "id = %(id)s FOR UPDATE", ...)`).
-        for (qh_name, qh_tbls) in qhelpers {
-            if body.contains("${qh_name}(") {
-                for tbl in qh_tbls {
-                    if !locked.contains(tbl) { locked.push(tbl.clone()) }
-                }
-            }
-        }
+        let locked = f58_collect_locked_tables_per_stmt(slines, s, e, lang, qhelpers, [], false)
         // Exclude functions that execute an `UPDATE` themselves (inline lock+update functions are not lock providers for sibling fns).
+        let extracted = f58_collapse_ws(to_ascii_lower(f58_extract_embedded_sql_fragments(body)))
         let has_own_update = for stmt in f58_mask_and_split_sql(extracted) {
             let norm = f58_collapse_ws(stmt)
             if f58_find_sql_word(norm, "update") is .Some(up) {
@@ -1949,40 +2254,21 @@ priv fn f58_collect_upstream_locked_tables(
     fn_start_idx: u64,
     update_idx: u64,
     update_end_idx: u64,
+    lang: SourceLang,
     lock_idx: ForUpdateLockIndex,
 ) -> Vec<str> {
-    let locked = Vec.new<str>()
-    if update_idx > fn_start_idx {
-        let pre_buf = ""
-        for k in fn_start_idx..update_idx {
-            pre_buf.push(slines[k].code)
-            pre_buf.push("\n")
-        }
-        let pre_low = to_ascii_lower(pre_buf)
-        if pre_low.contains("for update") || pre_low.contains("for no key update") {
-            let extracted = f58_collapse_ws(to_ascii_lower(f58_extract_embedded_sql_fragments(pre_buf)))
-            for tbl in f58_sql_extract_from_tables(extracted) {
-                if !locked.contains(tbl) { locked.push(tbl.clone()) }
-            }
-            for (qh_name, qh_tbls) in lock_idx.query_helper_tables {
-                if pre_buf.contains("${qh_name}(") {
-                    for tbl in qh_tbls {
-                        if !locked.contains(tbl) { locked.push(tbl.clone()) }
-                    }
-                }
-            }
-        }
-        if pre_low.contains(".select_for_update(") || pre_low.contains(".with_for_update(") || pre_low.contains("pg_advisory_xact_lock(") {
-            locked.push("*")
-        }
-        // Direct call to a same-file `lock_*` helper before the UPDATE inside the same function.
-        for (lfn, ltbls) in lock_idx.lock_fn_tables {
-            if pre_buf.contains("${lfn}(") {
-                for tbl in ltbls {
-                    if !locked.contains(tbl) { locked.push(tbl.clone()) }
-                }
-            }
-        }
+    let locked = if update_idx > fn_start_idx {
+        f58_collect_locked_tables_per_stmt(
+            slines,
+            fn_start_idx,
+            update_idx,
+            lang,
+            lock_idx.query_helper_tables,
+            lock_idx.lock_fn_tables,
+            true,
+        )
+    } else {
+        Vec.new<str>()
     }
     // Same-module repository pattern: a sibling `lock_*` helper locks `<table>` with `FOR UPDATE`
     // and this mutation helper receives the locked entity (`<entity>.id` / `<entity>["id"]`).
@@ -2123,11 +2409,12 @@ priv fn analyze_non_terminal_sql_update(
                 }
             }
             let locked_tables = if raw_low_has_lock {
-                f58_collect_upstream_locked_tables(slines, fn_start_idx, back_start, j, lock_index)
+                f58_collect_upstream_locked_tables(slines, fn_start_idx, back_start, j, lang, lock_index)
             } else {
                 []
             }
             for stmt in f58_mask_and_split_sql(extracted) {
+                f58_record_raw_sql_lock_stmt(stmt, mut locked_tables)
                 f58_check_sql_statement_with_locks(rel_file, ln.line_no, fn_name, ln.raw, stmt, locked_tables, mut out)
             }
         }

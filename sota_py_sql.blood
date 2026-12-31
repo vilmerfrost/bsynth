@@ -401,21 +401,127 @@ priv fn sota_collect_py_def_params(def_code: str) -> Vec<str> {
     out
 }
 
+priv struct PyHttpCallMatch {
+    recv: str,
+    verb: str,
+    call_name: str,
+    open_paren_pos: u64,
+    is_chained_ctor: bool,
+    ctor_has_timeout: bool,
+}
+
+/// Parses an inline chained HTTP client constructor receiver such as `httpx.Client(...)`,
+/// `httpx.AsyncClient(...)`, `requests.Session()`, `aiohttp.ClientSession(...)`, or
+/// `urllib3.PoolManager(...)`. Returns `.Some((ctor_name, ctor_has_timeout))`.
+priv fn sota_parse_chained_http_ctor(
+    recv_full: str,
+    raw_text: str,
+) -> Option<(str, bool)> {
+    let n = recv_full.len()
+    if n < 3u64 || recv_full.byte(n - 1u64) != 41u8 {
+        return .None
+    }
+    let depth: i64 = 0i64
+    let open_pos: Option<u64> = .None
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let b = recv_full.byte(k)
+        if b == 41u8 {
+            depth += 1i64
+        } else if b == 40u8 {
+            depth -= 1i64
+            if depth == 0i64 {
+                open_pos = .Some(k)
+                break
+            }
+        }
+    }
+    let .Some(op) = open_pos else { return .None }
+    let ctor_head = recv_full[0..op].trim().clone()
+    let head_low = to_ascii_lower(ctor_head)
+    let is_known = head_low == "requests.session"
+        || head_low == "httpx.client"
+        || head_low == "httpx.asyncclient"
+        || head_low == "aiohttp.clientsession"
+        || head_low == "urllib3.poolmanager"
+        || (head_low == "clientsession" && raw_text.contains("from aiohttp"))
+        || ((head_low == "client" || head_low == "asyncclient") && raw_text.contains("from httpx"))
+        || (head_low == "session" && raw_text.contains("from requests"))
+        || (head_low == "poolmanager" && raw_text.contains("from urllib3"))
+    if !is_known {
+        return .None
+    }
+    let ctor_args_low = to_ascii_lower(recv_full[op..n].clone())
+    let ctor_has_timeout = ctor_args_low.contains("timeout=")
+        || ctor_args_low.contains("timeout =")
+        || ctor_args_low.contains("**")
+    .Some((ctor_head, ctor_has_timeout))
+}
+
+priv fn sota_resolve_multiline_chained_ctor(
+    slines: Vec<SourceLine>,
+    line_idx: u64,
+    dot_pos: u64,
+    raw_text: str,
+) -> Option<(str, str, bool)> {
+    if line_idx == 0u64 { return .None }
+    let prefix = strip_string_literals(slines[line_idx].code)[0..dot_pos]
+    let depth: i64 = 0i64
+    for idx in 0..prefix.len() {
+        let b = prefix.byte(idx)
+        if b == 40u8 { depth += 1i64 }
+        else if b == 41u8 { depth -= 1i64 }
+    }
+    // Only trigger when current line closes an earlier line's `(`.
+    if depth >= 0i64 { return .None }
+    let min_back = if line_idx > 10u64 { line_idx - 10u64 } else { 0u64 }
+    let combined = prefix.clone()
+    let k = line_idx
+    while k > min_back && depth < 0i64 {
+        k -= 1u64
+        let prev_s = strip_string_literals(slines[k].code)
+        for idx in 0..prev_s.len() {
+            let b = prev_s.byte(idx)
+            if b == 40u8 { depth += 1i64 }
+            else if b == 41u8 { depth -= 1i64 }
+        }
+        combined = "${prev_s} ${combined}"
+    }
+    if depth < 0i64 { return .None }
+    let recv_full = extract_receiver_before(combined, combined.len())
+    if sota_parse_chained_http_ctor(recv_full, raw_text) is .Some((ctor_head, ctor_has_timeout)) {
+        return .Some((recv_full, ctor_head, ctor_has_timeout))
+    }
+    .None
+}
+
 priv fn sota_find_py_http_call(
+    slines: Vec<SourceLine>,
+    line_idx: u64,
     stripped: str,
     http_client_vars: Vec<str>,
-) -> Option<(str, str, str)> {
+    raw_text: str,
+) -> Option<PyHttpCallMatch> {
     // 1. Direct urllib urlopen calls
     for call in ["urllib.request.urlopen(", "urlopen("] {
         if find_substr(stripped, call) is .Some(pos) {
             let left_ok = pos == 0u64 || (!is_ident_byte(stripped.byte(pos - 1u64)) && stripped.byte(pos - 1u64) != 46u8)
             if left_ok {
                 let cname = call[0..(call.len() - 1u64)].clone()
-                return .Some(("urllib", "urlopen", cname))
+                return .Some(PyHttpCallMatch {
+                    recv: "urllib",
+                    verb: "urlopen",
+                    call_name: cname,
+                    open_paren_pos: pos + call.len() - 1u64,
+                    is_chained_ctor: false,
+                    ctor_has_timeout: false,
+                })
             }
         }
     }
-    // 2. `<recv>.<verb>(` calls
+    // 2. `<recv>.<verb>(` calls (including inline & multiline chained constructors like `httpx.Client().get(url)`
+    //    and `await aiohttp.ClientSession().get(url)`).
     let slen = stripped.len()
     for verb in ["get", "post", "put", "patch", "delete", "head", "options", "request"] {
         let needle = ".${verb}("
@@ -424,7 +530,28 @@ priv fn sota_find_py_http_call(
         while pos + nlen <= slen {
             let .Some(rel) = find_substr(stripped[pos..slen], needle) else { break }
             let dot_pos = pos + rel
+            let open_paren_pos = dot_pos + nlen - 1u64
             let recv_full = extract_receiver_before(stripped, dot_pos)
+            if sota_parse_chained_http_ctor(recv_full, raw_text) is .Some((ctor_head, ctor_has_timeout)) {
+                return .Some(PyHttpCallMatch {
+                    recv: recv_full,
+                    verb: verb.clone(),
+                    call_name: "${ctor_head}().${verb}",
+                    open_paren_pos,
+                    is_chained_ctor: true,
+                    ctor_has_timeout,
+                })
+            }
+            if sota_resolve_multiline_chained_ctor(slines, line_idx, dot_pos, raw_text) is .Some((mrecv, ctor_head, ctor_has_timeout)) {
+                return .Some(PyHttpCallMatch {
+                    recv: mrecv,
+                    verb: verb.clone(),
+                    call_name: "${ctor_head}().${verb}",
+                    open_paren_pos,
+                    is_chained_ctor: true,
+                    ctor_has_timeout,
+                })
+            }
             let parts = recv_full.split(".")
             let leaf = if parts.is_empty() { recv_full.clone() } else { parts[parts.len() - 1u64].clone() }
             let leaf_low = to_ascii_lower(leaf)
@@ -432,7 +559,14 @@ priv fn sota_find_py_http_call(
             let is_tracked = http_client_vars.contains(recv_full) || http_client_vars.contains(leaf)
             let is_named = sota_is_named_http_client_recv(leaf_low)
             if is_direct || is_tracked || is_named {
-                return .Some((recv_full.clone(), verb.clone(), "${recv_full}.${verb}"))
+                return .Some(PyHttpCallMatch {
+                    recv: recv_full.clone(),
+                    verb: verb.clone(),
+                    call_name: "${recv_full}.${verb}",
+                    open_paren_pos,
+                    is_chained_ctor: false,
+                    ctor_has_timeout: false,
+                })
             }
             pos = dot_pos + nlen
         }
@@ -485,8 +619,11 @@ priv fn analyze_py_http_no_timeout(
     raw_text: str,
     mut out: Vec<RawFinding>,
 ) {
-    if !raw_text.contains("requests.") && !raw_text.contains("httpx.") && !raw_text.contains("urlopen(")
-        && !raw_text.contains("aiohttp") && !raw_text.contains("http_client.")
+    if !raw_text.contains("requests.") && !raw_text.contains("from requests")
+        && !raw_text.contains("httpx.") && !raw_text.contains("from httpx")
+        && !raw_text.contains("urlopen(")
+        && !raw_text.contains("aiohttp") && !raw_text.contains("urllib3")
+        && !raw_text.contains("http_client.")
         && !raw_text.contains("api_client.") && !raw_text.contains("async_client.")
         && !raw_text.contains("session.") && !raw_text.contains("http.") && !raw_text.contains("client.")
     {
@@ -565,9 +702,14 @@ priv fn analyze_py_http_no_timeout(
             }
         }
 
-        let .Some((recv, verb, call_name)) = sota_find_py_http_call(stripped, http_client_vars) else { continue }
-        let .Some(rpos) = find_substr(ln.code, "${call_name}(") else { continue }
-        let args_raw = sota_collect_py_call_args(slines, i, rpos + call_name.len())
+        let .Some(m) = sota_find_py_http_call(slines, i, stripped, http_client_vars, raw_text) else { continue }
+        if m.ctor_has_timeout {
+            continue
+        }
+        let recv = m.recv
+        let verb = m.verb
+        let call_name = m.call_name
+        let args_raw = sota_collect_py_call_args(slines, i, m.open_paren_pos)
         let args_stripped = to_ascii_lower(strip_string_literals(args_raw))
         if args_stripped.contains("timeout=") || args_stripped.contains("timeout =") || args_stripped.contains("**") {
             continue
@@ -586,20 +728,20 @@ priv fn analyze_py_http_no_timeout(
         let recv_parts = recv.split(".")
         let recv_leaf = if recv_parts.is_empty() { recv.clone() } else { recv_parts[recv_parts.len() - 1u64].clone() }
         // Skip clients constructed with a default `timeout=` (e.g. `httpx.Client(timeout=10)`).
-        if http_client_with_timeout.contains(recv) || http_client_with_timeout.contains(recv_leaf) {
+        if !m.is_chained_ctor && (http_client_with_timeout.contains(recv) || http_client_with_timeout.contains(recv_leaf)) {
             continue
         }
         // Skip locally shadowed non-HTTP variables (e.g. `requests = load_map(); requests.get(k, [])`
         // or `http = cache_map(); http.get('https://...')`).
-        if shadowed_non_http.contains(recv) || shadowed_non_http.contains(recv_leaf) {
+        if !m.is_chained_ctor && (shadowed_non_http.contains(recv) || shadowed_non_http.contains(recv_leaf)) {
             continue
         }
         // Reject dictionary `.get(key, default)` lookups (tuple key, non-mapping default, or `.get(k) or {}` idiom).
-        if verb == "get" {
+        if !m.is_chained_ctor && verb == "get" {
             if sota_py_get_is_dict_lookup(pos_args, explicit_url) {
                 continue
             }
-            let tail_after_call = ln.code[rpos..ln.code.len()]
+            let tail_after_call = if m.open_paren_pos < ln.code.len() { ln.code[m.open_paren_pos..ln.code.len()] } else { "" }
             if has_any_marker(tail_after_call, [") or {}", ") or []", ") or \"\"", ") or ''", ") or ()"]) {
                 continue
             }
@@ -608,7 +750,7 @@ priv fn analyze_py_http_no_timeout(
         // that were NOT explicitly created from `requests.Session()`/`httpx.Client()`, require an unmistakable
         // URL/endpoint signal (never flag Flask `session.get("user_id")`, SQLAlchemy `session.get(Model, pk)`,
         // or dict caches like `http.get(url) or {}`).
-        let is_direct_lib = recv == "requests" || recv == "httpx" || recv == "urllib"
+        let is_direct_lib = m.is_chained_ctor || recv == "requests" || recv == "httpx" || recv == "urllib"
         let is_tracked = http_client_vars.contains(recv) || http_client_vars.contains(recv_leaf)
         if !is_direct_lib && !is_tracked {
             let first_arg = if pos_args.is_empty() { "" } else { pos_args[0].clone() }
