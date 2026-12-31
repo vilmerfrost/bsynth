@@ -161,8 +161,8 @@ test "stale_async_response_zero_false_positives_across_16_guarded_patterns" {
         let vue_guarded = "<template><div/></template>\n<script setup lang=\"ts\">\n"
         vue_guarded.push("import { ref, watch, onWatcherCleanup } from 'vue'\n")
         vue_guarded.push("const item = ref(null)\nconst loading = ref(false)\nlet reqSeq = 0\n")
-        vue_guarded.push("watch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  item.value = await r.json()\n})\n")
-        vue_guarded.push("watch(id, async (v) => {\n  const ac = new AbortController()\n  onWatcherCleanup(() => ac.abort())\n  const r = await client.get('/api/' + v, { signal: ac.signal })\n  item.value = r\n})\n")
+        vue_guarded.push("watch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  const body = await r.json()\n  if (ac.signal.aborted) return\n  item.value = body\n})\n")
+        vue_guarded.push("watch(id, async (v) => {\n  const ac = new AbortController()\n  onWatcherCleanup(() => ac.abort())\n  const r = await client.get('/api/' + v, { signal: ac.signal })\n  if (ac.signal.aborted) return\n  item.value = r\n})\n")
         vue_guarded.push("async function loadItems(q: string) {\n  const myId = ++reqSeq\n  const r = await api.search(q)\n  if (myId !== reqSeq) return\n  item.value = r\n}\n")
         vue_guarded.push("async function handleRefresh() {\n  loading.value = true\n  try { await api.ping() } finally { loading.value = false }\n}\n")
         vue_guarded.push("</script>\n")
@@ -173,7 +173,7 @@ test "stale_async_response_zero_false_positives_across_16_guarded_patterns" {
         ts_guarded.push("watchEffect(async (onCleanup) => {\n  let cancelled = false\n  onCleanup(() => { cancelled = true })\n  const res = await client.get('/items/' + queryId.value)\n  if (cancelled) return\n  data.value = res\n})\n")
         ts_guarded.push("watch(queryId, async (id) => {\n  const r = await fetch('/api/' + id)\n  if (queryId.value !== id) return\n  data.value = await r.json()\n})\n")
         ts_guarded.push("export async function loadWithSignal(id: string, signal?: AbortSignal) {\n  const r = await fetch('/api/' + id, { signal })\n  data.value = await r.json()\n}\n")
-        ts_guarded.push("export async function loadAbortPrev(q: string) {\n  activeController?.abort()\n  activeController = new AbortController()\n  const r = await fetch('/search?q=' + q, { signal: activeController.signal })\n  data.value = await r.json()\n}\n")
+        ts_guarded.push("export async function loadAbortPrev(q: string) {\n  activeController?.abort()\n  const ac = new AbortController()\n  activeController = ac\n  const r = await fetch('/search?q=' + q, { signal: ac.signal })\n  const body = await r.json()\n  if (ac.signal.aborted) return\n  data.value = body\n}\n")
         ts_guarded.push("export class SafeStore {\n  disposed = false\n  item: any = null\n  async loadItem(id: string) {\n    const r = await client.get('/i/' + id)\n    if (this.disposed) return\n    this.item = r\n  }\n}\n")
         ts_guarded.push("export async function loadAxios(id: string, source: any) {\n  const r = await axios.get('/i/' + id, { cancelToken: source.token })\n  data.value = r.data\n}\n")
 
@@ -298,7 +298,7 @@ test "pr_check_auto_detects_non_main_tracking_base_origin_head_master_and_dirty_
 
         // Create feature branch tracking `dev` and commit a clean file.
         assert tt_git(repo, ["checkout", "-q", "-b", "feat/panel", "--track", "dev"]) is .Ok(_)
-        std.sys.write_text(dir.join("safe_ui.ts")?, "import { ref, watch } from 'vue'\nconst d = ref(null)\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  d.value = await r.json()\n})\n")?
+        std.sys.write_text(dir.join("safe_ui.ts")?, "import { ref, watch } from 'vue'\nconst d = ref(null)\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  const body = await r.json()\n  if (ac.signal.aborted) return\n  d.value = body\n})\n")?
         assert tt_commit_all(repo, "clean feature commit") is .Ok(_)
 
         // Omitted `--base` MUST resolve to `dev` and NOT report `legacy_state.py` from `main..dev`!

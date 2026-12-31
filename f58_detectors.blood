@@ -591,7 +591,8 @@ priv fn f58_js_has_cancel_cond(stripped_low: str, has_current_flag: bool, has_co
         }
         if web_has_any_ident_word(stripped_low, [
             "seq", "reqseq", "requestseq", "latestseq", "currentseq", "seqref",
-            "reqid", "requestid", "latestid", "currentid",
+            "reqid", "requestid", "latestid", "currentid", "runid", "loadid", "fetchid", "activeid", "curid",
+            "reqtoken", "requesttoken", "latesttoken",
             "turn", "epoch", "rev", "revision", "gen", "generation",
         ]) {
             return true
@@ -685,12 +686,6 @@ priv fn f58_js_line_has_state_commit(stripped: str) -> bool {
     false
 }
 
-priv fn f58_js_await_passes_signal(stripped_low: str) -> bool {
-    has_any_marker(stripped_low, [
-        "{ signal", "{signal", ", signal", ",signal", "signal:", ".signal)", "canceltoken:",
-    ])
-}
-
 priv fn f58_check_js_cancellable_block(
     rel_file: str,
     fn_name: str,
@@ -726,7 +721,6 @@ priv fn f58_check_js_cancellable_block(
     let has_counter_inc = has_any_marker(blk_low, ["++", "+= 1", "+=1"])
 
     let saw_unguarded_await = false
-    let saw_signal_fetch = false
     let checked_after_await = false
     let cleanup_brace_depth: i64 = 0i64
     let blk_brace_depth: i64 = 0i64
@@ -777,14 +771,7 @@ priv fn f58_check_js_cancellable_block(
         }
 
         if low.contains("await ") {
-            if web_is_trivial_await(low) {
-                ()
-            } else if f58_js_await_passes_signal(low) {
-                saw_signal_fetch = true
-            } else if saw_signal_fetch && has_any_marker(low, [".json(", ".text(", ".blob(", ".arraybuffer("]) {
-                // `await r.json()` directly after an abort-signal `fetch(..., { signal })` rejects on abort.
-                ()
-            } else {
+            if !web_is_trivial_await(low) {
                 saw_unguarded_await = true
                 if !line_guarded && !in_guarded_block {
                     checked_after_await = false

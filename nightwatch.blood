@@ -473,7 +473,7 @@ priv fn run_single_attempt(
     defer std.r#test.TempDir.close_quiet(move tmp)
 
     let kind = HazardKind.parse(f.hazard) ?? .NonAtomicStateWrite
-    let (buggy_model, fixed_model, proof_seed) = kind.chaos_models()
+    let chaos_opt = kind.chaos_models_for(f.detail)
     let slug = nw_slug(f.hazard)
     let branch = "bsynth/nightwatch-${attempt_idx + 1u64}-${slug}"
 
@@ -520,38 +520,51 @@ priv fn run_single_attempt(
     // Build proof packet + brief.
     let proof = match f.proof {
         .Some(p) => p,
-        .None => {
-            let rep = replay(buggy_model, proof_seed, 40u64)
-            let steps = Vec.new<BriefStep>()
-            let orig: u64 = 0u64
-            let sh_len: u64 = 0u64
-            let inv = f.hazard.clone()
-            if rep.shrunk is .Some(sh) {
-                orig = sh.original_steps
-                sh_len = sh.shrunk_ops.len()
-                if sh.exec.violation is .Some(v) {
-                    inv = v.kind.code()
+        .None => match chaos_opt {
+            .Some((buggy_model, _, proof_seed)) => {
+                let rep = replay(buggy_model, proof_seed, 40u64)
+                let steps = Vec.new<BriefStep>()
+                let orig: u64 = 0u64
+                let sh_len: u64 = 0u64
+                let inv = f.hazard.clone()
+                if rep.shrunk is .Some(sh) {
+                    orig = sh.original_steps
+                    sh_len = sh.shrunk_ops.len()
+                    if sh.exec.violation is .Some(v) {
+                        inv = v.kind.code()
+                    }
+                    for st in sh.exec.trace {
+                        steps.push(BriefStep {
+                            step: st.step,
+                            clock_ms: st.clock_ms,
+                            op: st.op.clone(),
+                            note: st.note.clone(),
+                        })
+                    }
                 }
-                for st in sh.exec.trace {
-                    steps.push(BriefStep {
-                        step: st.step,
-                        clock_ms: st.clock_ms,
-                        op: st.op.clone(),
-                        note: st.note.clone(),
-                    })
+                HazardProof {
+                    model: buggy_model.name(),
+                    invariant: inv,
+                    seed: hex_u64(proof_seed),
+                    original_steps: orig,
+                    shrunk_steps: sh_len,
+                    replay_command: "bsynth replay --model ${buggy_model.name()} --seed ${hex_u64(proof_seed)}",
+                    recommended_worker: "gpt-6.3-astra (high)",
+                    fix_recommendation: kind.fix_recommendation(f.file, f.line, f.function),
+                    trace: steps,
                 }
-            }
-            HazardProof {
-                model: buggy_model.name(),
-                invariant: inv,
-                seed: hex_u64(proof_seed),
-                original_steps: orig,
-                shrunk_steps: sh_len,
-                replay_command: "bsynth replay --model ${buggy_model.name()} --seed ${hex_u64(proof_seed)}",
+            },
+            .None => HazardProof {
+                model: "none",
+                invariant: f.hazard.clone(),
+                seed: "",
+                original_steps: 0u64,
+                shrunk_steps: 0u64,
+                replay_command: "",
                 recommended_worker: "gpt-6.3-astra (high)",
                 fix_recommendation: kind.fix_recommendation(f.file, f.line, f.function),
-                trace: steps,
-            }
+                trace: [],
+            },
         },
     }
 
@@ -607,18 +620,23 @@ priv fn run_single_attempt(
         max_findings: 50u64,
         include_tests: false,
     }, [f.file.clone()])?
-    let before_replay = replay(buggy_model, proof_seed, 40u64)
-    let (before_inv, before_shrunk) = match before_replay.shrunk {
-        .Some(sh) => {
-            let ic = match sh.exec.violation {
-                .Some(v) => v.kind.code(),
-                .None => proof.invariant.clone(),
+    let (before_inv, before_shrunk, before_seed_str, before_reproduced) = match chaos_opt {
+        .Some((buggy_model, _, proof_seed)) => {
+            let before_replay = replay(buggy_model, proof_seed, 40u64)
+            let (bi, bs) = match before_replay.shrunk {
+                .Some(sh) => {
+                    let ic = match sh.exec.violation {
+                        .Some(v) => v.kind.code(),
+                        .None => proof.invariant.clone(),
+                    }
+                    (ic, sh.shrunk_ops.len())
+                },
+                .None => (proof.invariant.clone(), 0u64),
             }
-            (ic, sh.shrunk_ops.len())
+            (bi, bs, hex_u64(proof_seed), before_scan.total_hazards > 0u64 && before_replay.reproduced && bs >= 1u64 && bs <= 4u64)
         },
-        .None => (proof.invariant.clone(), 0u64),
+        .None => (proof.invariant.clone(), 0u64, "", before_scan.total_hazards > 0u64),
     }
-    let before_reproduced = before_scan.total_hazards > 0u64 && before_replay.reproduced && before_shrunk >= 1u64 && before_shrunk <= 4u64
 
     // Keep the rejection defaults until each gate supplies its evidence.
     let attempt = NightwatchAttempt {
@@ -635,7 +653,7 @@ priv fn run_single_attempt(
         before_reproduced,
         before_invariant: before_inv,
         before_shrunk_steps: before_shrunk,
-        before_seed: hex_u64(proof_seed),
+        before_seed: before_seed_str,
         before_replay_command: proof.replay_command.clone(),
         fixer_invoked: false,
         fixer_exit_code: 0i64,
@@ -754,42 +772,51 @@ priv fn run_single_attempt(
         }
     }
 
-    // Derive a fresh chaos seed bound to the proof seed + post-fix diff content.
-    let fresh_seed = mix_seed(proof_seed ^ fnv1a_64(diff_text), attempt_idx + 1u64)
-
-    // Run fresh chaos verification: hardened model only when BOTH scan & safety contract pass;
-    // otherwise verify against the unhardened model to expose remaining chaos failure!
-    let (verify_model, verify_runs, verify_ff) = if after_scan_clean && contract_ok {
-        (fixed_model, cfg.chaos_runs, false)
-    } else {
-        let probe_runs = if cfg.chaos_runs < 2000u64 { cfg.chaos_runs } else { 2000u64 }
-        (buggy_model, probe_runs, true)
+    // Run fresh chaos verification when the rule has a matching chaos model; pure static rules
+    // rely on post-fix scan + safety contract + gate-cmd without fabricating an unrelated model.
+    let verify_model_name = "none"
+    let fresh_seed_hex = ""
+    let chaos_runs_exec: u64 = 0u64
+    let chaos_violations: u64 = 0u64
+    let chaos_elapsed_ms: f64 = 0.0
+    if chaos_opt is .Some((buggy_model, fixed_model, proof_seed)) {
+        let fresh_seed = mix_seed(proof_seed ^ fnv1a_64(diff_text), attempt_idx + 1u64)
+        let (verify_model, verify_runs, verify_ff) = if after_scan_clean && contract_ok {
+            (fixed_model, cfg.chaos_runs, false)
+        } else {
+            let probe_runs = if cfg.chaos_runs < 2000u64 { cfg.chaos_runs } else { 2000u64 }
+            (buggy_model, probe_runs, true)
+        }
+        let chaos_rep = hunt(HuntConfig {
+            model: verify_model,
+            runs: verify_runs,
+            max_steps: 40u64,
+            base_seed: fresh_seed,
+            fail_fast: verify_ff,
+        })
+        verify_model_name = verify_model.name()
+        fresh_seed_hex = hex_u64(fresh_seed)
+        chaos_runs_exec = chaos_rep.runs_executed
+        chaos_violations = chaos_rep.violations_found
+        chaos_elapsed_ms = chaos_rep.elapsed_ns.to_f64() / 1000000.0
     }
-    let chaos_rep = hunt(HuntConfig {
-        model: verify_model,
-        runs: verify_runs,
-        max_steps: 40u64,
-        base_seed: fresh_seed,
-        fail_fast: verify_ff,
-    })
-    let chaos_elapsed_ms = chaos_rep.elapsed_ns.to_f64() / 1000000.0
     attempt.after_scan_clean = after_scan_clean
     attempt.after_remaining_hazards = after_scan.total_hazards
     attempt.after_contract_ok = contract_ok
-    attempt.after_chaos_model = verify_model.name()
-    attempt.after_chaos_seed = hex_u64(fresh_seed)
-    attempt.after_chaos_runs = chaos_rep.runs_executed
-    attempt.after_chaos_violations = chaos_rep.violations_found
+    attempt.after_chaos_model = verify_model_name.clone()
+    attempt.after_chaos_seed = fresh_seed_hex.clone()
+    attempt.after_chaos_runs = chaos_runs_exec
+    attempt.after_chaos_violations = chaos_violations
     attempt.after_chaos_elapsed_ms = chaos_elapsed_ms
 
-    if !after_scan_clean || !contract_ok || chaos_rep.violations_found > 0u64 {
+    if !after_scan_clean || !contract_ok || chaos_violations > 0u64 {
         attempt.reason = if !after_scan_clean {
             let first = after_scan.findings[0]
             "post-fix scan still detected ${after_scan.total_hazards} hazard(s): ${first.hazard} at ${first.file}:${first.line} (${first.function})"
         } else if !contract_ok {
             contract_msg
         } else {
-            "post-fix chaos verification failed with ${chaos_rep.violations_found} violation(s) on ${verify_model.name()}"
+            "post-fix chaos verification failed with ${chaos_violations} violation(s) on ${verify_model_name}"
         }
         return attempt
     }
@@ -809,9 +836,9 @@ priv fn run_single_attempt(
     // All 3 anti-BS proof gates PASSED! Generate Draft PR body + patch into --out-dir.
     let draft_pr_body = build_draft_pr_body(
         packet,
-        verify_model.name(),
-        hex_u64(fresh_seed),
-        chaos_rep.runs_executed,
+        verify_model_name,
+        fresh_seed_hex,
+        chaos_runs_exec,
         chaos_elapsed_ms,
         attempt.gate_ran,
         diff_text,
@@ -824,7 +851,7 @@ priv fn run_single_attempt(
         std.sys.write_text(attempt.patch_path, diff_text)?
     }
     attempt.status = "VERIFIED_PR_READY"
-    attempt.reason = "3-part anti-BS proof gate passed: ${chaos_rep.runs_executed}/${cfg.chaos_runs} chaos timelines clean"
+    attempt.reason = "3-part anti-BS proof gate passed: ${chaos_runs_exec}/${cfg.chaos_runs} chaos timelines clean"
     attempt.draft_pr_body = draft_pr_body
     attempt
 }

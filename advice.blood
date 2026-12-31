@@ -351,7 +351,7 @@ fn suggest_fix(f: RawFinding) -> str {
         },
         .VueAsyncRace => {
             if f.function == "watch" || f.function == "watchEffect" {
-                return "const c = new AbortController(); onCleanup(() => c.abort()); const r = await fetch(url, { signal: c.signal })"
+                return "const c = new AbortController(); onCleanup(() => c.abort()); const r = await fetch(url, { signal: c.signal }); const d = await r.json(); if (c.signal.aborted) return; state.value = d"
             }
             "if (isSubmitting.value) return; isSubmitting.value = true; try { await save() } finally { isSubmitting.value = false }"
         },
@@ -360,7 +360,7 @@ fn suggest_fix(f: RawFinding) -> str {
                 return "let cancelled = false; /* after await: */ if (!cancelled) setState(res); return () => { cancelled = true }"
             }
             if f.function == "watch" || f.function == "watchEffect" {
-                return "const c = new AbortController(); onCleanup(() => c.abort()); const r = await fetch(url, { signal: c.signal })"
+                return "const c = new AbortController(); onCleanup(() => c.abort()); const r = await fetch(url, { signal: c.signal }); const d = await r.json(); if (c.signal.aborted) return; state.value = d"
             }
             "const id = ++requestSeq; const res = await fetchData(); if (id !== requestSeq) return; state.value = res"
         },

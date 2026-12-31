@@ -347,7 +347,7 @@ priv fn torture_2_polyglot_hazard_matrix() -> Result<str, str>
 
     // 7. Vue SFC (.vue: buggy vs hardened)
     let vue_buggy = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst data = ref(null)\nwatch(id, async (v) => {\n  const r = await fetch('/api/' + v)\n  data.value = await r.json()\n})\n</script>\n"
-    let vue_clean = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst data = ref(null)\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  data.value = await r.json()\n})\n</script>\n"
+    let vue_clean = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst data = ref(null)\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/api/' + v, { signal: ac.signal })\n  const body = await r.json()\n  if (ac.signal.aborted) return\n  data.value = body\n})\n</script>\n"
 
     // 8. Azure Bicep (.bicep: buggy vs hardened)
     let bicep_buggy = "resource dep 'Microsoft.Resources/deployments@2022-09-01' = {\n  name: 'wipe'\n  properties: { mode: 'Complete' }\n}\nresource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: 'kv'\n  location: 'eastus'\n  properties: { enableSoftDelete: false }\n}\n"
@@ -1611,7 +1611,7 @@ priv fn torture_15_web_stale_async_response() -> Result<str, str>
         std.sys.write_text(dir.join("buggyStore.js")?, "export class Store {\n  items = []\n  async loadItems(q) {\n    const r = await client.get('/items?q=' + q)\n    this.items = r.data\n  }\n}\n")?
 
         // Guarded files across all 5 extensions: AbortController, onCleanup, onWatcherCleanup, ++seq, cancelled/ignore/disposed flags, mount-only [], fs.watch -> 0 FPs!
-        std.sys.write_text(dir.join("SafeView.vue")?, "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch, onWatcherCleanup } from 'vue'\nconst d = ref(null)\nlet seq = 0\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/i/' + v, { signal: ac.signal })\n  d.value = await r.json()\n})\nwatch(id, async (v) => {\n  const ac = new AbortController()\n  onWatcherCleanup(() => ac.abort())\n  d.value = await client.get('/i/' + v, { signal: ac.signal })\n})\nasync function loadSafe(v: string) {\n  const my = ++seq\n  const r = await client.get('/i/' + v)\n  if (my !== seq) return\n  d.value = r\n}\n</script>\n")?
+        std.sys.write_text(dir.join("SafeView.vue")?, "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch, onWatcherCleanup } from 'vue'\nconst d = ref(null)\nlet seq = 0\nwatch(id, async (v, _o, onCleanup) => {\n  const ac = new AbortController()\n  onCleanup(() => ac.abort())\n  const r = await fetch('/i/' + v, { signal: ac.signal })\n  const body = await r.json()\n  if (ac.signal.aborted) return\n  d.value = body\n})\nwatch(id, async (v) => {\n  const ac = new AbortController()\n  onWatcherCleanup(() => ac.abort())\n  const r = await client.get('/i/' + v, { signal: ac.signal })\n  if (ac.signal.aborted) return\n  d.value = r\n})\nasync function loadSafe(v: string) {\n  const my = ++seq\n  const r = await client.get('/i/' + v)\n  if (my !== seq) return\n  d.value = r\n}\n</script>\n")?
         std.sys.write_text(dir.join("safeComposable.ts")?, "import { ref, watch } from 'vue'\nconst d = ref(null)\nconst cur = ref('')\nwatch(cur, async (id) => {\n  const r = await fetch('/i/' + id)\n  if (cur.value !== id) return\n  d.value = await r.json()\n})\nexport async function loadWithSig(id: string, signal?: AbortSignal) {\n  const r = await fetch('/i/' + id, { signal })\n  d.value = await r.json()\n}\n")?
         std.sys.write_text(dir.join("SafeProfile.tsx")?, "import { useEffect, useState } from 'react'\nexport function SafeProfile({ id }: { id: string }) {\n  const [u, setU] = useState(null)\n  useEffect(() => {\n    let cancelled = false\n    async function run() {\n      const r = await fetch('/u/' + id)\n      if (!cancelled) setU(await r.json())\n    }\n    run()\n    return () => { cancelled = true }\n  }, [id])\n  return null\n}\n")?
         std.sys.write_text(dir.join("SafeList.jsx")?, "import { useEffect, useState } from 'react'\nexport function SafeList({ tab }) {\n  const [list, setList] = useState([])\n  useEffect(() => {\n    const ac = new AbortController()\n    fetch('/tabs/' + tab, { signal: ac.signal }).then(r => r.json()).then(setList)\n    return () => ac.abort()\n  }, [tab])\n  return null\n}\n")?
@@ -1895,6 +1895,11 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let t = std.time.Timer.start()
         let r = torture_33_stress2_precision_and_pr_base()
         tt_record(mut suites, 33u64, "torture_33_stress2_precision_and_pr_base", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
+    if tt_should_run(cfg.only, "torture_34_stress2_recall_proofs_and_cli_hygiene") {
+        let t = std.time.Timer.start()
+        let r = torture_34_stress2_recall_proofs_and_cli_hygiene()
+        tt_record(mut suites, 34u64, "torture_34_stress2_recall_proofs_and_cli_hygiene", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
 
     let passed: u64 = 0u64

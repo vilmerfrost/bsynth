@@ -62,18 +62,20 @@ priv fn build_sarif_result_message(f: ScanFinding) -> str {
         .Some(p) => .Some(p.clone()),
         .None => {
             if HazardKind.parse(f.hazard) is .Some(kind) {
-                let tpl = prove_hazard_template(kind)
-                .Some(HazardProof {
-                    model: tpl.model.clone(),
-                    invariant: tpl.invariant.clone(),
-                    seed: tpl.seed.clone(),
-                    original_steps: tpl.original_steps,
-                    shrunk_steps: tpl.shrunk_steps,
-                    replay_command: tpl.replay_command.clone(),
-                    recommended_worker: tpl.recommended_worker.clone(),
-                    fix_recommendation: kind.fix_recommendation(f.file, f.line, f.function),
-                    trace: tpl.trace.clone(),
-                })
+                match prove_hazard_template_for(kind, f.detail) {
+                    .Some(tpl) => .Some(HazardProof {
+                        model: tpl.model.clone(),
+                        invariant: tpl.invariant.clone(),
+                        seed: tpl.seed.clone(),
+                        original_steps: tpl.original_steps,
+                        shrunk_steps: tpl.shrunk_steps,
+                        replay_command: tpl.replay_command.clone(),
+                        recommended_worker: tpl.recommended_worker.clone(),
+                        fix_recommendation: kind.fix_recommendation(f.file, f.line, f.function),
+                        trace: tpl.trace.clone(),
+                    }),
+                    .None => .None,
+                }
             } else {
                 .None
             }

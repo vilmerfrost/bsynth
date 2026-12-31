@@ -163,21 +163,81 @@ pub fn HazardKind.parse(code: str) -> Option<HazardKind> {
     .None
 }
 
-/// Canonical `(buggy_model, fixed_model, deterministic_proof_seed)` pair for each hazard class.
-pub fn HazardKind.chaos_models(h: HazardKind) -> (ModelId, ModelId, u64) {
+/// Canonical `(buggy_model, fixed_model, deterministic_proof_seed)` pair for a finding when
+/// a built-in chaos replay model genuinely demonstrates that exact hazard class; `.None` for
+/// pure static/structural rules so `--prove` never attaches an unrelated invariant.
+pub fn HazardKind.chaos_models_for(h: HazardKind, detail: str) -> Option<(ModelId, ModelId, u64)> {
     match h {
-        .NonAtomicStateWrite | .BloodNonAtomicStateWrite => (.LockLeaseBuggy, .LockLeaseFixed, 0x51a7000000000001u64),
-        .UnlockedRmw | .BloodStaleIndexAfterDrop | .PyCacheWatermarkRace => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64),
-        .RenameWithoutFsync | .BloodLoopFsync => (.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64),
-        .LeaseWithoutFencing | .LockOrderInversion => (.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64),
-        .ToctouCheckThenAct | .LockFileRace | .FlakyTimerTest | .VacuousAssertion | .BloodSymlinkExecEscape | .PySilentExcept | .PyHttpNoTimeout | .VueUnsafeVhtml | .TaintCmdEvalInjection | .TaintPathTraversal | .ResourceLeakUnreleased => (.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64),
-        .SqliteUnsafeTx | .NonTerminalSqlUpdate | .PySqlFstringInject | .SqlMissingWhere => (.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64),
-        .WorkflowConcurrencyRace => (.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x51a7000000000001u64),
-        .VueAsyncRace | .VueUnboundListener => (.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64),
-        .BicepStateHazard => (.BicepDeployBuggy, .BicepDeployFixed, 0x51a7000000000001u64),
-        .StaleAsyncResponse | .MultiTabIdentityRace | .CancelledStateCommit | .SwCacheLeak | .TsUnhandledPromise => (.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64),
-        .BloodPgidCleanup | .BloodPipeDeadlock | .PyUnguardedBgTask => (.QueueWorkerBuggy, .QueueWorkerFixed, 0x51a7000000000001u64),
+        .NonAtomicStateWrite | .BloodNonAtomicStateWrite =>
+            .Some((.LockLeaseBuggy, .LockLeaseFixed, 0x51a7000000000001u64)),
+        .LeaseWithoutFencing =>
+            .Some((.LockLeaseBuggy, .LockLeaseFixed, 0x3f80a3e1d904ee28u64)),
+        .UnlockedRmw =>
+            .Some((.LaneHandoffBuggy, .LaneHandoffFixed, 0xa3a4f09fe5d353f2u64)),
+        .RenameWithoutFsync =>
+            .Some((.LaneHandoffBuggy, .LaneHandoffFixed, 0xd8bc7dec0c2ae72eu64)),
+        .ToctouCheckThenAct | .LockFileRace =>
+            .Some((.ToctouRaceBuggy, .ToctouRaceFixed, 0x51a7000000000001u64)),
+        .SqliteUnsafeTx => {
+            if detail.contains("synchronous=OFF") {
+                .Some((.SqliteWalBuggy, .SqliteWalFixed, 0x7ec32a8c4b86278eu64))
+            } else {
+                .Some((.SqliteWalBuggy, .SqliteWalFixed, 0x51a7000000000001u64))
+            }
+        },
+        .WorkflowConcurrencyRace => {
+            if detail.contains("cancel-in-progress") {
+                .Some((.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x51a7000000000001u64))
+            } else {
+                .Some((.WorkflowDeployBuggy, .WorkflowDeployFixed, 0x164e8f7eeef64fa5u64))
+            }
+        },
+        .VueAsyncRace => {
+            if detail.contains("double-submit") {
+                .Some((.VueAsyncBuggy, .VueAsyncFixed, 0x51a7000000000001u64))
+            } else {
+                .Some((.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64))
+            }
+        },
+        .StaleAsyncResponse | .CancelledStateCommit =>
+            .Some((.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64)),
+        .BicepStateHazard => {
+            if detail.contains("Complete") {
+                .Some((.BicepDeployBuggy, .BicepDeployFixed, 0x164e8f7eeef64fa5u64))
+            } else if detail.contains("deploymentScripts") {
+                .Some((.BicepDeployBuggy, .BicepDeployFixed, 0x51a7000000000001u64))
+            } else {
+                .Some((.BicepDeployBuggy, .BicepDeployFixed, 0xf99b31a17e5d5e8bu64))
+            }
+        },
+        .MultiTabIdentityRace
+        | .NonTerminalSqlUpdate
+        | .FlakyTimerTest
+        | .VacuousAssertion
+        | .BloodPgidCleanup
+        | .BloodPipeDeadlock
+        | .BloodSymlinkExecEscape
+        | .BloodLoopFsync
+        | .BloodStaleIndexAfterDrop
+        | .SwCacheLeak
+        | .VueUnboundListener
+        | .VueUnsafeVhtml
+        | .TsUnhandledPromise
+        | .PyCacheWatermarkRace
+        | .PySilentExcept
+        | .PyHttpNoTimeout
+        | .PySqlFstringInject
+        | .PyUnguardedBgTask
+        | .SqlMissingWhere
+        | .TaintCmdEvalInjection
+        | .TaintPathTraversal
+        | .ResourceLeakUnreleased
+        | .LockOrderInversion => .None,
     }
+}
+
+pub fn HazardKind.chaos_models(h: HazardKind) -> Option<(ModelId, ModelId, u64)> {
+    h.chaos_models_for("")
 }
 
 pub fn HazardKind.severity(h: HazardKind) -> str {
@@ -2179,6 +2239,7 @@ priv fn is_any_write_line(code: str, lang: SourceLang) -> bool {
     if is_direct_write_line(code, lang) {
         return true
     }
+    if lang == .Python && is_single_arg_dot_replace(code) { return true }
     if (lang == .JsTs || lang == .Vue) && is_js_node_fs_rename(code) { return true }
     let lower = to_ascii_lower(code)
     has_any_marker(lower, [
@@ -2190,7 +2251,14 @@ priv fn is_any_write_line(code: str, lang: SourceLang) -> bool {
         "atomic_write(",
         "write_atomic(",
         "save_atomic(",
+        "atomic_save(",
         "write_durable(",
+        "write_text_atomic(",
+        "write_json_atomic(",
+        "replace_atomic(",
+        "atomicwrite(",
+        "writeatomic(",
+        "saveatomic(",
         "std.sys.write_text(",
         "fs.write(",
         "fs.write_atomic(",
@@ -2400,8 +2468,14 @@ priv fn fn_has_lock_guard(body_lower: str) -> bool {
         "asyncio.lock",
         "advisory_lock",
         "with lock",
+        "with self.lock",
         "with self._lock",
         "with _lock",
+        "with file_lock",
+        "with state_lock",
+        "with rwlock",
+        "with mu:",
+        "with mutex:",
         "mu.lock(",
         "mutex.lock(",
     ])
@@ -3613,7 +3687,15 @@ priv fn analyze_fn_block(
             } else {
                 ""
             }
-            if !matched_target.is_empty() && !is_test_fixture_helper_context(fn_lower, body_lower, low) {
+            let is_atomic_staging_rmw = is_file_rename_line(code, lang)
+                && !is_temp_target(to_ascii_lower(matched_target))
+                && !body_lower.contains("tmp_path /")
+                && !body_lower.contains("tmp_path/")
+                && !has_any_marker(fn_lower, [
+                    "fixture", "selftest", "self_test", "test_helper",
+                    "make_test_", "setup_test", "mock_", "fake_", "stub_", "_canary", "canary_",
+                ])
+            if !matched_target.is_empty() && (is_atomic_staging_rmw || !is_test_fixture_helper_context(fn_lower, body_lower, low)) {
                 out.push(RawFinding {
                     kind: .UnlockedRmw,
                     severity: state_write_severity(rel_file, fn_lower, low),
@@ -5876,9 +5958,7 @@ priv fn analyze_source_file(
 // Auto-Chaos Prover (--prove): Targeted <=4-Step CrashFs + DetClock Proofs
 // ============================================================================
 
-pub fn prove_hazard_template(kind: HazardKind) -> HazardProof {
-    let (model, _, seed) = kind.chaos_models()
-
+priv fn prove_model_template(kind: HazardKind, model: ModelId, seed: u64) -> HazardProof {
     let rep = replay(model, seed, 40u64)
     let seed_hex = hex_u64(seed)
     let mname = model.name()
@@ -5923,6 +6003,15 @@ pub fn prove_hazard_template(kind: HazardKind) -> HazardProof {
             trace: [],
         },
     }
+}
+
+pub fn prove_hazard_template_for(kind: HazardKind, detail: str) -> Option<HazardProof> {
+    let .Some((model, _, seed)) = kind.chaos_models_for(detail) else { return .None }
+    .Some(prove_model_template(kind, model, seed))
+}
+
+pub fn prove_hazard_template(kind: HazardKind) -> Option<HazardProof> {
+    prove_hazard_template_for(kind, "")
 }
 
 priv fn instantiate_hazard_proof(tpl: HazardProof, f: RawFinding) -> HazardProof {
@@ -6036,16 +6125,21 @@ priv fn finalize_scan_report(
     for idx in 0..cap {
         let rf = raw_findings[idx]
         let proof_opt: Option<HazardProof> = if prove {
-            let code = rf.kind.code()
-            let tpl = match proof_cache.lookup(code) {
-                .Some(p) => p,
-                .None => {
-                    let p = prove_hazard_template(rf.kind)
-                    proof_cache.insert(code, p.clone())
-                    p
+            match rf.kind.chaos_models_for(rf.detail) {
+                .Some((model, _, seed)) => {
+                    let cache_key = "${model.name()}|${hex_u64(seed)}"
+                    let tpl = match proof_cache.lookup(cache_key) {
+                        .Some(p) => p,
+                        .None => {
+                            let p = prove_model_template(rf.kind, model, seed)
+                            proof_cache.insert(cache_key, p.clone())
+                            p
+                        },
+                    }
+                    .Some(instantiate_hazard_proof(tpl, rf))
                 },
+                .None => .None,
             }
-            .Some(instantiate_hazard_proof(tpl, rf))
         } else {
             .None
         }
@@ -6759,6 +6853,10 @@ priv fn jsts_might_have_fs_hazard(text: str) -> bool {
         || text.contains("existsSync(")
         || text.contains("unlink")
         || text.contains("fs.remove(")
+        || text.contains("atomicWrite(")
+        || text.contains("writeAtomic(")
+        || text.contains("atomic_write(")
+        || text.contains("write_atomic(")
 }
 
 /// Sound zero-allocation raw-text pre-filter: skips expensive block parsing for files that
@@ -6783,6 +6881,14 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
                 || text.contains("unlink(")
                 || text.contains("remove(")
                 || text.contains("rmtree(")
+                || text.contains("atomic_write(")
+                || text.contains("write_atomic(")
+                || text.contains("save_atomic(")
+                || text.contains("atomic_save(")
+                || text.contains("write_durable(")
+                || text.contains("write_text_atomic(")
+                || text.contains("write_json_atomic(")
+                || text.contains("replace_atomic(")
         },
         .JsTs => {
             jsts_might_have_fs_hazard(text) || web_might_have_async_race(text)
@@ -7128,7 +7234,8 @@ priv fn scan_pretty_json(compact: str) -> str {
 priv fn share_traces(mut findings: Vec<ScanFinding>, mut seen: Set<str>) {
     for i in 0..findings.len() {
         if findings[i].proof is .Some(proof) {
-            if !seen.insert(findings[i].hazard.clone()) {
+            let key = "${findings[i].hazard}|${proof.model}|${proof.invariant}"
+            if !seen.insert(key) {
                 let compact = proof.clone()
                 compact.trace = []
                 findings[i].proof = .Some(compact)

@@ -87,7 +87,7 @@ priv fn rule_examples(h: HazardKind) -> (str, str) {
         ),
         .VueAsyncRace => (
             "watch(id, async (v) => { data.value = await fetchItem(v) })  # older reply wins",
-            "watch(id, async (v, _, onCleanup) => { const ac = new AbortController(); onCleanup(() => ac.abort()); data.value = await fetchItem(v, ac.signal) })",
+            "watch(id, async (v, _, onCleanup) => { const ac = new AbortController(); onCleanup(() => ac.abort()); const res = await fetchItem(v, ac.signal); if (!ac.signal.aborted) data.value = res })",
         ),
         .BicepStateHazard => (
             "module app 'app.bicep' = { mode: 'Complete' }  # deletes resources outside template",
@@ -95,7 +95,7 @@ priv fn rule_examples(h: HazardKind) -> (str, str) {
         ),
         .StaleAsyncResponse => (
             "onMounted(async () => { items.value = await api.list() })  # unguarded stale commit",
-            "const ac = new AbortController(); onUnmounted(() => ac.abort()); onMounted(async () => { items.value = await api.list(ac.signal) })",
+            "const ac = new AbortController(); onUnmounted(() => ac.abort()); onMounted(async () => { const res = await api.list(ac.signal); if (!ac.signal.aborted) items.value = res })",
         ),
         .MultiTabIdentityRace => (
             "localStorage.setItem('currentUser', JSON.stringify(u))  # stale tabs overwrite each other",

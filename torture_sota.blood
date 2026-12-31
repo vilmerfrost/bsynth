@@ -25,7 +25,7 @@ priv fn t27_sota_fixtures() -> Vec<(str, str)> {
     let clean_sw_ts = "export async function logoutSafe(logger: any, map: Map<string, string>) {\n  const ok = await caches.delete('auth-api-v1')\n  if (!ok) logger.error('cache delete failed')\n  map.delete('ephemeral')\n  // caches.delete('auth').catch(() => {})\n}\n"
 
     let bad_vue_lifecycle = "<template><div v-html=\"rawBio\"></div></template>\n<script setup lang=\"ts\">\nimport { ref, onMounted } from 'vue'\nconst rawBio = ref('')\nconst items = ref([])\nonMounted(async () => {\n  window.addEventListener('resize', () => {})\n  setInterval(() => {}, 5000)\n  const ro = new ResizeObserver(() => {})\n  ro.observe(document.body)\n  const r = await fetch('/api/items')\n  items.value = await r.json()\n})\n</script>\n"
-    let clean_vue_lifecycle = "<template>\n  <!-- v-html=\"rawBio\" -->\n  <div v-html=\"safeBio\"></div>\n  <span v-html=\"'<b>static</b>'\"></span>\n</template>\n<script setup lang=\"ts\">\nimport { ref, onMounted, onUnmounted } from 'vue'\nimport DOMPurify from 'dompurify'\nconst safeBio = DOMPurify.sanitize(rawInput)\nconst items = ref([])\nconst ac = new AbortController()\nlet timer: any = null\nlet ro: ResizeObserver | null = null\nconst onResize = () => {}\nonMounted(async () => {\n  window.addEventListener('resize', onResize, { signal: ac.signal })\n  timer = setInterval(() => {}, 5000)\n  ro = new ResizeObserver(() => {})\n  const r = await fetch('/api/items', { signal: ac.signal })\n  items.value = await r.json()\n})\nonUnmounted(() => {\n  ac.abort()\n  clearInterval(timer)\n  ro?.disconnect()\n})\n</script>\n"
+    let clean_vue_lifecycle = "<template>\n  <!-- v-html=\"rawBio\" -->\n  <div v-html=\"safeBio\"></div>\n  <span v-html=\"'<b>static</b>'\"></span>\n</template>\n<script setup lang=\"ts\">\nimport { ref, onMounted, onUnmounted } from 'vue'\nimport DOMPurify from 'dompurify'\nconst safeBio = DOMPurify.sanitize(rawInput)\nconst items = ref([])\nconst ac = new AbortController()\nlet timer: any = null\nlet ro: ResizeObserver | null = null\nconst onResize = () => {}\nonMounted(async () => {\n  window.addEventListener('resize', onResize, { signal: ac.signal })\n  timer = setInterval(() => {}, 5000)\n  ro = new ResizeObserver(() => {})\n  const r = await fetch('/api/items', { signal: ac.signal })\n  const body = await r.json()\n  if (ac.signal.aborted) return\n  items.value = body\n})\nonUnmounted(() => {\n  ac.abort()\n  clearInterval(timer)\n  ro?.disconnect()\n})\n</script>\n"
 
     let bad_ts_dom_promise = "export async function syncAccount(el: HTMLElement, userHtml: string) {\n  el.innerHTML = userHtml\n  saveProfile().catch(() => {})\n  fetch('/api/audit-log', { method: 'POST' })\n}\n"
     let clean_ts_dom_promise = "export async function syncAccountSafe(el: HTMLElement, userHtml: string, logger: any) {\n  el.innerHTML = ''\n  el.innerHTML = DOMPurify.sanitize(userHtml)\n  await saveProfile().catch((err) => { logger.error(err); throw err })\n  await fetch('/api/audit-log', { method: 'POST' })\n  navigator.clipboard.writeText('copied').catch(() => {})\n}\n"
@@ -1744,4 +1744,373 @@ test "qa_audit_3_inline_chained_http_client_calls_without_timeout" {
         }
         assert hits == 3u64
     }
+}
+
+// ============================================================================
+// Torture 34: Cold Astra Stress Test #2 Recall, Proof Attribution & CLI Hygiene
+//   1. Python LOCK_ORDER_INVERSION tracks Lock() variable definitions regardless of name
+//   2. UNLOCKED_RMW detects read-modify-write through atomic_write / os.replace / write_text
+//   3. CANCELLED_STATE_COMMIT requires explicit post-await abort/cancel check (not bare ac.signal)
+//   4. Accurate --prove model attribution (exact matching invariants; null on static rules)
+//   5. CLI --help / --fail-on and CRITICAL severity description consistency
+// ============================================================================
+
+priv fn t34_1_python_lock_ctor_tracking() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-locks-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let abba_comma = "from threading import Lock\na, b = Lock(), Lock()\ndef first():\n    with a, b:\n        work()\ndef second():\n    with b, a:\n        work()\n"
+        let abba_nested = "import threading\nx, y = threading.Lock(), threading.RLock()\ndef first():\n    with x:\n        with y:\n            work()\ndef second():\n    with y:\n        with x:\n            work()\n"
+        let abba_self_and_alias = "from threading import Lock as L\nimport asyncio, multiprocessing\nclass Vault:\n    def __init__(self):\n        self.p = asyncio.Lock()\n        self.q = multiprocessing.Lock()\n    async def f1(self):\n        async with self.p:\n            async with self.q:\n                await run()\n    async def f2(self):\n        async with self.q, self.p:\n            await run()\n"
+        let abba_alias = "from threading import Semaphore as S\nu, v = S(1), S(1)\ndef left():\n    with u, v:\n        work()\ndef right():\n    with v, u:\n        work()\n"
+        let clean_non_locks = "def read_both(f, g):\n    with open(f), open(g):\n        work()\ndef read_rev(f, g):\n    with open(g), open(f):\n        work()\ndef ctx_order(ctx_a, ctx_b):\n    with ctx_a, ctx_b:\n        work()\ndef ctx_rev(ctx_a, ctx_b):\n    with ctx_b, ctx_a:\n        work()\n"
+        let clean_same_order = "from threading import Lock\na, b = Lock(), Lock()\ndef first():\n    with a, b:\n        work()\ndef second():\n    with a:\n        with b:\n            work()\ndef sequential():\n    with b:\n        work()\n    with a:\n        work()\n"
+        let clean_commented_def = "# a, b = Lock(), Lock()\n\"\"\"x, y = Lock(), Lock()\"\"\"\ndef f1(a, b):\n    with a, b:\n        work()\ndef f2(a, b):\n    with b, a:\n        work()\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("abba.py", abba_comma),
+            ("abba_nested.py", abba_nested),
+            ("abba_self.py", abba_self_and_alias),
+            ("abba_alias.py", abba_alias),
+            ("clean_non_locks.py", clean_non_locks),
+            ("clean_same_order.py", clean_same_order),
+            ("clean_commented_def.py", clean_commented_def),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_comma = false
+        let saw_nested = false
+        let saw_self = false
+        let saw_alias = false
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-1 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.hazard == "LOCK_ORDER_INVERSION" {
+                if f.severity != "CRITICAL" {
+                    return .Err("T34-1 expected CRITICAL severity on ${f.file}, got ${f.severity}")
+                }
+                if f.proof.is_some() {
+                    return .Err("T34-1 LOCK_ORDER_INVERSION attached mismatched proof on ${f.file}")
+                }
+                if f.file == "abba.py" { saw_comma = true }
+                if f.file == "abba_nested.py" { saw_nested = true }
+                if f.file == "abba_self.py" { saw_self = true }
+                if f.file == "abba_alias.py" { saw_alias = true }
+            }
+        }
+        if !(saw_comma && saw_nested && saw_self && saw_alias) {
+            return .Err("T34-1 missed Python Lock() inversion (comma=${saw_comma}, nested=${saw_nested}, self=${saw_self}, alias=${saw_alias}):\n${format_scan_text(rep)}")
+        }
+        .Ok("Python LOCK_ORDER_INVERSION tracks Lock/RLock/Semaphore/asyncio/multiprocessing/self/aliased constructors regardless of variable name with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t34_2_unlocked_rmw_through_atomic_write() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-rmw-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let bump_atomic = "import json\ndef bump(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    atomic_write(state_path, data)\n"
+        let bump_variants = "import json, os\ndef bump_write_atomic(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    write_atomic(state_path, json.dumps(data))\n\ndef bump_replace(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    tmp_path = state_path.with_suffix(\".tmp\")\n    tmp_path.write_text(json.dumps(data))\n    os.replace(tmp_path, state_path)\n\ndef bump_path_replace(state_path, tmp_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    tmp_path.write_text(json.dumps(data))\n    tmp_path.replace(state_path)\n\ndef bump_write_text(state_path):\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    state_path.write_text(json.dumps(data))\n\ndef bump_write_bytes(state_path):\n    data = json.loads(state_path.read_bytes())\n    data[\"n\"] += 1\n    state_path.write_bytes(json.dumps(data).encode())\n"
+        let clean_locked = "import json, fcntl\ndef bump_with_lock(state_path, lock):\n    with lock:\n        data = json.loads(state_path.read_text())\n        data[\"n\"] += 1\n        atomic_write(state_path, data)\n\ndef bump_with_flock(state_path, lock_fd):\n    fcntl.flock(lock_fd, fcntl.LOCK_EX)\n    data = json.loads(state_path.read_text())\n    data[\"n\"] += 1\n    atomic_write(state_path, data)\n\ndef bump_with_filelock(state_path):\n    with FileLock(str(state_path) + \".lock\"):\n        data = json.loads(state_path.read_text())\n        data[\"n\"] += 1\n        atomic_write(state_path, data)\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bump.py", bump_atomic),
+            ("bump_variants.py", bump_variants),
+            ("clean_locked.py", clean_locked),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_bump = false
+        let saw_write_atomic = false
+        let saw_os_replace = false
+        let saw_path_replace = false
+        let saw_write_text = false
+        let saw_write_bytes = false
+        for f in rep.findings {
+            if f.file == "clean_locked.py" {
+                return .Err("T34-2 FP on clean_locked.py:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.hazard == "UNLOCKED_RMW" {
+                if f.file == "bump.py" && f.function == "bump" { saw_bump = true }
+                if f.file == "bump_variants.py" && f.function == "bump_write_atomic" { saw_write_atomic = true }
+                if f.file == "bump_variants.py" && f.function == "bump_replace" { saw_os_replace = true }
+                if f.file == "bump_variants.py" && f.function == "bump_path_replace" { saw_path_replace = true }
+                if f.file == "bump_variants.py" && f.function == "bump_write_text" { saw_write_text = true }
+                if f.file == "bump_variants.py" && f.function == "bump_write_bytes" { saw_write_bytes = true }
+                let .Some(p) = f.proof else {
+                    return .Err("T34-2 expected chaos proof on UNLOCKED_RMW in ${f.file}")
+                }
+                if p.model != "lane-handoff-buggy" || p.invariant != "SPLIT_BRAIN_OWNER" {
+                    return .Err("T34-2 unexpected UNLOCKED_RMW proof: ${p.model}/${p.invariant}")
+                }
+            }
+        }
+        if !(saw_bump && saw_write_atomic && saw_os_replace && saw_path_replace && saw_write_text && saw_write_bytes) {
+            return .Err("T34-2 missed UNLOCKED_RMW (bump=${saw_bump}, write_atomic=${saw_write_atomic}, os_replace=${saw_os_replace}, path_replace=${saw_path_replace}, write_text=${saw_write_text}, write_bytes=${saw_write_bytes}):\n${format_scan_text(rep)}")
+        }
+        .Ok("UNLOCKED_RMW catches read-modify-write through atomic_write, write_atomic, os.replace, and Path.replace with 0 FPs on locked controls")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let bad_effect = "async function readSettings(signal) { return 7 }\nuseEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let bad_fetch_no_check = "useEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const res = await fetch('/api/settings', { signal: ac.signal })\n    const next = await res.json()\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let clean_aborted_return = "async function readSettings(signal) { return 7 }\nuseEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (ac.signal.aborted) return\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let clean_aborted_if = "useEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (!ac.signal.aborted) setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let clean_cancelled_and_seq = "let seq = 0\nuseEffect(() => {\n  let cancelled = false\n  const cur = ++seq\n  async function load() {\n    const next = await readSettings()\n    if (cancelled || cur !== seq) return\n    setState(next)\n  }\n  load()\n  return () => { cancelled = true }\n}, [])\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("effect.js", bad_effect),
+            ("effect_fetch.js", bad_fetch_no_check),
+            ("clean_aborted_return.js", clean_aborted_return),
+            ("clean_aborted_if.js", clean_aborted_if),
+            ("clean_cancelled_seq.js", clean_cancelled_and_seq),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_effect = false
+        let saw_fetch = false
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-3 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.hazard == "CANCELLED_STATE_COMMIT" {
+                if f.file == "effect.js" { saw_effect = true }
+                if f.file == "effect_fetch.js" { saw_fetch = true }
+                let .Some(p) = f.proof else {
+                    return .Err("T34-3 expected STALE_ASYNC_OVERWRITE proof on CANCELLED_STATE_COMMIT")
+                }
+                if p.model != "vue-async-buggy" || p.invariant != "STALE_ASYNC_OVERWRITE" {
+                    return .Err("T34-3 mismatched proof on CANCELLED_STATE_COMMIT: ${p.model}/${p.invariant}")
+                }
+            }
+        }
+        if !(saw_effect && saw_fetch) {
+            return .Err("T34-3 missed CANCELLED_STATE_COMMIT (effect=${saw_effect}, fetch=${saw_fetch}):\n${format_scan_text(rep)}")
+        }
+        .Ok("CANCELLED_STATE_COMMIT requires explicit post-await abort/cancel check even when ac.signal is passed as argument, with 0 FPs on guarded controls")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t34_4_accurate_prove_model_attribution() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-proofs-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let blood_stale = "namespace demo\npub fn drop_neg(mut items: Vec<i64>) {\n    for i in 0..items.len() {\n        if items[i] < 0 { items.swap_remove(i) }\n    }\n}\n"
+        let vue_watch_and_submit = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst rows = ref([])\nwatch(id, async (v) => {\n  rows.value = await fetchRows(v)\n})\nasync function submitOrder(payload: any) {\n  await fetch('/api/orders', { method: 'POST', body: JSON.stringify(payload) })\n}\n</script>\n"
+        let py_static_rules = "def leak_lock(mu):\n    mu.acquire()\n    do_work()\n    mu.release()\n\ndef sql_inject(cursor, uid):\n    cursor.execute(f\"SELECT * FROM users WHERE id = {uid}\")\n"
+        let sql_delete_fixture = "DELETE "
+        sql_delete_fixture.push("FROM sessions;\n")
+        let ts_unhandled = "export function savePrefs(data: any) {\n  savePreferences(data).catch(() => {})\n}\n"
+        let py_toctou = "import os\ndef remove_racy(target_path):\n    if os.path.exists(target_path):\n        os.unlink(target_path)\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("stale.blood", blood_stale),
+            ("Panel.vue", vue_watch_and_submit),
+            ("static_rules.py", py_static_rules),
+            ("wipe.sql", sql_delete_fixture),
+            ("unhandled.ts", ts_unhandled),
+            ("toctou.py", py_toctou),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_blood_stale = false
+        let saw_vue_watch = false
+        let saw_vue_submit = false
+        let saw_unreleased = false
+        let saw_sql_del = false
+        let saw_sql_inj = false
+        let saw_ts_prom = false
+        let saw_toctou = false
+
+        for f in rep.findings {
+            if f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" {
+                saw_blood_stale = true
+                if f.proof.is_some() { return .Err("T34-4 BLOOD_STALE_INDEX_AFTER_DROP must not attach a chaos proof") }
+            } else if f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                saw_unreleased = true
+                if f.proof.is_some() { return .Err("T34-4 RESOURCE_LEAK_UNRELEASED must not attach a chaos proof") }
+            } else if f.hazard == "SQL_MISSING_WHERE" {
+                saw_sql_del = true
+                if f.proof.is_some() { return .Err("T34-4 SQL_MISSING_WHERE must not attach a chaos proof") }
+            } else if f.hazard == "PY_SQL_FSTRING_INJECT" {
+                saw_sql_inj = true
+                if f.proof.is_some() { return .Err("T34-4 PY_SQL_FSTRING_INJECT must not attach a chaos proof") }
+            } else if f.hazard == "TS_UNHANDLED_PROMISE" {
+                saw_ts_prom = true
+                if f.proof.is_some() { return .Err("T34-4 TS_UNHANDLED_PROMISE must not attach a chaos proof") }
+            } else if f.hazard == "VUE_ASYNC_RACE" {
+                let .Some(p) = f.proof else { return .Err("T34-4 VUE_ASYNC_RACE missing proof") }
+                if f.function == "watch" {
+                    saw_vue_watch = true
+                    if p.model != "vue-async-buggy" || p.invariant != "STALE_ASYNC_OVERWRITE" {
+                        return .Err("T34-4 VUE_ASYNC_RACE watch expected STALE_ASYNC_OVERWRITE, got ${p.model}/${p.invariant}")
+                    }
+                } else if f.function == "submitOrder" {
+                    saw_vue_submit = true
+                    if p.model != "vue-async-buggy" || p.invariant != "DOUBLE_SUBMIT_MUTATION" {
+                        return .Err("T34-4 VUE_ASYNC_RACE submitOrder expected DOUBLE_SUBMIT_MUTATION, got ${p.model}/${p.invariant}")
+                    }
+                }
+            } else if f.hazard == "TOCTOU_CHECK_THEN_ACT" {
+                saw_toctou = true
+                let .Some(p) = f.proof else { return .Err("T34-4 TOCTOU_CHECK_THEN_ACT missing proof") }
+                if p.model != "toctou-race-buggy" || p.invariant != "TOCTOU_RACE" {
+                    return .Err("T34-4 TOCTOU expected TOCTOU_RACE, got ${p.model}/${p.invariant}")
+                }
+            }
+        }
+        if !(saw_blood_stale && saw_vue_watch && saw_vue_submit && saw_unreleased && saw_sql_del && saw_sql_inj && saw_ts_prom && saw_toctou) {
+            return .Err("T34-4 missing expected findings (blood=${saw_blood_stale}, watch=${saw_vue_watch}, submit=${saw_vue_submit}, leak=${saw_unreleased}, del=${saw_sql_del}, inj=${saw_sql_inj}, prom=${saw_ts_prom}, toctou=${saw_toctou})")
+        }
+
+        // SARIF must also omit fabricated proofs for static-only rules!
+        let static_only = ScanReport {
+            schema_version: rep.schema_version.clone(),
+            repo: rep.repo.clone(),
+            prove: true,
+            include_tests: false,
+            files_scanned: rep.files_scanned,
+            files_skipped: 0u64,
+            lines_scanned: rep.lines_scanned,
+            elapsed_ms: rep.elapsed_ms,
+            total_hazards: 0u64,
+            shown_findings: 0u64,
+            counts_by_class: [],
+            findings: [],
+        }
+        for f in rep.findings {
+            if f.proof.is_none() { static_only.findings.push(f.clone()) }
+        }
+        let sarif_static = format_scan_sarif(static_only)
+        let bad_split = ViolationKind.SplitBrainOwner.code()
+        if sarif_static.contains(bad_split) || sarif_static.contains("Shrunk Chaos Proof") || sarif_static.contains("Replay:") {
+            return .Err("T34-4 SARIF fabricated chaos proof for static-only rules")
+        }
+
+        .Ok("--prove and --sarif attach exact matching chaos models (STALE_ASYNC_OVERWRITE vs DOUBLE_SUBMIT_MUTATION, TOCTOU_RACE) and omit proofs for all static-only rules")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t34_5_cli_help_fail_on_and_critical_consistency() -> Result<str, str> {
+    let scan_help = command_help("scan")
+    if scan_help.contains("--fail-on") {
+        return .Err("T34-5 `bsynth scan --help` still mentions unsupported `--fail-on`")
+    }
+    if parse_args(["scan", "--fail-on", "high"]) is .Ok(_) {
+        return .Err("T34-5 `scan --fail-on high` unexpectedly accepted")
+    }
+    let pr_help = command_help("pr-check")
+    if !pr_help.contains("--fail-on LEVEL") {
+        return .Err("T34-5 `bsynth pr-check --help` missing `--fail-on LEVEL`")
+    }
+    if parse_args(["pr-check", "--fail-on", "high"]) is .Err(e) {
+        return .Err("T34-5 `pr-check --fail-on high` rejected: ${e}")
+    }
+    let top_help = usage_text()
+    for text in [scan_help, pr_help, top_help] {
+        for crit in ["LEASE_WITHOUT_FENCING", "LOCK_ORDER_INVERSION", "PY_SQL_FSTRING_INJECT", "SQL_MISSING_WHERE", "TAINT_CMD_EVAL_INJECTION"] {
+            if !text.contains(crit) {
+                return .Err("T34-5 help text CRITICAL description missing ${crit}")
+            }
+        }
+    }
+    .Ok("CLI --help matches accepted flags (`scan --help` omits `--fail-on`; `pr-check --help` documents it) and CRITICAL descriptions match all 5 critical rules")
+}
+
+priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    if t34_1_python_lock_ctor_tracking() is .Err(e) { return .Err(e) }
+    if t34_2_unlocked_rmw_through_atomic_write() is .Err(e) { return .Err(e) }
+    if t34_3_cancelled_state_commit_post_await_guard() is .Err(e) { return .Err(e) }
+    if t34_4_accurate_prove_model_attribution() is .Err(e) { return .Err(e) }
+    if t34_5_cli_help_fail_on_and_critical_consistency() is .Err(e) { return .Err(e) }
+    .Ok("All 5 Cold Astra Stress Test #2 fixes (Python Lock() tracking, UNLOCKED_RMW via atomic_write, CANCELLED_STATE_COMMIT post-await guard, accurate --prove model attribution, CLI/README --fail-on & CRITICAL consistency) verified with 0 FPs")
+}
+
+test "torture_34_1_python_lock_ctor_tracking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_1_python_lock_ctor_tracking()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_34_2_unlocked_rmw_through_atomic_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_2_unlocked_rmw_through_atomic_write()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_34_3_cancelled_state_commit_post_await_guard" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_3_cancelled_state_commit_post_await_guard()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_34_4_accurate_prove_model_attribution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_4_accurate_prove_model_attribution()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_34_5_cli_help_fail_on_and_critical_consistency" {
+    let r = t34_5_cli_help_fail_on_and_critical_consistency()
+    if r is .Err(msg) { dbg(msg.clone()) }
+    assert r is .Ok(_)
 }

@@ -15,8 +15,7 @@ const FINDING_LINES: str = """
 --write-baseline FILE | save content-based fingerprints (zero source values), keeping normal exit codes
 --strict | fail on any finding including pre-existing baselined hazards
 --quiet, -q | compact summary and one-line findings
---nonzero-only | suppress stdout when exiting 0 (clean or below --fail-on)
---prove | add a replay command per finding and one JSON trace per hazard class
+--prove | add a replay command per finding and one JSON trace per modeled hazard class
 --max-findings N | most findings to print, 0 for all (default 50; the totals always count all)
 --include-tests | also check tests, docs, examples and scripts
 --json | JSON report including V01 coverage counts
@@ -32,6 +31,7 @@ fn flag_table(sub: str) -> str {
     match sub {
         "scan" => """
 --repo, -r DIR | directory or single source file to check; omitted, '.', '$$PWD', or an external absolute workspace path resolves Git root (unless --subdir-only), while an explicit subdirectory inside the repo (e.g. --repo src) stays scoped to that subdirectory (default: current directory)
+--nonzero-only | suppress stdout when exiting 0 (clean)
 ${FINDING_LINES.trim()}
 """
         "pr-check" => """
@@ -43,6 +43,7 @@ ${FINDING_LINES.trim()}
 --committed-only | read committed blobs and ignore rules, warning about omitted dirty work
 --changed-lines-only | only findings on added or changed lines, not in the whole changed file
 --fail-on LEVEL | critical|high|medium|low|none: lowest severity that exits 1 (default high)
+--nonzero-only | suppress stdout when exiting 0 (clean or below --fail-on)
 ${FINDING_LINES.trim()}
 """
         "hunt" => """
@@ -92,7 +93,7 @@ $REPO_LINE
 """
         "models" => "--json | JSON list\n"
         "torture-check" => """
---all | all 31 checks (default)
+--all | all 34 checks (default)
 --only NAME | checks whose name contains NAME
 --fixed-runs N | timelines per hardened model in check 1 (default 100000)
 --json | JSON report
@@ -114,24 +115,30 @@ fn command_intro(sub: str) -> (str, str) {
         "nightwatch" => ("Lets a coding agent fix findings in a separate worktree and keeps only fixes that pass the proofs. It never pushes.", "bsynth nightwatch --repo . --dry-run --out-dir /tmp/fixes"),
         "mcp" => ("MCP server on stdio with the tools bsynth_check_file, bsynth_pr_check, bsynth_scan and bsynth_replay (returns V01 coverage, confidence, evidence and baseline status).", "bsynth mcp"),
         "models" => ("Lists the built-in models for `hunt`, `replay` and `brief`.", "bsynth models"),
-        "torture-check" => ("Runs bsynth's own 33 adversarial checks in temporary directories.", "bsynth torture-check --all"),
+        "torture-check" => ("Runs bsynth's own 34 adversarial checks in temporary directories.", "bsynth torture-check --all"),
         _ => ("", ""),
     }
 }
 
 const HELP_SEVERITY: str = """
 Severity & Confidence (each finding reports both severity and confidence: high/medium/low):
-  CRITICAL  two owners of one lock or lease; cannot be silenced with a comment
-  HIGH      state, lock-file race (T1741), or deploy hazard
-  MEDIUM    timing, report and cache files: the next run replaces them
+  CRITICAL  dual-owner lease/lock (LEASE_WITHOUT_FENCING), AB/BA lock-order deadlock (LOCK_ORDER_INVERSION), SQL injection (PY_SQL_FSTRING_INJECT), unguarded DELETE without WHERE (SQL_MISSING_WHERE), or tainted command/eval injection (TAINT_CMD_EVAL_INJECTION); cannot be silenced with a comment
+  HIGH      state, lock-file race (T1741), async/cancellation race, security, or deploy hazard
+  MEDIUM    timing, report and cache files, silent except, or flaky/vacuous tests
   LOW       tests and fixtures that write their own files
 Accept a non-CRITICAL finding with `# bsynth-ok: REASON` (8+ chars, optional `expires:YYYY-MM-DD`;
   `//` in C-family languages; `# bsynth-ok-start: REASON` .. `# bsynth-ok-end` for blocks).
   Valid suppressions appear in `suppressed`; invalid or expired ones appear in `invalid_suppressions`.
 """
 
+const HELP_EXIT_SCAN: str = """
+Exit codes: 0 clean · 1 any remaining hazard · 2 bad flag or
+  value, path, branch or model not found, or files that cannot be read
+Off switch: BSYNTH_OFF=1 makes pr-check, nightwatch and the MCP tools answer BYPASSED. It does not stop scan.
+"""
+
 const HELP_EXIT: str = """
-Exit codes: 0 clean, or below --fail-on · 1 a hazard, a failing timeline or a failed check · 2 bad flag or
+Exit codes: 0 clean (or below --fail-on in pr-check) · 1 a hazard, a failing timeline or a failed check · 2 bad flag or
   value, path, branch or model not found, or files that cannot be read
 Off switch: BSYNTH_OFF=1 makes pr-check, nightwatch and the MCP tools answer BYPASSED. It does not stop scan.
 """
@@ -185,7 +192,11 @@ fn command_help(sub: str) -> str {
         out.push("  $left ${line.split(" | ")[1]}\n")
     }
     if sub == "scan" || sub == "pr-check" { out.push("\n${HELP_SEVERITY.trim_start()}\n") }
-    out.push("\n${HELP_EXIT.trim_start()}\n")
+    if sub == "scan" {
+        out.push("\n${HELP_EXIT_SCAN.trim_start()}\n")
+    } else {
+        out.push("\n${HELP_EXIT.trim_start()}\n")
+    }
     out
 }
 
