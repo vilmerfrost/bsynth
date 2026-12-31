@@ -1605,3 +1605,99 @@ test "scan_vue_sfc_qa_recheck5_four_exact_repros" {
         assert rep.total_hazards == 2u64
     }
 }
+
+test "extract_vue_script_masked_handles_qa_recheck6_contextual_of_keyword" {
+    // 1. Exact Astra Re-Check #6 repro 1: `{...of/2}` in <script setup> treats `/` as division
+    let (m1, ok1) = extract_vue_script_masked("<script setup>const a = {...of/2}; watch(id, async () => { rows.value = await fetchRows() }); const b = x/2;</script>")
+    assert ok1
+    assert m1 == "const a = {...of/2}; watch(id, async () => { rows.value = await fetchRows() }); const b = x/2;"
+
+    // 2. Exact Astra Re-Check #6 repro 2: `[...of/2+'', '/', "<template>"]` in {{ ... }}
+    let (m2, ok2) = extract_vue_script_masked("<template>{{ [...of/2+'', '/', \"<template>\"] }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok2
+    assert m2 == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    // 3. Exact Astra Re-Check #6 repro 3: `[...of/2+'', '/', "</template><script setup>..."]` in {{ ... }}
+    let (m3, ok3) = extract_vue_script_masked("<template>{{ [...of/2+'', '/', \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\"] }}</template><script setup>0</script>")
+    assert ok3
+    assert m3 == "0"
+
+    // 4. `of/2` in plain expressions, `for` initializers, `for` RHS, destructuring defaults, and other contextual ids
+    let (m4, ok4) = extract_vue_script_masked("<script setup>const r = of/2; for (let x = of/2; x < 1; x++) { watch(id, async () => { rows.value = await fetchRows() }); } const s = from/2 + as/2 + get/2 + set/2 + async/2 + target/2;</script>")
+    assert ok4
+    assert m4.contains("const r = of/2;")
+    assert m4.contains("watch(id, async () => { rows.value = await fetchRows() })")
+
+    let (m4b, ok4b) = extract_vue_script_masked("<script setup>for (x of of/2) { watch(id, async () => { rows.value = await fetchRows() }); const b = y/2; }</script>")
+    assert ok4b
+    assert m4b.contains("for (x of of/2)")
+    assert m4b.contains("watch(id, async () => { rows.value = await fetchRows() })")
+
+    let (m4c, ok4c) = extract_vue_script_masked("<script setup>for (of/2; ; ) { watch(id, async () => { rows.value = await fetchRows() }); const b = y/2; }</script>")
+    assert ok4c
+    assert m4c.contains("for (of/2; ; )")
+    assert m4c.contains("watch(id, async () => { rows.value = await fetchRows() })")
+
+    // 5. Positive controls: `of` directly inside `for (...)` header allows regex literal
+    let (p1, okp1) = extract_vue_script_masked("<script setup>for (const x of /'/g) {} watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert okp1
+    assert p1 == "for (const x of / /g) {} watch(id, async () => { rows.value = await fetchRows() })"
+
+    let (p2, okp2) = extract_vue_script_masked("<script setup>for (x of /foo/) {} for (x.let of /'/) {} for (let of of /'/) {} for (const [a = of/2] of /'/) {} for (const { b = of/2 } of /'/) {} for ((c) of /'/) {} for await (const d of /'/) {}</script>")
+    assert okp2
+    assert p2 == "for (x of /   /) {} for (x.let of / /) {} for (let of of / /) {} for (const [a = of/2] of / /) {} for (const { b = of/2 } of / /) {} for ((c) of / /) {} for await (const d of / /) {}"
+
+    let (p3, okp3) = extract_vue_script_masked("<template>{{ (() => { for (const x of /'/g) {} return \"<template>\" })() }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert okp3
+    assert p3 == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    let (p4, okp4) = extract_vue_script_masked("<template>{{ (() => { for (x of /'/) {} return \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\" })() }}</template><script setup>0</script>")
+    assert okp4
+    assert p4 == "0"
+}
+
+test "scan_vue_sfc_qa_recheck6_contextual_of_repros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-vue-recheck6-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let repro1 = "<script setup>const a = {...of/2}; watch(id, async () => { rows.value = await fetchRows() }); const b = x/2;</script>"
+        let repro2 = "<template>{{ [...of/2+'', '/', \"<template>\"] }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let repro3 = "<template>{{ [...of/2+'', '/', \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\"] }}</template><script setup>0</script>"
+        let for_const_of_re = "<script setup>for (const x of /'/g) {} watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let for_bare_of_re = "<script setup>for (x of /foo/) {} for (x.let of /'/) {} watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let for_init_of_div = "<script setup>for (let x = of/2; x < 1; x++) { watch(id, async () => { rows.value = await fetchRows() }); const b = y/2; }</script>"
+        let clean_for_of_mustache = "<template>{{ (() => { for (const x of /'/g) {} return \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\" })() }}</template><script setup>0</script>"
+
+        std.sys.write_text(dir.join("Repro1OfSpreadScript.vue")?, repro1)?
+        std.sys.write_text(dir.join("Repro2OfSpreadMustacheOpen.vue")?, repro2)?
+        std.sys.write_text(dir.join("clean_repro3_of_spread_mustache_close.vue")?, repro3)?
+        std.sys.write_text(dir.join("CtrlForConstOfRegex.vue")?, for_const_of_re)?
+        std.sys.write_text(dir.join("CtrlForBareOfRegex.vue")?, for_bare_of_re)?
+        std.sys.write_text(dir.join("CtrlForInitOfDiv.vue")?, for_init_of_div)?
+        std.sys.write_text(dir.join("clean_for_of_mustache_close.vue")?, clean_for_of_mustache)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_r1 = false
+        let saw_r2 = false
+        let saw_c_const = false
+        let saw_c_bare = false
+        let saw_c_init = false
+        for f in rep.findings {
+            assert !f.file.starts_with("clean_")
+            if f.file == "Repro1OfSpreadScript.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_r1 = true }
+            if f.file == "Repro2OfSpreadMustacheOpen.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_r2 = true }
+            if f.file == "CtrlForConstOfRegex.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c_const = true }
+            if f.file == "CtrlForBareOfRegex.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c_bare = true }
+            if f.file == "CtrlForInitOfDiv.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c_init = true }
+        }
+        assert saw_r1 && saw_r2 && saw_c_const && saw_c_bare && saw_c_init
+        assert rep.total_hazards == 5u64
+    }
+}

@@ -4487,7 +4487,6 @@ priv fn vue_is_js_regex_prefix_kw(src: [u8], start: u64, end: u64) -> bool {
         || vue_slice_eq(src, start, end, "new")
         || vue_slice_eq(src, start, end, "await")
         || vue_slice_eq(src, start, end, "yield")
-        || vue_slice_eq(src, start, end, "of")
         || vue_slice_eq(src, start, end, "export")
         || vue_slice_eq(src, start, end, "default")
 }
@@ -4497,6 +4496,248 @@ priv fn vue_is_js_ctrl_kw(src: [u8], start: u64, end: u64) -> bool {
         || vue_slice_eq(src, start, end, "while")
         || vue_slice_eq(src, start, end, "for")
         || vue_slice_eq(src, start, end, "with")
+}
+
+priv fn vue_is_js_for_decl_kw(src: [u8], start: u64, end: u64) -> bool {
+    vue_slice_eq(src, start, end, "let")
+        || vue_slice_eq(src, start, end, "const")
+        || vue_slice_eq(src, start, end, "var")
+}
+
+priv struct VueJsRegexState {
+    regex_allowed: bool,
+    prev_was_ctrl_kw: bool,
+    for_kw_state: u8,
+    after_dot: bool,
+    // Delimiter stack:
+    // 1 = normal `(`, 2 = ctrl `(`, 3 = `for (` LHS wait, 4 = `for (` LHS ready for `of`,
+    // 5 = `for (` past LHS (`=`, `;`, `in`, `of`), 6 = `[`, 7 = `{`, 8 = `${`
+    delim_stack: Vec<u8>,
+}
+
+priv fn vue_js_regex_state_new() -> VueJsRegexState {
+    VueJsRegexState {
+        regex_allowed: true,
+        prev_was_ctrl_kw: false,
+        for_kw_state: 0u8,
+        after_dot: false,
+        delim_stack: Vec.new<u8>(),
+    }
+}
+
+priv fn vue_js_for_top_is(st: VueJsRegexState, val: u8) -> bool {
+    !st.delim_stack.is_empty() && st.delim_stack[st.delim_stack.len() - 1u64] == val
+}
+
+priv fn vue_js_for_mark_ready(mut st: VueJsRegexState) {
+    if !st.delim_stack.is_empty() {
+        let top = st.delim_stack.len() - 1u64
+        if st.delim_stack[top] == 3u8 {
+            st.delim_stack[top] = 4u8
+        }
+    }
+}
+
+priv fn vue_js_for_mark_wait(mut st: VueJsRegexState) {
+    if !st.delim_stack.is_empty() {
+        let top = st.delim_stack.len() - 1u64
+        if st.delim_stack[top] == 4u8 {
+            st.delim_stack[top] = 3u8
+        }
+    }
+}
+
+priv fn vue_js_for_mark_rhs(mut st: VueJsRegexState) {
+    if !st.delim_stack.is_empty() {
+        let top = st.delim_stack.len() - 1u64
+        if st.delim_stack[top] == 3u8 || st.delim_stack[top] == 4u8 {
+            st.delim_stack[top] = 5u8
+        }
+    }
+}
+
+priv fn vue_js_on_ident(mut st: VueJsRegexState, src: [u8], start: u64, end: u64) {
+    if st.after_dot {
+        st.regex_allowed = false
+        st.prev_was_ctrl_kw = false
+        st.for_kw_state = 0u8
+        st.after_dot = false
+        vue_js_for_mark_ready(mut st)
+        return
+    }
+    if vue_slice_eq(src, start, end, "of") && vue_js_for_top_is(st, 4u8) {
+        st.regex_allowed = true
+        st.prev_was_ctrl_kw = false
+        st.for_kw_state = 0u8
+        vue_js_for_mark_rhs(mut st)
+        return
+    }
+    if st.for_kw_state == 1u8 && vue_slice_eq(src, start, end, "await") {
+        st.regex_allowed = true
+        st.prev_was_ctrl_kw = true
+        st.for_kw_state = 2u8
+        vue_js_for_mark_wait(mut st)
+        return
+    }
+    let is_prefix_kw = vue_is_js_regex_prefix_kw(src, start, end)
+    st.regex_allowed = is_prefix_kw
+    st.prev_was_ctrl_kw = vue_is_js_ctrl_kw(src, start, end)
+    st.for_kw_state = if vue_slice_eq(src, start, end, "for") { 1u8 } else { 0u8 }
+    if vue_slice_eq(src, start, end, "in") {
+        vue_js_for_mark_rhs(mut st)
+    } else if is_prefix_kw || vue_is_js_for_decl_kw(src, start, end) {
+        vue_js_for_mark_wait(mut st)
+    } else {
+        vue_js_for_mark_ready(mut st)
+    }
+}
+
+priv fn vue_js_on_literal_end(mut st: VueJsRegexState) {
+    st.regex_allowed = false
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+    vue_js_for_mark_wait(mut st)
+}
+
+priv fn vue_js_on_open_paren(mut st: VueJsRegexState) {
+    let kind: u8 = if st.for_kw_state == 1u8 || st.for_kw_state == 2u8 {
+        3u8
+    } else if st.prev_was_ctrl_kw {
+        2u8
+    } else {
+        1u8
+    }
+    st.delim_stack.push(kind)
+    st.regex_allowed = true
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+}
+
+priv fn vue_js_on_close_paren(mut st: VueJsRegexState) {
+    let is_ctrl = false
+    while !st.delim_stack.is_empty() {
+        let top = st.delim_stack[st.delim_stack.len() - 1u64]
+        if top >= 1u8 && top <= 5u8 {
+            let _ = try {
+                st.delim_stack.pop()?
+            } catch {
+                std.NotFound => 0u8,
+            }
+            is_ctrl = top >= 2u8
+            break
+        }
+        if top == 6u8 {
+            let _ = try {
+                st.delim_stack.pop()?
+            } catch {
+                std.NotFound => 0u8,
+            }
+            continue
+        }
+        break
+    }
+    st.regex_allowed = is_ctrl
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+    vue_js_for_mark_ready(mut st)
+}
+
+priv fn vue_js_on_open_bracket(mut st: VueJsRegexState) {
+    st.delim_stack.push(6u8)
+    st.regex_allowed = true
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+}
+
+priv fn vue_js_on_close_bracket(mut st: VueJsRegexState) {
+    if !st.delim_stack.is_empty() && st.delim_stack[st.delim_stack.len() - 1u64] == 6u8 {
+        let _ = try {
+            st.delim_stack.pop()?
+        } catch {
+            std.NotFound => 0u8,
+        }
+    }
+    st.regex_allowed = false
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+    vue_js_for_mark_ready(mut st)
+}
+
+priv fn vue_js_on_open_brace(mut st: VueJsRegexState, is_tpl: bool) {
+    st.delim_stack.push(if is_tpl { 8u8 } else { 7u8 })
+    st.regex_allowed = true
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+}
+
+priv fn vue_js_on_close_brace(mut st: VueJsRegexState, is_tpl: bool) {
+    let target: u8 = if is_tpl { 8u8 } else { 7u8 }
+    let found = false
+    let idx = st.delim_stack.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if st.delim_stack[idx] == target {
+            found = true
+            break
+        }
+    }
+    if found {
+        while st.delim_stack.len() > idx {
+            let _ = try {
+                st.delim_stack.pop()?
+            } catch {
+                std.NotFound => 0u8,
+            }
+        }
+    }
+    st.regex_allowed = !is_tpl
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+    if !is_tpl {
+        vue_js_for_mark_ready(mut st)
+    }
+}
+
+priv fn vue_js_on_spread(mut st: VueJsRegexState) {
+    st.regex_allowed = true
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+    vue_js_for_mark_wait(mut st)
+}
+
+priv fn vue_js_on_dot(mut st: VueJsRegexState) {
+    st.regex_allowed = false
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = true
+    vue_js_for_mark_wait(mut st)
+}
+
+priv fn vue_js_on_inc_dec(mut st: VueJsRegexState) {
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+    vue_js_for_mark_wait(mut st)
+}
+
+priv fn vue_js_on_punct(mut st: VueJsRegexState, b: u8) {
+    st.regex_allowed = true
+    st.prev_was_ctrl_kw = false
+    st.for_kw_state = 0u8
+    st.after_dot = false
+    if b == 61u8 || b == 59u8 {
+        vue_js_for_mark_rhs(mut st)
+    } else {
+        vue_js_for_mark_wait(mut st)
+    }
 }
 
 priv fn vue_scan_js_regex_end(
@@ -4571,10 +4812,7 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
     let in_blk_cmt = false
     let brace_depth: u64 = 0u64
     let tpl_stack = Vec.new<u64>()
-    let regex_allowed = true
-    let prev_was_ctrl_kw = false
-    let after_dot = false
-    let paren_ctrl = Vec.new<bool>()
+    let st = vue_js_regex_state_new()
 
     while k < n {
         let b = src[k]
@@ -4609,17 +4847,13 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
                 tpl_stack.push(brace_depth)
                 brace_depth = 0u64
                 quote = 0u8
-                regex_allowed = true
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_open_brace(mut st, true)
                 k = k + 2u64
                 continue
             }
             if b == quote {
                 quote = 0u8
-                regex_allowed = false
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_literal_end(mut st)
             }
             k = k + 1u64
             continue
@@ -4643,29 +4877,23 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
             k = k + 2u64
             continue
         }
-        if b == 47u8 && regex_allowed {
+        if b == 47u8 && st.regex_allowed {
             if vue_scan_js_regex_end(src, k, "template", false) is .Some((_, end_after_flags)) {
-                regex_allowed = false
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_literal_end(mut st)
                 k = end_after_flags
                 continue
             }
         }
         if b == 123u8 {
             brace_depth = brace_depth + 1u64
-            regex_allowed = true
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_open_brace(mut st, false)
             k = k + 1u64
             continue
         }
         if b == 125u8 {
             if brace_depth > 0u64 {
                 brace_depth = brace_depth - 1u64
-                regex_allowed = true
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_close_brace(mut st, false)
                 k = k + 1u64
                 continue
             }
@@ -4676,18 +4904,14 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
                     std.NotFound => 0u64,
                 }
                 quote = 96u8
-                regex_allowed = false
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_close_brace(mut st, true)
                 k = k + 1u64
                 continue
             }
             if k + 1u64 < n && src[k + 1u64] == 125u8 {
                 return .Some(k + 1u64)
             }
-            regex_allowed = true
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_punct(mut st, b)
             k = k + 1u64
             continue
         }
@@ -4700,14 +4924,7 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
             while word_end < n && vue_is_js_ident_char(src[word_end]) {
                 word_end = word_end + 1u64
             }
-            if !after_dot {
-                regex_allowed = vue_is_js_regex_prefix_kw(src, k, word_end)
-                prev_was_ctrl_kw = vue_is_js_ctrl_kw(src, k, word_end)
-            } else {
-                regex_allowed = false
-                prev_was_ctrl_kw = false
-            }
-            after_dot = false
+            vue_js_on_ident(mut st, src, k, word_end)
             k = word_end
             continue
         }
@@ -4716,62 +4933,46 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
             while num_end < n && vue_is_js_ident_char(src[num_end]) {
                 num_end = num_end + 1u64
             }
-            regex_allowed = false
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_literal_end(mut st)
             k = num_end
             continue
         }
         if b == 40u8 {
-            paren_ctrl.push(prev_was_ctrl_kw)
-            regex_allowed = true
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_open_paren(mut st)
             k = k + 1u64
             continue
         }
         if b == 41u8 {
-            let is_ctrl = try {
-                paren_ctrl.pop()?
-            } catch {
-                std.NotFound => false,
-            }
-            regex_allowed = is_ctrl
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_close_paren(mut st)
+            k = k + 1u64
+            continue
+        }
+        if b == 91u8 {
+            vue_js_on_open_bracket(mut st)
             k = k + 1u64
             continue
         }
         if b == 93u8 {
-            regex_allowed = false
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_close_bracket(mut st)
             k = k + 1u64
             continue
         }
         if b == 46u8 {
             if k + 2u64 < n && src[k + 1u64] == 46u8 && src[k + 2u64] == 46u8 {
-                regex_allowed = true
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_spread(mut st)
                 k = k + 3u64
                 continue
             }
-            regex_allowed = false
-            prev_was_ctrl_kw = false
-            after_dot = true
+            vue_js_on_dot(mut st)
             k = k + 1u64
             continue
         }
         if (b == 43u8 || b == 45u8) && k + 1u64 < n && src[k + 1u64] == b {
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_inc_dec(mut st)
             k = k + 2u64
             continue
         }
-        regex_allowed = true
-        prev_was_ctrl_kw = false
-        after_dot = false
+        vue_js_on_punct(mut st, b)
         k = k + 1u64
     }
     .None
@@ -4815,10 +5016,7 @@ priv fn vue_consume_script_block(
     let line_cmt_start: u64 = 0u64
     let brace_depth: u64 = 0u64
     let tpl_stack = Vec.new<u64>()
-    let regex_allowed = true
-    let prev_was_ctrl_kw = false
-    let after_dot = false
-    let paren_ctrl = Vec.new<bool>()
+    let st = vue_js_regex_state_new()
 
     while i < n {
         if src[i] == 60u8 {
@@ -4861,9 +5059,7 @@ priv fn vue_consume_script_block(
                 tpl_stack.push(brace_depth)
                 brace_depth = 0u64
                 js_state = 0u8
-                regex_allowed = true
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_open_brace(mut st, true)
                 i = i + 2u64
                 continue
             }
@@ -4872,7 +5068,7 @@ priv fn vue_consume_script_block(
                 line_has_code = false
                 if js_state != 3u8 && !js_esc {
                     js_state = 0u8
-                    regex_allowed = false
+                    vue_js_on_literal_end(mut st)
                 }
                 js_esc = false
             } else {
@@ -4888,9 +5084,7 @@ priv fn vue_consume_script_block(
                     || (js_state == 3u8 && b == 96u8)
                 {
                     js_state = 0u8
-                    regex_allowed = false
-                    prev_was_ctrl_kw = false
-                    after_dot = false
+                    vue_js_on_literal_end(mut st)
                 }
             }
             i = i + 1u64
@@ -4911,7 +5105,7 @@ priv fn vue_consume_script_block(
             i = i + 2u64
             continue
         }
-        if b == 47u8 && regex_allowed {
+        if b == 47u8 && st.regex_allowed {
             if vue_scan_js_regex_end(src, i, "script", true) is .Some((close_slash, end_after_flags)) {
                 out.push_byte(47u8)
                 for m in (i + 1u64)..close_slash {
@@ -4922,9 +5116,7 @@ priv fn vue_consume_script_block(
                     out.push_byte(src[m])
                 }
                 line_has_code = true
-                regex_allowed = false
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_literal_end(mut st)
                 i = end_after_flags
                 continue
             }
@@ -4933,9 +5125,7 @@ priv fn vue_consume_script_block(
             out.push_byte(b)
             line_has_code = true
             js_state = if b == 39u8 { 1u8 } else if b == 34u8 { 2u8 } else { 3u8 }
-            regex_allowed = false
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_literal_end(mut st)
             i = i + 1u64
             continue
         }
@@ -4956,14 +5146,7 @@ priv fn vue_consume_script_block(
                 out.push_byte(src[m])
             }
             line_has_code = true
-            if !after_dot {
-                regex_allowed = vue_is_js_regex_prefix_kw(src, i, word_end)
-                prev_was_ctrl_kw = vue_is_js_ctrl_kw(src, i, word_end)
-            } else {
-                regex_allowed = false
-                prev_was_ctrl_kw = false
-            }
-            after_dot = false
+            vue_js_on_ident(mut st, src, i, word_end)
             i = word_end
             continue
         }
@@ -4976,9 +5159,7 @@ priv fn vue_consume_script_block(
                 out.push_byte(src[m])
             }
             line_has_code = true
-            regex_allowed = false
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_literal_end(mut st)
             i = num_end
             continue
         }
@@ -4986,9 +5167,7 @@ priv fn vue_consume_script_block(
             out.push_byte(b)
             line_has_code = true
             brace_depth = brace_depth + 1u64
-            regex_allowed = true
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_open_brace(mut st, false)
             i = i + 1u64
             continue
         }
@@ -4997,7 +5176,7 @@ priv fn vue_consume_script_block(
             line_has_code = true
             if brace_depth > 0u64 {
                 brace_depth = brace_depth - 1u64
-                regex_allowed = true
+                vue_js_on_close_brace(mut st, false)
             } else if !tpl_stack.is_empty() {
                 brace_depth = try {
                     tpl_stack.pop()?
@@ -5005,45 +5184,38 @@ priv fn vue_consume_script_block(
                     std.NotFound => 0u64,
                 }
                 js_state = 3u8
-                regex_allowed = false
+                vue_js_on_close_brace(mut st, true)
             } else {
-                regex_allowed = true
+                vue_js_on_punct(mut st, b)
             }
-            prev_was_ctrl_kw = false
-            after_dot = false
             i = i + 1u64
             continue
         }
         if b == 40u8 {
             out.push_byte(b)
             line_has_code = true
-            paren_ctrl.push(prev_was_ctrl_kw)
-            regex_allowed = true
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_open_paren(mut st)
             i = i + 1u64
             continue
         }
         if b == 41u8 {
             out.push_byte(b)
             line_has_code = true
-            let is_ctrl = try {
-                paren_ctrl.pop()?
-            } catch {
-                std.NotFound => false,
-            }
-            regex_allowed = is_ctrl
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_close_paren(mut st)
+            i = i + 1u64
+            continue
+        }
+        if b == 91u8 {
+            out.push_byte(b)
+            line_has_code = true
+            vue_js_on_open_bracket(mut st)
             i = i + 1u64
             continue
         }
         if b == 93u8 {
             out.push_byte(b)
             line_has_code = true
-            regex_allowed = false
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_close_bracket(mut st)
             i = i + 1u64
             continue
         }
@@ -5053,17 +5225,13 @@ priv fn vue_consume_script_block(
                 out.push_byte(46u8)
                 out.push_byte(46u8)
                 line_has_code = true
-                regex_allowed = true
-                prev_was_ctrl_kw = false
-                after_dot = false
+                vue_js_on_spread(mut st)
                 i = i + 3u64
                 continue
             }
             out.push_byte(b)
             line_has_code = true
-            regex_allowed = false
-            prev_was_ctrl_kw = false
-            after_dot = true
+            vue_js_on_dot(mut st)
             i = i + 1u64
             continue
         }
@@ -5071,16 +5239,13 @@ priv fn vue_consume_script_block(
             out.push_byte(b)
             out.push_byte(b)
             line_has_code = true
-            prev_was_ctrl_kw = false
-            after_dot = false
+            vue_js_on_inc_dec(mut st)
             i = i + 2u64
             continue
         }
         out.push_byte(b)
         line_has_code = true
-        regex_allowed = true
-        prev_was_ctrl_kw = false
-        after_dot = false
+        vue_js_on_punct(mut st, b)
         i = i + 1u64
     }
     n
