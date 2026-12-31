@@ -1485,6 +1485,12 @@ priv fn t33_5_vue_sfc_script_extraction_edge_cases() -> Result<str, str>
         let clean_mustache_close_trap = "<template>{{ \"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\" }}</template><script setup>0</script>"
         let clean_docs_custom_block = "<docs><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></docs><script setup>0</script>"
         let clean_i18n_custom_block = "<i18n lang=\"json\">{\"ex\":\"<script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\"}</i18n><script setup>0</script>"
+        let adj_regex_bad = "<script>/'/</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let mustache_regex_open_bad = "<template>{{ /'/.test(\"<template>\") }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let template_lang_md_bad = "<template lang=\"md\">`<template>`</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let v_pre_mustache_bad = "<template><p v-pre>{{</p></template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script><!--}}-->"
+        let clean_mustache_regex_close = "<template>{{ /'/.test(\"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\") }}</template><script setup>0</script>"
+        let clean_unicode_custom_block = "<démo><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></démo><script setup>0</script>"
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("Inline.vue", inline_bad),
             ("OpenLine.vue", open_line_bad),
@@ -1494,11 +1500,17 @@ priv fn t33_5_vue_sfc_script_extraction_edge_cases() -> Result<str, str>
             ("AdjUnclosedBlock.vue", adj_unclosed_blk_bad),
             ("MustacheOpenDq.vue", mustache_open_dq_bad),
             ("MustacheOpenSq.vue", mustache_open_sq_bad),
+            ("AdjRegex.vue", adj_regex_bad),
+            ("MustacheRegexOpen.vue", mustache_regex_open_bad),
+            ("TemplateLangMd.vue", template_lang_md_bad),
+            ("VPreMustache.vue", v_pre_mustache_bad),
             ("clean_inline_guarded.vue", clean_inline_guarded),
             ("clean_non_script_traps.vue", clean_non_script_traps),
             ("clean_mustache_close_trap.vue", clean_mustache_close_trap),
             ("clean_docs_custom_block.vue", clean_docs_custom_block),
             ("clean_i18n_custom_block.vue", clean_i18n_custom_block),
+            ("clean_mustache_regex_close.vue", clean_mustache_regex_close),
+            ("clean_unicode_custom_block.vue", clean_unicode_custom_block),
         ])?
         let rep = scan_repo(ScanConfig {
             repo_path: dir.path(),
@@ -1515,6 +1527,10 @@ priv fn t33_5_vue_sfc_script_extraction_edge_cases() -> Result<str, str>
         let saw_adj_blk_l1 = false
         let saw_mustache_dq_l1 = false
         let saw_mustache_sq_l1 = false
+        let saw_adj_regex_l1 = false
+        let saw_mustache_regex_l1 = false
+        let saw_tpl_lang_md_l1 = false
+        let saw_v_pre_l1 = false
         let total_hits: u64 = 0u64
         for f in rep.findings {
             if path_basename(f.file).starts_with("clean_") {
@@ -1531,9 +1547,13 @@ priv fn t33_5_vue_sfc_script_extraction_edge_cases() -> Result<str, str>
                 if f.file == "AdjUnclosedBlock.vue" && f.line == 1u64 { saw_adj_blk_l1 = true }
                 if f.file == "MustacheOpenDq.vue" && f.line == 1u64 { saw_mustache_dq_l1 = true }
                 if f.file == "MustacheOpenSq.vue" && f.line == 1u64 { saw_mustache_sq_l1 = true }
+                if f.file == "AdjRegex.vue" && f.line == 1u64 { saw_adj_regex_l1 = true }
+                if f.file == "MustacheRegexOpen.vue" && f.line == 1u64 { saw_mustache_regex_l1 = true }
+                if f.file == "TemplateLangMd.vue" && f.line == 1u64 { saw_tpl_lang_md_l1 = true }
+                if f.file == "VPreMustache.vue" && f.line == 1u64 { saw_v_pre_l1 = true }
             }
         }
-        if total_hits != 9u64
+        if total_hits != 13u64
             || !saw_inline_l1
             || !saw_open_l2
             || !saw_close_l3
@@ -1543,10 +1563,14 @@ priv fn t33_5_vue_sfc_script_extraction_edge_cases() -> Result<str, str>
             || !saw_adj_blk_l1
             || !saw_mustache_dq_l1
             || !saw_mustache_sq_l1
+            || !saw_adj_regex_l1
+            || !saw_mustache_regex_l1
+            || !saw_tpl_lang_md_l1
+            || !saw_v_pre_l1
         {
-            return .Err("T33-5 FAIL: Vue SFC script extraction edge cases mismatch (total=${total_hits}, inline=${saw_inline_l1}, open=${saw_open_l2}, close=${saw_close_l3}, multi1=${saw_multi_l1}, multi7=${saw_multi_l7}, adjCmt=${saw_adj_cmt_l1}, adjBlk=${saw_adj_blk_l1}, musDq=${saw_mustache_dq_l1}, musSq=${saw_mustache_sq_l1}):\n${format_scan_text(rep)}")
+            return .Err("T33-5 FAIL: Vue SFC script extraction edge cases mismatch (total=${total_hits}, inline=${saw_inline_l1}, open=${saw_open_l2}, close=${saw_close_l3}, multi1=${saw_multi_l1}, multi7=${saw_multi_l7}, adjCmt=${saw_adj_cmt_l1}, adjBlk=${saw_adj_blk_l1}, musDq=${saw_mustache_dq_l1}, musSq=${saw_mustache_sq_l1}, adjRe=${saw_adj_regex_l1}, musRe=${saw_mustache_regex_l1}, tplMd=${saw_tpl_lang_md_l1}, vPre=${saw_v_pre_l1}):\n${format_scan_text(rep)}")
         }
-        .Ok("Vue SFC <script> extraction handles single-line, open-line, close-line, multi-block, adjacent // and unclosed /* comments, {{ ... }} mustache quotes, raw-text inner tags, and top-level custom blocks (<docs>/<i18n>) with exact 1-based line numbers and 0 FPs")
+        .Ok("Vue SFC <script> extraction handles single-line, open-line, close-line, multi-block, adjacent // and unclosed /* comments, JS regex literals in <script> and {{ ... }}, non-HTML <template lang>, v-pre, raw-text inner tags, and ASCII/Unicode top-level custom blocks with exact 1-based line numbers and 0 FPs")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }

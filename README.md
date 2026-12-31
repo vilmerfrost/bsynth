@@ -75,7 +75,7 @@ blood build --release -o bsynth    # needs Blood 0.0.28
 ./bsynth nightwatch --repo /path/to/repo --max-fixes 3 --dry-run --out-dir /tmp/nw
 ./bsynth explain SW_CACHE_LEAK                                        # plain-English guide, bad/good examples & suppression rules
 ./bsynth explain --list                                               # list all 36 built-in polyglot & dataflow rules
-./bsynth torture-check --all                                          # run the 32 adversarial checks
+./bsynth torture-check --all                                          # run the 33 adversarial checks
 ```
 
 `--json` works across every subcommand except `mcp`. `bsynth COMMAND --help` lists the flags, an example and the exit codes. `scan` and `pr-check` use the current directory when `--repo` is missing.

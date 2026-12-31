@@ -1433,3 +1433,106 @@ test "scan_vue_sfc_qa_recheck3_four_repros_and_variants" {
         assert rep.total_hazards == 4u64
     }
 }
+
+test "extract_vue_script_masked_handles_qa_recheck4_six_compiler_sfc_edge_cases" {
+    // 1. Regex literal with quote in adjacent <script>
+    let (m1, ok1) = extract_vue_script_masked("<script>/'/</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok1
+    assert m1 == "/ /; watch(id, async () => { rows.value = await fetchRows() })"
+
+    // 1b. Regex with escaped slash and char class containing quote + division stays division
+    let (m1b, ok1b) = extract_vue_script_masked("<script>const d = a / b / c; const r = /[/'\"]+\\//gi</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok1b
+    assert m1b.contains("const d = a / b / c;")
+    assert m1b.contains("; watch(id, async () =>")
+
+    // 2. Regex literal inside {{ ... }} mustache before "<template>"
+    let (m2, ok2) = extract_vue_script_masked("<template>{{ /'/.test(\"<template>\") }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok2
+    assert m2 == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    // 3. Non-HTML <template lang="md"> (and pug/single-quoted/unquoted) treated as raw block; lang="html" stays HTML
+    let (m3, ok3) = extract_vue_script_masked("<template lang=\"md\">`<template>`</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>")
+    assert ok3
+    assert m3 == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    let (m3p, ok3p) = extract_vue_script_masked("<template lang='pug'>\n  <template>\n</template>\n<script setup>const onLine4 = 4</script>\n")
+    assert ok3p
+    let lines3p = m3p.lines()
+    assert lines3p.len() == 4u64
+    assert lines3p[3u64] == "const onLine4 = 4"
+
+    let (m3h, ok3h) = extract_vue_script_masked("<template lang=\"html\"><div title=\"</template>\">\"<script setup>bad()</script>\"</div></template><script setup>0</script>")
+    assert ok3h
+    assert m3h == "0"
+
+    // 4. v-pre disables {{ interpolation inside <template> (including nested + void elements)
+    let (m4, ok4) = extract_vue_script_masked("<template><p v-pre>{{</p></template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script><!--}}-->")
+    assert ok4
+    assert m4 == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    let (m4n, ok4n) = extract_vue_script_masked("<template><div v-pre><span>{{</span><br>{{</div>{{ \"</template>\" }}</template><script setup>0</script>")
+    assert ok4n
+    assert m4n == "0"
+
+    // 4b. Unclosed {{ without v-pre still never scans past bare </template>
+    let (m4u, ok4u) = extract_vue_script_masked("<template><p>{{</p></template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script><!--}}-->")
+    assert ok4u
+    assert m4u == "watch(id, async () => { rows.value = await fetchRows() })"
+
+    // 5. Regex literal inside {{ ... }} mustache before "</template><script setup>..."
+    let (m5, ok5) = extract_vue_script_masked("<template>{{ /'/.test(\"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\") }}</template><script setup>0</script>")
+    assert ok5
+    assert m5 == "0"
+
+    // 6. Unicode custom block tag names (<démo>, <日本語>) skipped as raw blocks
+    let (m6, ok6) = extract_vue_script_masked("<démo><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></démo><script setup>0</script>")
+    assert ok6
+    assert m6 == "0"
+
+    let (m6u, ok6u) = extract_vue_script_masked("<日本語><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></日本語><script setup>0</script>")
+    assert ok6u
+    assert m6u == "0"
+}
+
+test "scan_vue_sfc_qa_recheck4_six_exact_repros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-vue-recheck4-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let case1 = "<script>/'/</script><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let case2 = "<template>{{ /'/.test(\"<template>\") }}</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let case3 = "<template lang=\"md\">`<template>`</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>"
+        let case4 = "<template><p v-pre>{{</p></template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script><!--}}-->"
+        let case5 = "<template>{{ /'/.test(\"</template><script setup>watch(id, async () => { rows.value = await fetchRows() })</script>\") }}</template><script setup>0</script>"
+        let case6 = "<démo><script setup>watch(id, async () => { rows.value = await fetchRows() })</script></démo><script setup>0</script>"
+
+        std.sys.write_text(dir.join("Case1RegexAdjScript.vue")?, case1)?
+        std.sys.write_text(dir.join("Case2RegexMustacheOpen.vue")?, case2)?
+        std.sys.write_text(dir.join("Case3TemplateLangMd.vue")?, case3)?
+        std.sys.write_text(dir.join("Case4VPreUnclosedMustache.vue")?, case4)?
+        std.sys.write_text(dir.join("clean_case5_regex_mustache_close.vue")?, case5)?
+        std.sys.write_text(dir.join("clean_case6_unicode_custom_block.vue")?, case6)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_c1 = false
+        let saw_c2 = false
+        let saw_c3 = false
+        let saw_c4 = false
+        for f in rep.findings {
+            assert !f.file.starts_with("clean_")
+            if f.file == "Case1RegexAdjScript.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c1 = true }
+            if f.file == "Case2RegexMustacheOpen.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c2 = true }
+            if f.file == "Case3TemplateLangMd.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c3 = true }
+            if f.file == "Case4VPreUnclosedMustache.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 1u64 { saw_c4 = true }
+        }
+        assert saw_c1 && saw_c2 && saw_c3 && saw_c4
+        assert rep.total_hazards == 4u64
+    }
+}

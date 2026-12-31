@@ -4221,13 +4221,50 @@ priv fn vue_skip_html_comment(
     n
 }
 
+priv fn vue_is_tag_start(b: u8) -> bool {
+    vue_is_ascii_alpha(b) || b >= 128u8
+}
+
 priv fn vue_is_tag_name_char(b: u8) -> bool {
     vue_is_ascii_alpha(b)
+        || b >= 128u8
         || (b >= 48u8 && b <= 57u8)
         || b == 45u8
         || b == 95u8
         || b == 58u8
         || b == 46u8
+}
+
+priv fn vue_slice_eq(src: [u8], start: u64, end: u64, pat: str) -> bool {
+    let tlen = end - start
+    if tlen != pat.len() {
+        return false
+    }
+    for j in 0..tlen {
+        if src[start + j] != pat.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vue_tag_slices_eq_ci(
+    src: [u8],
+    a_start: u64,
+    a_end: u64,
+    b_start: u64,
+    b_end: u64,
+) -> bool {
+    let len = a_end - a_start
+    if len != b_end - b_start {
+        return false
+    }
+    for j in 0..len {
+        if vue_ascii_lower_byte(src[a_start + j]) != vue_ascii_lower_byte(src[b_start + j]) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn vue_match_close_tag_slice(
@@ -4307,6 +4344,230 @@ priv fn vue_is_template_raw_tag(src: [u8], tag_start: u64, tag_end: u64) -> bool
         || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "noscript")
 }
 
+priv fn vue_is_html_void_tag(src: [u8], tag_start: u64, tag_end: u64) -> bool {
+    vue_tag_eq_ascii_ci(src, tag_start, tag_end, "area")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "base")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "br")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "col")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "embed")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "hr")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "img")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "input")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "link")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "meta")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "param")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "source")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "track")
+        || vue_tag_eq_ascii_ci(src, tag_start, tag_end, "wbr")
+}
+
+priv fn vue_parse_next_attr(
+    src: [u8],
+    pos: u64,
+    gt: u64,
+) -> Option<(u64, u64, u64, u64, u64)> {
+    let k = pos
+    while k < gt && (vue_is_ascii_ws(src[k]) || src[k] == 47u8) {
+        k = k + 1u64
+    }
+    if k >= gt {
+        return .None
+    }
+    let name_start = k
+    while k < gt && !vue_is_ascii_ws(src[k]) && src[k] != 61u8 && src[k] != 47u8 {
+        k = k + 1u64
+    }
+    let name_end = k
+    while k < gt && vue_is_ascii_ws(src[k]) {
+        k = k + 1u64
+    }
+    let val_start = k
+    let val_end = k
+    if k < gt && src[k] == 61u8 {
+        k = k + 1u64
+        while k < gt && vue_is_ascii_ws(src[k]) {
+            k = k + 1u64
+        }
+        if k < gt && (src[k] == 34u8 || src[k] == 39u8) {
+            let q = src[k]
+            k = k + 1u64
+            val_start = k
+            while k < gt && src[k] != q {
+                k = k + 1u64
+            }
+            val_end = k
+            if k < gt && src[k] == q {
+                k = k + 1u64
+            }
+        } else {
+            val_start = k
+            while k < gt && !vue_is_ascii_ws(src[k]) && !(src[k] == 47u8 && k + 1u64 == gt) {
+                k = k + 1u64
+            }
+            val_end = k
+        }
+    }
+    .Some((name_start, name_end, val_start, val_end, k))
+}
+
+priv fn vue_open_tag_is_non_html_lang(src: [u8], attr_start: u64, gt: u64) -> bool {
+    let k = attr_start
+    while k < gt {
+        let .Some((ns, ne, vs, ve, next_k)) = vue_parse_next_attr(src, k, gt) else {
+            break
+        }
+        k = next_k
+        if vue_tag_eq_ascii_ci(src, ns, ne, "lang") {
+            let a = vs
+            let b = ve
+            while a < b && vue_is_ascii_ws(src[a]) {
+                a = a + 1u64
+            }
+            while b > a && vue_is_ascii_ws(src[b - 1u64]) {
+                b = b - 1u64
+            }
+            if b > a && !vue_tag_eq_ascii_ci(src, a, b, "html") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn vue_open_tag_has_attr(src: [u8], attr_start: u64, gt: u64, attr_lower: str) -> bool {
+    let k = attr_start
+    while k < gt {
+        let .Some((ns, ne, _, _, next_k)) = vue_parse_next_attr(src, k, gt) else {
+            break
+        }
+        k = next_k
+        if vue_tag_eq_ascii_ci(src, ns, ne, attr_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vue_pop_v_pre_tag(
+    src: [u8],
+    tag_start: u64,
+    tag_end: u64,
+    mut v_pre_stack: Vec<(u64, u64)>,
+) {
+    let idx = v_pre_stack.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let (s, e) = v_pre_stack[idx]
+        if vue_tag_slices_eq_ci(src, s, e, tag_start, tag_end) {
+            while v_pre_stack.len() > idx {
+                let _ = try {
+                    v_pre_stack.pop()?
+                } catch {
+                    std.NotFound => (0u64, 0u64),
+                }
+            }
+            return
+        }
+    }
+}
+
+priv fn vue_is_js_ident_start(b: u8) -> bool {
+    vue_is_ascii_alpha(b) || b == 95u8 || b == 36u8 || b >= 128u8
+}
+
+priv fn vue_is_js_ident_char(b: u8) -> bool {
+    vue_is_js_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn vue_is_js_regex_prefix_kw(src: [u8], start: u64, end: u64) -> bool {
+    vue_slice_eq(src, start, end, "return")
+        || vue_slice_eq(src, start, end, "case")
+        || vue_slice_eq(src, start, end, "throw")
+        || vue_slice_eq(src, start, end, "else")
+        || vue_slice_eq(src, start, end, "do")
+        || vue_slice_eq(src, start, end, "in")
+        || vue_slice_eq(src, start, end, "instanceof")
+        || vue_slice_eq(src, start, end, "typeof")
+        || vue_slice_eq(src, start, end, "void")
+        || vue_slice_eq(src, start, end, "delete")
+        || vue_slice_eq(src, start, end, "new")
+        || vue_slice_eq(src, start, end, "await")
+        || vue_slice_eq(src, start, end, "yield")
+        || vue_slice_eq(src, start, end, "of")
+        || vue_slice_eq(src, start, end, "export")
+        || vue_slice_eq(src, start, end, "default")
+}
+
+priv fn vue_is_js_ctrl_kw(src: [u8], start: u64, end: u64) -> bool {
+    vue_slice_eq(src, start, end, "if")
+        || vue_slice_eq(src, start, end, "while")
+        || vue_slice_eq(src, start, end, "for")
+        || vue_slice_eq(src, start, end, "with")
+}
+
+priv fn vue_scan_js_regex_end(
+    src: [u8],
+    pos: u64,
+    stop_close_tag: str,
+    stop_in_class: bool,
+) -> Option<(u64, u64)> {
+    let n = src.len()
+    if pos + 1u64 >= n || src[pos] != 47u8 {
+        return .None
+    }
+    let nxt = src[pos + 1u64]
+    if nxt == 47u8 || nxt == 42u8 || nxt == 10u8 || nxt == 13u8 {
+        return .None
+    }
+    let k = pos + 1u64
+    let esc = false
+    let in_class = false
+    while k < n {
+        if !stop_close_tag.is_empty()
+            && (stop_in_class || !in_class)
+            && src[k] == 60u8
+            && vue_match_close_tag(src, k, stop_close_tag).is_some()
+        {
+            return .None
+        }
+        let b = src[k]
+        if b == 10u8 || b == 13u8 {
+            return .None
+        }
+        if esc {
+            esc = false
+            k = k + 1u64
+            continue
+        }
+        if b == 92u8 {
+            esc = true
+            k = k + 1u64
+            continue
+        }
+        if in_class {
+            if b == 93u8 {
+                in_class = false
+            }
+            k = k + 1u64
+            continue
+        }
+        if b == 91u8 {
+            in_class = true
+            k = k + 1u64
+            continue
+        }
+        if b == 47u8 {
+            let end = k + 1u64
+            while end < n && vue_is_ascii_alpha(src[end]) {
+                end = end + 1u64
+            }
+            return .Some((k, end))
+        }
+        k = k + 1u64
+    }
+    .None
+}
+
 priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
     let n = src.len()
     let k = pos + 2u64
@@ -4316,6 +4577,10 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
     let in_blk_cmt = false
     let brace_depth: u64 = 0u64
     let tpl_stack = Vec.new<u64>()
+    let regex_allowed = true
+    let prev_was_ctrl_kw = false
+    let after_dot = false
+    let paren_ctrl = Vec.new<bool>()
 
     while k < n {
         let b = src[k]
@@ -4350,14 +4615,24 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
                 tpl_stack.push(brace_depth)
                 brace_depth = 0u64
                 quote = 0u8
+                regex_allowed = true
+                prev_was_ctrl_kw = false
+                after_dot = false
                 k = k + 2u64
                 continue
             }
             if b == quote {
                 quote = 0u8
+                regex_allowed = false
+                prev_was_ctrl_kw = false
+                after_dot = false
             }
             k = k + 1u64
             continue
+        }
+        // Unclosed `{{` inside `<template>` never scans past a bare `</template>` close tag.
+        if b == 60u8 && vue_match_close_tag(src, k, "template").is_some() {
+            return .None
         }
         if b == 39u8 || b == 34u8 || b == 96u8 {
             quote = b
@@ -4374,14 +4649,29 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
             k = k + 2u64
             continue
         }
+        if b == 47u8 && regex_allowed {
+            if vue_scan_js_regex_end(src, k, "template", false) is .Some((_, end_after_flags)) {
+                regex_allowed = false
+                prev_was_ctrl_kw = false
+                after_dot = false
+                k = end_after_flags
+                continue
+            }
+        }
         if b == 123u8 {
             brace_depth = brace_depth + 1u64
+            regex_allowed = true
+            prev_was_ctrl_kw = false
+            after_dot = false
             k = k + 1u64
             continue
         }
         if b == 125u8 {
             if brace_depth > 0u64 {
                 brace_depth = brace_depth - 1u64
+                regex_allowed = true
+                prev_was_ctrl_kw = false
+                after_dot = false
                 k = k + 1u64
                 continue
             }
@@ -4392,13 +4682,95 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
                     std.NotFound => 0u64,
                 }
                 quote = 96u8
+                regex_allowed = false
+                prev_was_ctrl_kw = false
+                after_dot = false
                 k = k + 1u64
                 continue
             }
             if k + 1u64 < n && src[k + 1u64] == 125u8 {
                 return .Some(k + 1u64)
             }
+            regex_allowed = true
+            prev_was_ctrl_kw = false
+            after_dot = false
+            k = k + 1u64
+            continue
         }
+        if vue_is_ascii_ws(b) {
+            k = k + 1u64
+            continue
+        }
+        if vue_is_js_ident_start(b) {
+            let word_end = k + 1u64
+            while word_end < n && vue_is_js_ident_char(src[word_end]) {
+                word_end = word_end + 1u64
+            }
+            if !after_dot {
+                regex_allowed = vue_is_js_regex_prefix_kw(src, k, word_end)
+                prev_was_ctrl_kw = vue_is_js_ctrl_kw(src, k, word_end)
+            } else {
+                regex_allowed = false
+                prev_was_ctrl_kw = false
+            }
+            after_dot = false
+            k = word_end
+            continue
+        }
+        if b >= 48u8 && b <= 57u8 {
+            let num_end = k + 1u64
+            while num_end < n && vue_is_js_ident_char(src[num_end]) {
+                num_end = num_end + 1u64
+            }
+            regex_allowed = false
+            prev_was_ctrl_kw = false
+            after_dot = false
+            k = num_end
+            continue
+        }
+        if b == 40u8 {
+            paren_ctrl.push(prev_was_ctrl_kw)
+            regex_allowed = true
+            prev_was_ctrl_kw = false
+            after_dot = false
+            k = k + 1u64
+            continue
+        }
+        if b == 41u8 {
+            let is_ctrl = try {
+                paren_ctrl.pop()?
+            } catch {
+                std.NotFound => false,
+            }
+            regex_allowed = is_ctrl
+            prev_was_ctrl_kw = false
+            after_dot = false
+            k = k + 1u64
+            continue
+        }
+        if b == 93u8 {
+            regex_allowed = false
+            prev_was_ctrl_kw = false
+            after_dot = false
+            k = k + 1u64
+            continue
+        }
+        if b == 46u8 {
+            regex_allowed = false
+            prev_was_ctrl_kw = false
+            after_dot = true
+            k = k + 1u64
+            continue
+        }
+        if (b == 43u8 || b == 45u8) && k + 1u64 < n && src[k + 1u64] == b {
+            prev_was_ctrl_kw = false
+            after_dot = false
+            k = k + 2u64
+            continue
+        }
+        regex_allowed = true
+        prev_was_ctrl_kw = false
+        after_dot = false
         k = k + 1u64
     }
     .None
@@ -4407,6 +4779,7 @@ priv fn vue_find_mustache_end(src: [u8], pos: u64) -> Option<u64> {
 priv fn vue_finish_script_block(
     mut out: std.bytes.Bytes,
     js_state: u8,
+    js_esc: bool,
     line_cmt_start: u64,
 ) {
     if js_state == 4u8 {
@@ -4418,119 +4791,300 @@ priv fn vue_finish_script_block(
         }
     } else if js_state == 5u8 {
         out.push_str(" */ ")
+    } else if js_state == 1u8 || js_state == 2u8 || js_state == 3u8 {
+        if js_esc {
+            out.push_byte(32u8)
+        }
+        let q: u8 = if js_state == 1u8 { 39u8 } else if js_state == 2u8 { 34u8 } else { 96u8 }
+        out.push_byte(q)
+        out.push_byte(32u8)
     }
 }
 
-priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
-    let n = raw_text.len()
-    let src: [u8] = raw_text
-    let out = std.bytes.Bytes.with_capacity(n)
-    let in_script = false
-    let script_js_state: u8 = 0u8
-    let script_js_esc = false
-    let script_line_cmt_start: u64 = 0u64
-    let template_depth: u64 = 0u64
-    let found_script = false
-    let line_has_code = false
-    let i: u64 = 0u64
+priv fn vue_consume_script_block(
+    src: [u8],
+    start: u64,
+    mut out: std.bytes.Bytes,
+    mut line_has_code: bool,
+) -> u64 {
+    let n = src.len()
+    let i = start
+    let js_state: u8 = 0u8
+    let js_esc = false
+    let line_cmt_start: u64 = 0u64
+    let brace_depth: u64 = 0u64
+    let tpl_stack = Vec.new<u64>()
+    let regex_allowed = true
+    let prev_was_ctrl_kw = false
+    let after_dot = false
+    let paren_ctrl = Vec.new<bool>()
 
     while i < n {
-        if in_script {
-            if src[i] == 60u8 {
-                if vue_match_close_tag(src, i, "script") is .Some(gt) {
-                    vue_finish_script_block(mut out, script_js_state, script_line_cmt_start)
-                    vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
-                    in_script = false
-                    script_js_state = 0u8
-                    script_js_esc = false
-                    script_line_cmt_start = 0u64
-                    i = gt + 1u64
-                    continue
-                }
+        if src[i] == 60u8 {
+            if vue_match_close_tag(src, i, "script") is .Some(gt) {
+                vue_finish_script_block(mut out, js_state, js_esc, line_cmt_start)
+                vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
+                return gt + 1u64
             }
-            let b = src[i]
-            if script_js_state == 4u8 {
-                out.push_byte(b)
-                if b == 10u8 {
-                    script_js_state = 0u8
-                    line_has_code = false
-                }
-                i = i + 1u64
-                continue
+        }
+        let b = src[i]
+        if js_state == 4u8 {
+            out.push_byte(b)
+            if b == 10u8 {
+                js_state = 0u8
+                line_has_code = false
             }
-            if script_js_state == 5u8 {
-                if b == 42u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
-                    out.push_byte(42u8)
-                    out.push_byte(47u8)
-                    script_js_state = 0u8
-                    i = i + 2u64
-                } else {
-                    out.push_byte(b)
-                    if b == 10u8 {
-                        line_has_code = false
-                    }
-                    i = i + 1u64
-                }
-                continue
-            }
-            if script_js_state == 1u8 || script_js_state == 2u8 || script_js_state == 3u8 {
-                out.push_byte(b)
-                if b == 10u8 {
-                    line_has_code = false
-                    if script_js_state != 3u8 && !script_js_esc {
-                        script_js_state = 0u8
-                    }
-                    script_js_esc = false
-                } else {
-                    if b != 13u8 && b != 32u8 && b != 9u8 {
-                        line_has_code = true
-                    }
-                    if script_js_esc {
-                        script_js_esc = false
-                    } else if b == 92u8 {
-                        script_js_esc = true
-                    } else if (script_js_state == 1u8 && b == 39u8)
-                        || (script_js_state == 2u8 && b == 34u8)
-                        || (script_js_state == 3u8 && b == 96u8)
-                    {
-                        script_js_state = 0u8
-                    }
-                }
-                i = i + 1u64
-                continue
-            }
-            if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
-                script_line_cmt_start = out.len()
-                script_js_state = 4u8
-                out.push_byte(47u8)
-                out.push_byte(47u8)
-                i = i + 2u64
-                continue
-            }
-            if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 42u8 {
-                script_js_state = 5u8
-                out.push_byte(47u8)
+            i = i + 1u64
+            continue
+        }
+        if js_state == 5u8 {
+            if b == 42u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
                 out.push_byte(42u8)
+                out.push_byte(47u8)
+                js_state = 0u8
+                i = i + 2u64
+            } else {
+                out.push_byte(b)
+                if b == 10u8 {
+                    line_has_code = false
+                }
+                i = i + 1u64
+            }
+            continue
+        }
+        if js_state == 1u8 || js_state == 2u8 || js_state == 3u8 {
+            if js_state == 3u8 && !js_esc && b == 36u8 && i + 1u64 < n && src[i + 1u64] == 123u8 {
+                out.push_byte(36u8)
+                out.push_byte(123u8)
+                line_has_code = true
+                tpl_stack.push(brace_depth)
+                brace_depth = 0u64
+                js_state = 0u8
+                regex_allowed = true
+                prev_was_ctrl_kw = false
+                after_dot = false
                 i = i + 2u64
                 continue
             }
             out.push_byte(b)
             if b == 10u8 {
                 line_has_code = false
-            } else if b != 13u8 && b != 32u8 && b != 9u8 {
-                line_has_code = true
-                if b == 39u8 {
-                    script_js_state = 1u8
-                } else if b == 34u8 {
-                    script_js_state = 2u8
-                } else if b == 96u8 {
-                    script_js_state = 3u8
+                if js_state != 3u8 && !js_esc {
+                    js_state = 0u8
+                    regex_allowed = false
+                }
+                js_esc = false
+            } else {
+                if b != 13u8 && b != 32u8 && b != 9u8 {
+                    line_has_code = true
+                }
+                if js_esc {
+                    js_esc = false
+                } else if b == 92u8 {
+                    js_esc = true
+                } else if (js_state == 1u8 && b == 39u8)
+                    || (js_state == 2u8 && b == 34u8)
+                    || (js_state == 3u8 && b == 96u8)
+                {
+                    js_state = 0u8
+                    regex_allowed = false
+                    prev_was_ctrl_kw = false
+                    after_dot = false
                 }
             }
             i = i + 1u64
             continue
         }
+        if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
+            line_cmt_start = out.len()
+            js_state = 4u8
+            out.push_byte(47u8)
+            out.push_byte(47u8)
+            i = i + 2u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 42u8 {
+            js_state = 5u8
+            out.push_byte(47u8)
+            out.push_byte(42u8)
+            i = i + 2u64
+            continue
+        }
+        if b == 47u8 && regex_allowed {
+            if vue_scan_js_regex_end(src, i, "script", true) is .Some((close_slash, end_after_flags)) {
+                out.push_byte(47u8)
+                for m in (i + 1u64)..close_slash {
+                    out.push_byte(32u8)
+                }
+                out.push_byte(47u8)
+                for m in (close_slash + 1u64)..end_after_flags {
+                    out.push_byte(src[m])
+                }
+                line_has_code = true
+                regex_allowed = false
+                prev_was_ctrl_kw = false
+                after_dot = false
+                i = end_after_flags
+                continue
+            }
+        }
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            out.push_byte(b)
+            line_has_code = true
+            js_state = if b == 39u8 { 1u8 } else if b == 34u8 { 2u8 } else { 3u8 }
+            regex_allowed = false
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = i + 1u64
+            continue
+        }
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
+            out.push_byte(b)
+            if b == 10u8 {
+                line_has_code = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if vue_is_js_ident_start(b) {
+            let word_end = i + 1u64
+            while word_end < n && vue_is_js_ident_char(src[word_end]) {
+                word_end = word_end + 1u64
+            }
+            for m in i..word_end {
+                out.push_byte(src[m])
+            }
+            line_has_code = true
+            if !after_dot {
+                regex_allowed = vue_is_js_regex_prefix_kw(src, i, word_end)
+                prev_was_ctrl_kw = vue_is_js_ctrl_kw(src, i, word_end)
+            } else {
+                regex_allowed = false
+                prev_was_ctrl_kw = false
+            }
+            after_dot = false
+            i = word_end
+            continue
+        }
+        if b >= 48u8 && b <= 57u8 {
+            let num_end = i + 1u64
+            while num_end < n && vue_is_js_ident_char(src[num_end]) {
+                num_end = num_end + 1u64
+            }
+            for m in i..num_end {
+                out.push_byte(src[m])
+            }
+            line_has_code = true
+            regex_allowed = false
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = num_end
+            continue
+        }
+        if b == 123u8 {
+            out.push_byte(b)
+            line_has_code = true
+            brace_depth = brace_depth + 1u64
+            regex_allowed = true
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = i + 1u64
+            continue
+        }
+        if b == 125u8 {
+            out.push_byte(b)
+            line_has_code = true
+            if brace_depth > 0u64 {
+                brace_depth = brace_depth - 1u64
+                regex_allowed = true
+            } else if !tpl_stack.is_empty() {
+                brace_depth = try {
+                    tpl_stack.pop()?
+                } catch {
+                    std.NotFound => 0u64,
+                }
+                js_state = 3u8
+                regex_allowed = false
+            } else {
+                regex_allowed = true
+            }
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = i + 1u64
+            continue
+        }
+        if b == 40u8 {
+            out.push_byte(b)
+            line_has_code = true
+            paren_ctrl.push(prev_was_ctrl_kw)
+            regex_allowed = true
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = i + 1u64
+            continue
+        }
+        if b == 41u8 {
+            out.push_byte(b)
+            line_has_code = true
+            let is_ctrl = try {
+                paren_ctrl.pop()?
+            } catch {
+                std.NotFound => false,
+            }
+            regex_allowed = is_ctrl
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = i + 1u64
+            continue
+        }
+        if b == 93u8 {
+            out.push_byte(b)
+            line_has_code = true
+            regex_allowed = false
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = i + 1u64
+            continue
+        }
+        if b == 46u8 {
+            out.push_byte(b)
+            line_has_code = true
+            regex_allowed = false
+            prev_was_ctrl_kw = false
+            after_dot = true
+            i = i + 1u64
+            continue
+        }
+        if (b == 43u8 || b == 45u8) && i + 1u64 < n && src[i + 1u64] == b {
+            out.push_byte(b)
+            out.push_byte(b)
+            line_has_code = true
+            prev_was_ctrl_kw = false
+            after_dot = false
+            i = i + 2u64
+            continue
+        }
+        out.push_byte(b)
+        line_has_code = true
+        regex_allowed = true
+        prev_was_ctrl_kw = false
+        after_dot = false
+        i = i + 1u64
+    }
+    n
+}
 
+priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
+    let n = raw_text.len()
+    let src: [u8] = raw_text
+    let out = std.bytes.Bytes.with_capacity(n)
+    let template_depth: u64 = 0u64
+    let v_pre_stack = Vec.new<(u64, u64)>()
+    let found_script = false
+    let line_has_code = false
+    let i: u64 = 0u64
+
+    while i < n {
         // Skip HTML comments outside <script>/raw-text blocks (both top-level and inside <template>).
         if src[i] == 60u8 && i + 3u64 < n && src[i + 1u64] == 33u8 && src[i + 2u64] == 45u8 && src[i + 3u64] == 45u8 {
             i = vue_skip_html_comment(src, i, mut out, mut line_has_code)
@@ -4538,7 +5092,7 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
         }
 
         if template_depth > 0u64 {
-            if src[i] == 123u8 && i + 1u64 < n && src[i + 1u64] == 123u8 {
+            if v_pre_stack.is_empty() && src[i] == 123u8 && i + 1u64 < n && src[i + 1u64] == 123u8 {
                 if vue_find_mustache_end(src, i) is .Some(end_incl) {
                     vue_emit_newlines_range(src, i, end_incl, mut out, mut line_has_code)
                     i = end_incl + 1u64
@@ -4550,8 +5104,13 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
             if src[i] == 60u8 {
                 if vue_match_open_tag(src, i, "template") {
                     if vue_find_open_tag_end(src, i + 9u64, false) is .Some((gt, self_closing)) {
+                        let tag_start = i + 1u64
+                        let tag_end = i + 9u64
                         if !self_closing {
                             template_depth = template_depth + 1u64
+                            if !v_pre_stack.is_empty() || vue_open_tag_has_attr(src, tag_end, gt, "v-pre") {
+                                v_pre_stack.push((tag_start, tag_end))
+                            }
                         }
                         vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
                         i = gt + 1u64
@@ -4559,10 +5118,39 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
                     }
                 } else if vue_match_close_tag(src, i, "template") is .Some(gt) {
                     template_depth = template_depth - 1u64
+                    if template_depth == 0u64 {
+                        while !v_pre_stack.is_empty() {
+                            let _ = try {
+                                v_pre_stack.pop()?
+                            } catch {
+                                std.NotFound => (0u64, 0u64),
+                            }
+                        }
+                    } else if !v_pre_stack.is_empty() {
+                        vue_pop_v_pre_tag(src, i + 2u64, i + 10u64, mut v_pre_stack)
+                    }
                     vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
                     i = gt + 1u64
                     continue
-                } else if i + 1u64 < n && vue_is_ascii_alpha(src[i + 1u64]) {
+                } else if i + 2u64 < n && src[i + 1u64] == 47u8 && vue_is_tag_start(src[i + 2u64]) {
+                    let tag_start = i + 2u64
+                    let tag_end = tag_start
+                    while tag_end < n && vue_is_tag_name_char(src[tag_end]) {
+                        tag_end = tag_end + 1u64
+                    }
+                    let k = tag_end
+                    while k < n && vue_is_ascii_ws(src[k]) {
+                        k = k + 1u64
+                    }
+                    if k < n && src[k] == 62u8 {
+                        if !v_pre_stack.is_empty() {
+                            vue_pop_v_pre_tag(src, tag_start, tag_end, mut v_pre_stack)
+                        }
+                        vue_emit_newlines_range(src, i, k, mut out, mut line_has_code)
+                        i = k + 1u64
+                        continue
+                    }
+                } else if i + 1u64 < n && vue_is_tag_start(src[i + 1u64]) {
                     let tag_start = i + 1u64
                     let tag_end = tag_start
                     while tag_end < n && vue_is_tag_name_char(src[tag_end]) {
@@ -4570,12 +5158,18 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
                     }
                     if tag_end < n && vue_tag_delim(src[tag_end]) {
                         // Skip HTML start tags inside <template> so quoted attributes like
-                        // `title="</template>"` cannot close <template> prematurely, and skip
-                        // raw-text/RCDATA inner tags (`<textarea>`, `<script>`, `<style>`, etc.).
+                        // `title="</template>"` cannot close <template> prematurely, track `v-pre`,
+                        // and skip raw-text/RCDATA inner tags (`<textarea>`, `<script>`, `<style>`, etc.).
                         if vue_find_open_tag_end(src, tag_end, true) is .Some((gt, self_closing)) {
+                            let is_raw = vue_is_template_raw_tag(src, tag_start, tag_end)
+                            if !self_closing && !is_raw && !vue_is_html_void_tag(src, tag_start, tag_end) {
+                                if !v_pre_stack.is_empty() || vue_open_tag_has_attr(src, tag_end, gt, "v-pre") {
+                                    v_pre_stack.push((tag_start, tag_end))
+                                }
+                            }
                             vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
                             i = gt + 1u64
-                            if !self_closing && vue_is_template_raw_tag(src, tag_start, tag_end) {
+                            if !self_closing && is_raw {
                                 i = vue_skip_raw_block(src, i, tag_start, tag_end, mut out, mut line_has_code)
                             }
                             continue
@@ -4599,29 +5193,35 @@ priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
                     i = gt + 1u64
                     if !self_closing {
                         found_script = true
-                        in_script = true
-                        script_js_state = 0u8
-                        script_js_esc = false
-                        script_line_cmt_start = 0u64
                         if line_has_code {
                             out.push_byte(59u8)
                             out.push_byte(32u8)
                         }
+                        i = vue_consume_script_block(src, i, mut out, mut line_has_code)
                     }
                     continue
                 }
             } else if vue_match_open_tag(src, i, "template") {
                 if vue_find_open_tag_end(src, i + 9u64, false) is .Some((gt, self_closing)) {
+                    let tag_start = i + 1u64
+                    let tag_end = i + 9u64
+                    let is_raw_tpl = !self_closing && vue_open_tag_is_non_html_lang(src, tag_end, gt)
+                    let has_v_pre = !self_closing && !is_raw_tpl && vue_open_tag_has_attr(src, tag_end, gt, "v-pre")
                     vue_emit_newlines_range(src, i, gt, mut out, mut line_has_code)
                     i = gt + 1u64
-                    if !self_closing {
+                    if is_raw_tpl {
+                        i = vue_skip_raw_block(src, i, tag_start, tag_end, mut out, mut line_has_code)
+                    } else if !self_closing {
                         template_depth = 1u64
+                        if has_v_pre {
+                            v_pre_stack.push((tag_start, tag_end))
+                        }
                     }
                     continue
                 }
-            } else if i + 1u64 < n && vue_is_ascii_alpha(src[i + 1u64]) {
+            } else if i + 1u64 < n && vue_is_tag_start(src[i + 1u64]) {
                 // Any other top-level SFC block (`<style>`, `<docs>`, `<i18n>`, `<route>`,
-                // `<custom-block>`, etc.) is raw-text per @vue/compiler-sfc until `</name>`.
+                // `<custom-block>`, Unicode `<démo>`, etc.) is raw-text per @vue/compiler-sfc until `</name>`.
                 let tag_start = i + 1u64
                 let tag_end = tag_start
                 while tag_end < n && vue_is_tag_name_char(src[tag_end]) {
