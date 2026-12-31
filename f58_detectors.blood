@@ -38,7 +38,9 @@ priv fn f58_might_have_hazard(text: str, lang: SourceLang, rel_file: str) -> boo
         },
         .JsTs | .Vue => {
             if text.contains("localStorage") { return true }
-            if text.contains("await ") && (text.contains("AbortController") || text.contains("onUnmounted")
+            if text.contains("await ") && (text.contains("AbortController") || text.contains("AbortSignal")
+                || text.contains(".signal") || text.contains("signal")
+                || text.contains("onUnmounted")
                 || text.contains("onBeforeUnmount") || text.contains("onScopeDispose")
                 || text.contains("useEffect") || text.contains("useLayoutEffect") || text.contains("watch"))
             {
@@ -110,7 +112,8 @@ priv fn f58_py_bare_triple_start(trimmed: str) -> u8 {
     0u8
 }
 
-/// Strips single-line and multiline comments into clean `SourceLine` entries with original 1-based line numbers.
+/// Strips comments (and for JS/TS/Vue, masks regex literals while preserving `[...]` classes
+/// and `${...}` template expressions) into clean `SourceLine` entries with original 1-based line numbers.
 priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
     let eff_text = if lang == .Vue {
         let (masked, _) = extract_vue_script_masked(raw_text)
@@ -120,6 +123,20 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
     }
     let eff_lang = if lang == .Vue { SourceLang.JsTs } else { lang }
     let out = Vec.new<SourceLine>()
+    if eff_lang == .JsTs {
+        let cleaned = js_strip_comments_and_mask_regexes(eff_text)
+        let orig_lines = eff_text.lines()
+        let line_no: u64 = 0u64
+        for cln in cleaned.lines() {
+            line_no = line_no + 1u64
+            let code = cln.trim()
+            if !code.is_empty() {
+                let raw_ln = if line_no <= orig_lines.len() { orig_lines[line_no - 1u64] } else { cln }
+                out.push(SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() })
+            }
+        }
+        return out
+    }
     let in_blk = false
     let in_py_triple: u8 = 0u8
     let in_mid_triple: u8 = 0u8
@@ -188,7 +205,7 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
                 let masked = mask_blood_multiline_strings_line(raw_ln, mut blood_triple, mut blood_raw_hashes)
                 strip_block_comments_line(masked, mut in_blk)
             },
-            .JsTs | .Go | .Rust | .Sql => strip_block_comments_line(raw_ln, mut in_blk),
+            .Go | .Rust | .Sql => strip_block_comments_line(raw_ln, mut in_blk),
             _ => raw_ln.clone(),
         }
         let code = if eff_lang == .Sql {
@@ -197,6 +214,25 @@ priv fn f58_clean_lines(raw_text: str, lang: SourceLang) -> Vec<SourceLine> {
             strip_line_comment(no_blk, eff_lang).trim()
         }
         if !code.is_empty() {
+            out.push(SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() })
+        }
+    }
+    out
+}
+
+/// Code-only Python line cleaner that masks multiline triple-quoted strings (`"""..."""`,
+/// `'''...'''`, raw `r"""..."""`, and non-interpolation parts of `f"""..."""`) and `#` comments
+/// while preserving original line numbers and `{...}` f-string expressions.
+priv fn f58_clean_lines_py_code(raw_text: str) -> Vec<SourceLine> {
+    let masked = mask_python_triple_strings_and_comments(raw_text)
+    let raw_lines = raw_text.lines()
+    let out = Vec.new<SourceLine>()
+    let line_no: u64 = 0u64
+    for mln in masked.lines() {
+        line_no = line_no + 1u64
+        let code = mln.trim()
+        if !code.is_empty() {
+            let raw_ln = if line_no <= raw_lines.len() { raw_lines[line_no - 1u64] } else { mln }
             out.push(SourceLine { line_no, indent: indent_width(raw_ln), code, raw: raw_ln.trim() })
         }
     }
@@ -749,10 +785,63 @@ priv fn f58_is_signal_var_name(ident: str) -> bool {
         || low.starts_with("sig_")
 }
 
+priv fn f58_parse_js_fn_header_signal_params(
+    header_norm: str,
+    mut controllers: Vec<str>,
+    mut signal_params: Vec<str>,
+) {
+    let .Some(lp) = find_substr(header_norm, "(") else { return }
+    let n = header_norm.len()
+    let pdepth: i64 = 0i64
+    let rp = lp
+    for i in lp..n {
+        let b = header_norm.byte(i)
+        if b == 40u8 { pdepth += 1i64 }
+        else if b == 41u8 {
+            pdepth -= 1i64
+            if pdepth == 0i64 { rp = i; break }
+        }
+    }
+    if rp <= lp + 1u64 { return }
+    for part in lc_split_top_level_commas(header_norm[(lp + 1u64)..rp]) {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        if p.starts_with("...") { p = p[3..p.len()].trim() }
+        if find_substr(p, "=") is .Some(eq) {
+            p = p[0..eq].trim()
+        }
+        let name_part = p.clone()
+        let type_part = ""
+        if find_substr(p, ":") is .Some(cp) {
+            name_part = p[0..cp].trim()
+            type_part = p[(cp + 1u64)..p.len()].trim()
+        }
+        let is_optional = false
+        if name_part.ends_with("?") {
+            is_optional = true
+            name_part = name_part[0..(name_part.len() - 1u64)].trim()
+        }
+        let clean_name = f58_clean_ident_chain(name_part)
+        if clean_name.is_empty() || clean_name != name_part || clean_name.contains(".") { continue }
+        let type_low = to_ascii_lower(type_part)
+        if web_has_any_ident_word(type_low, ["abortcontroller"]) {
+            f58_push_unique_str(mut controllers, clean_name)
+        } else if !is_optional && web_has_any_ident_word(type_low, ["abortsignal"]) {
+            f58_push_unique_str(mut signal_params, clean_name)
+        } else if !is_optional {
+            let name_low = to_ascii_lower(clean_name)
+            if name_low == "signal" || name_low == "abortsignal" {
+                f58_push_unique_str(mut signal_params, clean_name)
+            }
+        }
+    }
+}
+
 priv fn f58_extract_awaited_signal_exprs(
     code_norm: str,
     controllers: Vec<str>,
     signal_aliases: Vec<(str, str)>,
+    signal_params: Vec<str>,
 ) -> Vec<str> {
     let raw = Vec.new<str>()
     let .Some(aw) = find_substr(code_norm, "await ") else { return raw }
@@ -827,7 +916,7 @@ priv fn f58_extract_awaited_signal_exprs(
                 let is_alias = for (al, _) in signal_aliases {
                     if al == chain { break true }
                 } else { false }
-                if is_alias || f58_is_signal_var_name(chain) {
+                if is_alias || signal_params.contains(chain) || f58_is_signal_var_name(chain) {
                     f58_push_unique_str(mut raw, chain)
                 } else if controllers.contains(chain) {
                     f58_push_unique_str(mut raw, "${chain}.signal")
@@ -911,15 +1000,91 @@ priv fn f58_js_line_has_matching_throw_if_aborted(
     false
 }
 
-priv fn f58_js_classify_cancel_polarity(
-    cond_raw: str,
+priv fn f58_strip_outer_parens(raw: str) -> str {
+    let s = raw.trim()
+    while s.len() >= 2u64 && s.byte(0u64) == 40u8 && s.byte(s.len() - 1u64) == 41u8 {
+        let depth: i64 = 0i64
+        let wraps_all = for i in 0..s.len() {
+            let b = s.byte(i)
+            if b == 40u8 { depth += 1i64 }
+            else if b == 41u8 {
+                depth -= 1i64
+                if depth == 0i64 && i + 1u64 < s.len() {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if !wraps_all || depth != 0i64 { break }
+        s = s[1..(s.len() - 1u64)].trim()
+    }
+    s
+}
+
+priv fn f58_split_top_level_logical(s: str, op_byte: u8) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let depth: i64 = 0i64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth > 0i64 { depth -= 1i64 }
+            i += 1u64
+            continue
+        }
+        if depth == 0i64 && b == op_byte && i + 1u64 < n && s.byte(i + 1u64) == op_byte {
+            let part = s[start..i].trim()
+            if !part.is_empty() { out.push(part) }
+            start = i + 2u64
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    if start < n {
+        let tail = s[start..n].trim()
+        if !tail.is_empty() { out.push(tail) }
+    }
+    out
+}
+
+priv fn f58_is_signal_truthy_prefix(expr_raw: str, expected_signals: Vec<str>) -> bool {
+    let s = f58_strip_outer_parens(expr_raw)
+    if s.is_empty() { return false }
+    // Allow nullish checks like `ac != null`, `ac.signal !== undefined`, `ac && ...`
+    for suf in ["!== null", "!= null", "!== undefined", "!= undefined"] {
+        let low = to_ascii_lower(s)
+        if low.ends_with(suf) {
+            s = s[0..(s.len() - suf.len())].trim()
+            break
+        }
+    }
+    let chain = f58_clean_ident_chain(s)
+    if chain.is_empty() || chain != s { return false }
+    for exp in expected_signals {
+        if exp == chain || exp.starts_with("${chain}.") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn f58_js_eval_cancel_atom(
+    code_norm: str,
     has_current_flag: bool,
     has_counter_inc: bool,
     expected_signals: Vec<str>,
     aborted_aliases: Vec<(str, str)>,
     stale_aborted_vars: Vec<str>,
-) -> CancelCondPolarity {
-    let code_norm = f58_strip_opt_chain(cond_raw.trim())
+) -> (bool, bool) {
     let low_norm = to_ascii_lower(code_norm)
     let saw_aborted_true = false
     let saw_aborted_false = false
@@ -1060,6 +1225,83 @@ priv fn f58_js_classify_cancel_polarity(
         }
     }
 
+    (saw_aborted_true, saw_aborted_false)
+}
+
+/// Evaluates `(aborted => expr_is_true, expr_is_true => !aborted)` recursively across `||`, `&&`, and `!(...)`.
+priv fn f58_js_eval_cancel_expr(
+    expr_raw: str,
+    has_current_flag: bool,
+    has_counter_inc: bool,
+    expected_signals: Vec<str>,
+    aborted_aliases: Vec<(str, str)>,
+    stale_aborted_vars: Vec<str>,
+    depth: u64,
+) -> (bool, bool) {
+    let s = f58_strip_outer_parens(expr_raw)
+    if s.is_empty() { return (false, false) }
+    if depth >= 16u64 {
+        return f58_js_eval_cancel_atom(s, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
+    }
+
+    let or_parts = f58_split_top_level_logical(s, 124u8)
+    if or_parts.len() > 1u64 {
+        let any_t = false
+        let all_f = true
+        for p in or_parts {
+            let (pt, pf) = f58_js_eval_cancel_expr(p, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars, depth + 1u64)
+            if pt { any_t = true }
+            if !pf { all_f = false }
+        }
+        return (any_t, all_f)
+    }
+
+    let and_parts = f58_split_top_level_logical(s, 38u8)
+    if and_parts.len() > 1u64 {
+        let all_t_or_pfx = true
+        let has_real_t = false
+        let any_f = false
+        for p in and_parts {
+            let (pt, pf) = f58_js_eval_cancel_expr(p, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars, depth + 1u64)
+            if pt {
+                has_real_t = true
+            } else if !f58_is_signal_truthy_prefix(p, expected_signals) {
+                all_t_or_pfx = false
+            }
+            if pf { any_f = true }
+        }
+        return (has_real_t && all_t_or_pfx, any_f)
+    }
+
+    if s.starts_with("!") {
+        let rest = s[1..s.len()].trim()
+        if rest.starts_with("(") && rest.ends_with(")") && f58_strip_outer_parens(rest) != rest {
+            let (it, ifl) = f58_js_eval_cancel_expr(rest, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars, depth + 1u64)
+            return (ifl, it)
+        }
+    }
+
+    f58_js_eval_cancel_atom(s, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
+}
+
+priv fn f58_js_classify_cancel_polarity(
+    cond_raw: str,
+    has_current_flag: bool,
+    has_counter_inc: bool,
+    expected_signals: Vec<str>,
+    aborted_aliases: Vec<(str, str)>,
+    stale_aborted_vars: Vec<str>,
+) -> CancelCondPolarity {
+    let code_norm = f58_strip_opt_chain(cond_raw.trim())
+    let (saw_aborted_true, saw_aborted_false) = f58_js_eval_cancel_expr(
+        code_norm,
+        has_current_flag,
+        has_counter_inc,
+        expected_signals,
+        aborted_aliases,
+        stale_aborted_vars,
+        0u64,
+    )
     if saw_aborted_true && !saw_aborted_false { return .AbortedTrue }
     if saw_aborted_false && !saw_aborted_true { return .AbortedFalse }
     if saw_aborted_true { return .AbortedTrue }
@@ -1203,12 +1445,67 @@ priv fn f58_js_extract_else_tail(trimmed: str) -> Option<str> {
     }
     if t == "else" { return .Some("") }
     if t.starts_with("else{") { return .Some(t[4..t.len()].trim()) }
-    // Also detect same-line `if (cond) { ... } else ...`
+    // Also detect same-line `if (cond) { ... } else ...` or `if (cond) stmt; else ...`
     if find_substr(t, "} else") is .Some(ep) {
         let rest = t[(ep + 6u64)..t.len()].trim()
         if !rest.starts_with("if ") && !rest.starts_with("if(") { return .Some(rest) }
     }
+    if find_substr(t, "; else") is .Some(ep) {
+        let rest = t[(ep + 6u64)..t.len()].trim()
+        if !rest.starts_with("if ") && !rest.starts_with("if(") { return .Some(rest) }
+    }
     .None
+}
+
+/// Splits an `if (cond) <tail>` into `(then_part, after_then_part)` on the same line.
+priv fn f58_js_split_then_and_after(if_tail: str) -> (str, str) {
+    let t = if_tail.trim()
+    if t.is_empty() { return ("", "") }
+    let n = t.len()
+    if t.starts_with("{") {
+        let bdepth: i64 = 0i64
+        for i in 0..n {
+            let b = t.byte(i)
+            if b == 123u8 { bdepth += 1i64 }
+            else if b == 125u8 {
+                bdepth -= 1i64
+                if bdepth == 0i64 {
+                    let then_p = t[0..(i + 1u64)].trim()
+                    let after_p = if i + 1u64 < n { t[(i + 1u64)..n].trim() } else { "" }
+                    return (then_p, after_p)
+                }
+            }
+        }
+        return (t, "")
+    }
+    let depth: i64 = 0i64
+    for i in 0..n {
+        let b = t.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0i64 { depth -= 1i64 } }
+        else if b == 59u8 && depth == 0i64 {
+            let then_p = t[0..i].trim()
+            let after_p = if i + 1u64 < n { t[(i + 1u64)..n].trim() } else { "" }
+            return (then_p, after_p)
+        }
+    }
+    (t, "")
+}
+
+/// Returns `(net_delta, min_delta_during_line)` for braces outside strings on a single stripped line.
+priv fn f58_brace_delta_and_min(stripped: str) -> (i64, i64) {
+    let cur: i64 = 0i64
+    let min_d: i64 = 0i64
+    for i in 0..stripped.len() {
+        let b = stripped.byte(i)
+        if b == 123u8 {
+            cur += 1i64
+        } else if b == 125u8 {
+            cur -= 1i64
+            if cur < min_d { min_d = cur }
+        }
+    }
+    (cur, min_d)
 }
 
 priv fn f58_js_is_inline_guarded_commit(
@@ -1222,11 +1519,23 @@ priv fn f58_js_is_inline_guarded_commit(
     let low = to_ascii_lower(trimmed)
     if low.starts_with("console.") || low.starts_with("logger.") { return false }
     if !f58_js_line_has_state_commit(trimmed) { return false }
-    // Logical AND guard: `!ac.signal.aborted && setItems(data)`
-    if find_substr(trimmed, "&&") is .Some(ap) {
-        let lhs = trimmed[0..ap].trim()
-        let pol = f58_js_classify_cancel_polarity(lhs, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
-        if pol == .AbortedFalse { return true }
+    // Logical AND guard: `!ac.signal.aborted && setItems(data)` (also `ok && !ac.signal.aborted && setItems(data)`)
+    let and_parts = f58_split_top_level_logical(trimmed, 38u8)
+    if and_parts.len() > 1u64 {
+        let commit_idx: Option<u64> = .None
+        for pi in 0..and_parts.len() {
+            if f58_js_line_has_state_commit(and_parts[pi]) {
+                commit_idx = .Some(pi)
+                break
+            }
+        }
+        if commit_idx is .Some(ci) && ci > 0u64 {
+            let lhs_parts = Vec.new<str>()
+            for k in 0..ci { lhs_parts.push(and_parts[k].clone()) }
+            let lhs = std.text.join(lhs_parts, " && ")
+            let pol = f58_js_classify_cancel_polarity(lhs, has_current_flag, has_counter_inc, expected_signals, aborted_aliases, stale_aborted_vars)
+            if pol == .AbortedFalse { return true }
+        }
     }
     // Ternary guard: `!ac.signal.aborted ? setItems(data) : null` OR `ac.signal.aborted ? log() : setItems(data)`
     if find_substr(trimmed, "?") is .Some(qp) {
@@ -1275,6 +1584,7 @@ priv fn f58_check_js_cancellable_block(
     fn_name: str,
     blk_lines: Vec<SourceLine>,
     has_file_unmount: bool,
+    file_controllers: Vec<str>,
     file_signal_aliases: Vec<(str, str)>,
     mut reported_lines: Vec<u64>,
     mut out: Vec<RawFinding>,
@@ -1284,7 +1594,42 @@ priv fn f58_check_js_cancellable_block(
         blk_low.push(to_ascii_lower(web_strip_strings(ln.code)))
         blk_low.push("\n")
     }
+    if !blk_low.contains("await ") { return }
+
+    let controllers = file_controllers.clone()
+    let signal_params = Vec.new<str>()
+    let signal_aliases = file_signal_aliases.clone()
+    if !blk_lines.is_empty() {
+        let hdr_norm = f58_strip_opt_chain(web_strip_strings(blk_lines[0].code).trim())
+        f58_parse_js_fn_header_signal_params(hdr_norm, mut controllers, mut signal_params)
+    }
+
+    let has_awaited_signal_ctx = for ln in blk_lines {
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
+        if !low.contains("await ") { continue }
+        let cn = f58_strip_opt_chain(stripped.trim())
+        if cn.contains(".signal") {
+            break true
+        }
+        let ex = f58_extract_awaited_signal_exprs(cn, controllers, signal_aliases, signal_params)
+        let strong = for s in ex {
+            if s.ends_with(".signal") || signal_params.contains(s) || controllers.contains(s) {
+                break true
+            }
+            let is_al = for (al, _) in signal_aliases {
+                if al == s { break true }
+            } else { false }
+            if is_al { break true }
+        } else { false }
+        if strong { break true }
+    } else { false }
+
     let has_cancellable_ctx = has_file_unmount
+        || has_awaited_signal_ctx
+        || !signal_params.is_empty()
+        || web_has_any_ident_word(blk_low, ["abortcontroller"])
+        || blk_low.contains("abortsignal.")
         || has_any_marker(blk_low, [
             "new abortcontroller",
             "abortcontroller(",
@@ -1300,13 +1645,11 @@ priv fn f58_check_js_cancellable_block(
             "return ()=>",
             "return function",
         ])
-    if !has_cancellable_ctx || !blk_low.contains("await ") { return }
+    if !has_cancellable_ctx { return }
     let has_current_flag = web_has_ident_assign_false(blk_low, "current")
         || web_has_ident_assign_false(blk_low, "iscurrent")
     let has_counter_inc = has_any_marker(blk_low, ["++", "+= 1", "+=1"])
 
-    let controllers = Vec.new<str>()
-    let signal_aliases = file_signal_aliases.clone()
     let aborted_aliases = Vec.new<(str, str)>()
     let stale_aborted_vars = Vec.new<str>()
     let awaited_signals = Vec.new<str>()
@@ -1326,7 +1669,7 @@ priv fn f58_check_js_cancellable_block(
         let trimmed = stripped.trim()
         let code_norm = f58_strip_opt_chain(trimmed)
         let low = to_ascii_lower(stripped)
-        let (d, _) = count_braces_outside_strings(ln.code)
+        let (d, min_d) = f58_brace_delta_and_min(stripped)
 
         if cleanup_brace_depth > 0i64 {
             cleanup_brace_depth = cleanup_brace_depth + d
@@ -1349,12 +1692,21 @@ priv fn f58_check_js_cancellable_block(
 
         let eff_expected = if !awaited_signals.is_empty() {
             awaited_signals.clone()
-        } else if !controllers.is_empty() {
+        } else if !controllers.is_empty() || !signal_params.is_empty() {
             let raw_ctrls = Vec.new<str>()
             for c in controllers { raw_ctrls.push("${c}.signal") }
+            for sp in signal_params { f58_push_unique_str(mut raw_ctrls, sp) }
             f58_expand_expected_signals(raw_ctrls, signal_aliases)
         } else {
             Vec.new<str>()
+        }
+
+        // If this line starts with `}` (e.g. `} else {` or `} else setItems(data);`) and dips
+        // to or below `guarded_until_depth`, exit the guarded block BEFORE evaluating this line!
+        if guarded_until_depth is .Some(gd) {
+            if trimmed.starts_with("}") && blk_brace_depth + min_d <= gd {
+                guarded_until_depth = .None
+            }
         }
 
         let line_guarded = guard_next_line
@@ -1367,7 +1719,7 @@ priv fn f58_check_js_cancellable_block(
         // Check if this line starts/enters an `else` branch paired with an earlier non-exiting `if (<aborted>)`.
         let entering_else_from_closing = match aborted_true_if_depth {
             .Some(ad) => {
-                let closes_if = blk_brace_depth + d <= ad || (trimmed.starts_with("}") && blk_brace_depth - 1i64 <= ad)
+                let closes_if = blk_brace_depth + min_d <= ad
                 closes_if && f58_js_extract_else_tail(trimmed).is_some()
             },
             .None => false,
@@ -1379,7 +1731,7 @@ priv fn f58_check_js_cancellable_block(
                 if else_tail.is_empty() {
                     guard_next_line = true
                 } else if else_tail.starts_with("{") {
-                    let (ed, _) = count_braces_outside_strings(else_tail)
+                    let (ed, _) = f58_brace_delta_and_min(else_tail)
                     if ed > 0i64 {
                         // Net depth before `{` on `} else {` is `blk_brace_depth + d - ed`.
                         guarded_until_depth = .Some(blk_brace_depth + d - ed)
@@ -1409,11 +1761,13 @@ priv fn f58_check_js_cancellable_block(
                 } else {
                     // Non-exiting `if (ac.signal.aborted) ...` NEVER protects a subsequent unconditional state commit!
                     // Only an explicit `else` branch paired with this `if` is protected.
-                    if f58_js_extract_else_tail(if_tail) is .Some(else_tail) {
+                    let (then_part, _) = f58_js_split_then_and_after(if_tail)
+                    let then_commits = f58_js_line_has_state_commit(then_part)
+                    if !then_commits && f58_js_extract_else_tail(if_tail) is .Some(else_tail) {
                         if else_tail.is_empty() {
                             guard_next_line = true
                         } else if else_tail.starts_with("{") {
-                            let (ed, _) = count_braces_outside_strings(else_tail)
+                            let (ed, _) = f58_brace_delta_and_min(else_tail)
                             if ed > 0i64 {
                                 guarded_until_depth = .Some(blk_brace_depth + d - ed)
                             } else if f58_js_line_has_state_commit(else_tail) {
@@ -1432,15 +1786,24 @@ priv fn f58_check_js_cancellable_block(
                 // Inverted guard `if (!ac.signal.aborted)`: protects ONLY its own `then` branch!
                 if if_tail.is_empty() {
                     guard_next_line = true
-                } else if if_tail.starts_with("{") {
-                    if d > 0i64 && guarded_until_depth.is_none() {
-                        guarded_until_depth = .Some(blk_brace_depth)
-                    } else if d == 0i64 {
+                } else {
+                    let (_, after_part) = f58_js_split_then_and_after(if_tail)
+                    if after_part.is_empty() {
+                        if if_tail.starts_with("{") {
+                            if d > 0i64 && guarded_until_depth.is_none() {
+                                guarded_until_depth = .Some(blk_brace_depth)
+                            } else if d == 0i64 {
+                                line_guarded = true
+                            }
+                        } else {
+                            // Single-line `if (!ac.signal.aborted) setItems(data);` guards THIS statement only!
+                            line_guarded = true
+                        }
+                    } else if !f58_js_line_has_state_commit(after_part) {
+                        // Trailing statement / `else {` after `then` has no commit on this line;
+                        // do NOT extend guard into the `else` block or subsequent lines!
                         line_guarded = true
                     }
-                } else {
-                    // Single-line `if (!ac.signal.aborted) setItems(data);` guards THIS line only, never the next line!
-                    line_guarded = true
                 }
             }
         } else if f58_js_is_inline_guarded_commit(trimmed, has_current_flag, has_counter_inc, eff_expected, aborted_aliases, stale_aborted_vars) {
@@ -1449,7 +1812,7 @@ priv fn f58_check_js_cancellable_block(
 
         if low.contains("await ") {
             if !web_is_trivial_await(low) {
-                let extracted = f58_extract_awaited_signal_exprs(code_norm, controllers, signal_aliases)
+                let extracted = f58_extract_awaited_signal_exprs(code_norm, controllers, signal_aliases, signal_params)
                 if !extracted.is_empty() {
                     awaited_signals = extracted
                 }
@@ -1483,12 +1846,12 @@ priv fn f58_check_js_cancellable_block(
             }
         }
 
-        blk_brace_depth = blk_brace_depth + d
         if guarded_until_depth is .Some(gd) {
-            if blk_brace_depth <= gd {
+            if (in_guarded_block && blk_brace_depth + min_d <= gd) || blk_brace_depth + d <= gd {
                 guarded_until_depth = .None
             }
         }
+        blk_brace_depth = blk_brace_depth + d
         if aborted_true_if_depth is .Some(ad) {
             if blk_brace_depth <= ad {
                 aborted_true_if_depth = .None
@@ -1551,7 +1914,7 @@ priv fn analyze_cancelled_state_commit_js(
             }
             let end_idx = if j < n { j } else { n - 1u64 }
             effect_spans.push(WebSpan { start_line: slines[i].line_no, end_line: slines[end_idx].line_no })
-            f58_check_js_cancellable_block(rel_file, eff_name, blk, has_file_unmount, file_signal_aliases, mut reported_lines, mut out)
+            f58_check_js_cancellable_block(rel_file, eff_name, blk, has_file_unmount, file_controllers, file_signal_aliases, mut reported_lines, mut out)
             i = end_idx + 1u64
             continue
         }
@@ -1574,7 +1937,7 @@ priv fn analyze_cancelled_state_commit_js(
                 if saw_open && depth <= 0i64 { break }
                 j += 1u64
             }
-            f58_check_js_cancellable_block(rel_file, fn_name, blk, has_file_unmount, file_signal_aliases, mut reported_lines, mut out)
+            f58_check_js_cancellable_block(rel_file, fn_name, blk, has_file_unmount, file_controllers, file_signal_aliases, mut reported_lines, mut out)
         }
         fi += 1u64
     }
@@ -3223,7 +3586,7 @@ priv fn analyze_flaky_timer_test(
 ) {
     if !is_test_file_for_f58(rel_file) { return }
     if lang != .Python && lang != .JsTs { return }
-    let slines = f58_clean_lines(raw_text, lang)
+    let slines = if lang == .Python { f58_clean_lines_py_code(raw_text) } else { f58_clean_lines(raw_text, lang) }
     if slines.is_empty() { return }
     let n = slines.len()
 
@@ -3433,7 +3796,7 @@ priv fn analyze_vacuous_assertion_py(
     raw_text: str,
     mut out: Vec<RawFinding>,
 ) {
-    let slines = f58_clean_lines(raw_text, .Python)
+    let slines = f58_clean_lines_py_code(raw_text)
     if slines.is_empty() { return }
     let n = slines.len()
     let i: u64 = 0u64

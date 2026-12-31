@@ -1944,11 +1944,7 @@ priv fn convert_target_trace(steps: Vec<TargetTraceStep>) -> Vec<TargetBriefStep
     out
 }
 
-pub fn build_target_brief(cfg: TargetConfig, seed: u64) -> Option<TargetFixBrief>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { std.sys.IoError }
-{
-    let rep = replay_target(cfg, seed)?
+pub fn build_target_brief_from_replay(rep: TargetReplayReport) -> Option<TargetFixBrief> {
     let .Some(sh) = rep.shrunk else { return .None }
     let .Some(v) = sh.exec.violation else { return .None }
     let inv_names = Vec.with_capacity<str>(rep.invariants.len())
@@ -1962,16 +1958,24 @@ pub fn build_target_brief(cfg: TargetConfig, seed: u64) -> Option<TargetFixBrief
         invariants: inv_names,
         invariant: v.invariant.code(),
         detail: v.detail.clone(),
-        seed: hex_u64(seed),
+        seed: hex_u64(rep.seed),
         max_steps: rep.max_steps,
         original_steps: sh.original_steps,
         shrunk_steps: sh.shrunk_ops.len(),
         shrink_evals: sh.shrink_evals,
-        replay_command: target_replay_cmd(rep.target_label, rep.ops, rep.invariants, seed, rep.max_steps, false),
+        replay_command: target_replay_cmd(rep.target_label, rep.ops, rep.invariants, rep.seed, rep.max_steps, false),
         fix_guidance: v.invariant.fix_guidance(),
         recommended_worker: "gpt-6.3-astra (high)",
         trace: convert_target_trace(sh.exec.trace),
     })
+}
+
+pub fn build_target_brief(cfg: TargetConfig, seed: u64) -> Option<TargetFixBrief>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let rep = replay_target(cfg, seed)?
+    build_target_brief_from_replay(rep)
 }
 
 // ============================================================================

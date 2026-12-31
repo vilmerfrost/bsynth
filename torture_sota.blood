@@ -1912,7 +1912,15 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
         let bad_braced_log = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) { logger.warn(\"late\"); }\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
         let bad_case_mismatch = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (AC.signal.aborted) return;\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
         let bad_pre_await_snapshot = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const aborted = ac.signal.aborted;\n    const data = await fetch(url, { signal: ac.signal });\n    if (aborted) return;\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let bad_param_ac = "async function load(ac: AbortController) {\n  const data = await fetch(url, { signal: ac.signal });\n  setItems(data);\n}\n"
+        let bad_param_read = "async function load(ac: AbortController) {\n  const data = await readSettings(ac.signal);\n  setItems(data);\n}\n"
+        let bad_and_guard = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted && debug) return;\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let bad_not_aborted_log = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (!ac.signal.aborted) console.log(\"ready\");\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let bad_not_aborted_same_line = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (!ac.signal.aborted) console.log(\"ready\"); setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
+        let bad_inverted_else = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (!ac.signal.aborted) {\n      console.log(\"ready\");\n    } else {\n      setItems(data);\n    }\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
         let clean_aborted_return = "async function readSettings(signal) { return 7 }\nuseEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (ac.signal.aborted) return\n    setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
+        let clean_param_ac = "async function load(ac: AbortController) {\n  const data = await fetch(url, { signal: ac.signal });\n  if (ac.signal.aborted) return;\n  setItems(data);\n}\n"
+        let clean_or_guard = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted || !data) return;\n    setItems(data);\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
         let clean_aborted_if = "useEffect(() => {\n  const ac = new AbortController()\n  async function load() {\n    const next = await readSettings(ac.signal)\n    if (!ac.signal.aborted) setState(next)\n  }\n  load()\n  return () => ac.abort()\n}, [])\n"
         let clean_aborted_else = "useEffect(() => {\n  const ac = new AbortController();\n  async function load() {\n    const data = await fetch(url, { signal: ac.signal });\n    if (ac.signal.aborted) {\n      console.log(\"late\");\n    } else {\n      setItems(data);\n    }\n  }\n  load();\n  return () => ac.abort();\n}, [url]);\n"
         let clean_destructured_signal = "async function loadSettings(state) {\n  const ac = new AbortController();\n  const { signal } = ac;\n  const data = await readSettings(signal);\n  if (signal.aborted) return;\n  state.settings = data;\n}\n"
@@ -1926,7 +1934,15 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
             ("effect_braced_log.js", bad_braced_log),
             ("effect_case_mismatch.js", bad_case_mismatch),
             ("effect_pre_await_snapshot.js", bad_pre_await_snapshot),
+            ("effect_param_ac.ts", bad_param_ac),
+            ("effect_param_read.ts", bad_param_read),
+            ("effect_and_guard.js", bad_and_guard),
+            ("effect_not_aborted_log.js", bad_not_aborted_log),
+            ("effect_not_aborted_same_line.js", bad_not_aborted_same_line),
+            ("effect_inverted_else.js", bad_inverted_else),
             ("clean_aborted_return.js", clean_aborted_return),
+            ("clean_param_ac.ts", clean_param_ac),
+            ("clean_or_guard.js", clean_or_guard),
             ("clean_aborted_if.js", clean_aborted_if),
             ("clean_aborted_else.js", clean_aborted_else),
             ("clean_destructured_signal.js", clean_destructured_signal),
@@ -1947,6 +1963,12 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
         let saw_braced_log = false
         let saw_case_mismatch = false
         let saw_pre_await_snap = false
+        let saw_param_ac = false
+        let saw_param_read = false
+        let saw_and_guard = false
+        let saw_not_aborted_log = false
+        let saw_not_aborted_same_line = false
+        let saw_inverted_else = false
         for f in rep.findings {
             if path_basename(f.file).starts_with("clean_") {
                 return .Err("T34-3 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
@@ -1959,18 +1981,23 @@ priv fn t34_3_cancelled_state_commit_post_await_guard() -> Result<str, str>
                 if f.file == "effect_braced_log.js" && f.severity == "HIGH" { saw_braced_log = true }
                 if f.file == "effect_case_mismatch.js" && f.severity == "HIGH" { saw_case_mismatch = true }
                 if f.file == "effect_pre_await_snapshot.js" && f.severity == "HIGH" { saw_pre_await_snap = true }
-                let .Some(p) = f.proof else {
-                    return .Err("T34-3 expected STALE_ASYNC_OVERWRITE proof on CANCELLED_STATE_COMMIT")
-                }
-                if p.model != "vue-async-buggy" || p.invariant != "STALE_ASYNC_OVERWRITE" {
-                    return .Err("T34-3 mismatched proof on CANCELLED_STATE_COMMIT: ${p.model}/${p.invariant}")
+                if f.file == "effect_param_ac.ts" && f.severity == "HIGH" { saw_param_ac = true }
+                if f.file == "effect_param_read.ts" && f.severity == "HIGH" { saw_param_read = true }
+                if f.file == "effect_and_guard.js" && f.severity == "HIGH" { saw_and_guard = true }
+                if f.file == "effect_not_aborted_log.js" && f.severity == "HIGH" { saw_not_aborted_log = true }
+                if f.file == "effect_not_aborted_same_line.js" && f.severity == "HIGH" { saw_not_aborted_same_line = true }
+                if f.file == "effect_inverted_else.js" && f.severity == "HIGH" { saw_inverted_else = true }
+                if f.proof.is_some() {
+                    return .Err("T34-3 CANCELLED_STATE_COMMIT must have proof=null (not unrelated vue-async-buggy)")
                 }
             }
         }
-        if !(saw_effect && saw_fetch && saw_wrong_signal && saw_log_non_exit && saw_braced_log && saw_case_mismatch && saw_pre_await_snap) {
-            return .Err("T34-3 missed CANCELLED_STATE_COMMIT (effect=${saw_effect}, fetch=${saw_fetch}, wrong_signal=${saw_wrong_signal}, log_non_exit=${saw_log_non_exit}, braced_log=${saw_braced_log}, case_mismatch=${saw_case_mismatch}, pre_await_snap=${saw_pre_await_snap}):\n${format_scan_text(rep)}")
+        if !(saw_effect && saw_fetch && saw_wrong_signal && saw_log_non_exit && saw_braced_log && saw_case_mismatch && saw_pre_await_snap
+            && saw_param_ac && saw_param_read && saw_and_guard && saw_not_aborted_log && saw_not_aborted_same_line && saw_inverted_else)
+        {
+            return .Err("T34-3 missed CANCELLED_STATE_COMMIT (effect=${saw_effect}, fetch=${saw_fetch}, wrong_signal=${saw_wrong_signal}, log_non_exit=${saw_log_non_exit}, braced_log=${saw_braced_log}, case_mismatch=${saw_case_mismatch}, pre_await_snap=${saw_pre_await_snap}, param_ac=${saw_param_ac}, param_read=${saw_param_read}, and_guard=${saw_and_guard}, not_aborted_log=${saw_not_aborted_log}, same_line=${saw_not_aborted_same_line}, inv_else=${saw_inverted_else}):\n${format_scan_text(rep)}")
         }
-        .Ok("CANCELLED_STATE_COMMIT enforces control-flow abort guards (rejecting non-exiting logs, case mismatches, and pre-await snapshots) with 0 FPs on guarded controls")
+        .Ok("CANCELLED_STATE_COMMIT enforces control-flow & boolean abort guards (param AbortController, && guards, inverted else) with proof=null and 0 FPs on guarded controls")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -2110,7 +2137,20 @@ priv fn t34_5_cli_help_fail_on_and_critical_consistency() -> Result<str, str> {
             }
         }
     }
-    .Ok("CLI --help matches accepted flags (`scan --help` omits `--fail-on`; `pr-check --help` documents it) and CRITICAL descriptions match all 5 critical rules")
+    let dup_cases: Vec<Vec<str>> = [
+        ["scan", "--json", "--json"],
+        ["scan", "--prove", "--prove"],
+        ["explain", "--list", "--list"],
+        ["scan", "--strict", "--strict"],
+        ["pr-check", "--json", "--json"],
+        ["scan", "--quiet", "-q"],
+    ]
+    for dup in dup_cases {
+        if parse_args(dup) is .Ok(_) {
+            return .Err("T34-5 duplicate boolean flag unexpectedly accepted: ${std.text.join(dup, " ")}")
+        }
+    }
+    .Ok("CLI --help matches accepted flags, rejects duplicate boolean flags with exit 2, and CRITICAL descriptions match all 5 critical rules")
 }
 
 priv fn t34_6_blood_resource_leak_unreleased() -> Result<str, str>
@@ -2123,16 +2163,30 @@ priv fn t34_6_blood_resource_leak_unreleased() -> Result<str, str>
         let bad_early_return = "namespace sample\nfn sync(fd: std.os.Fd, stop: bool)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    if stop { return }\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
         let bad_no_unlock = "namespace sample\nfn lock_forever(fd: std.os.Fd)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    do_work()\n}\n"
         let bad_try_fallout = "namespace sample\nfn sync_try_leak(fd: std.os.Fd, path: str)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Shared)?\n    let _ = std.sys.Fs.read_text(path)?\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+        let bad_custom_early = "namespace sample\nfn run_early(mut gate: Gate, stop: bool) {\n    gate.lock()\n    if stop { return }\n    gate.unlock()\n}\n"
+        let bad_custom_missing = "namespace sample\nfn run_missing(mut gate: Gate) {\n    gate.lock()\n    work()\n}\n"
+        let bad_custom_wrong_recv = "namespace sample\nfn run_wrong(mut gate: Gate, mut other: Gate) {\n    gate.lock()\n    work()\n    other.unlock()\n}\n"
+        let bad_custom_errdefer_only = "namespace sample\nfn run_errdefer_only(mut gate: Gate) fails { std.sys.IoError } {\n    gate.lock()\n    errdefer { gate.unlock() }\n    work()?\n}\n"
         let clean_defer = "namespace sample\nfn sync_defer(fd: std.os.Fd, stop: bool)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    defer { _ = std.sys.Fs.lock(fd, .Unlock) }\n    if stop { return }\n    let _ = std.sys.Fs.read_text(\"cfg\")?\n}\n"
         let clean_straight_line = "namespace sample\nfn sync_straight(fd: std.os.Fd)\n    needs { std.sys.Fs }\n    fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    compute_local()\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+        let clean_custom_defer = "namespace sample\nfn run_ok_defer(mut gate: Gate, stop: bool) {\n    gate.lock()\n    defer { gate.unlock() }\n    if stop { return }\n    work()\n}\n"
+        let clean_custom_straight = "namespace sample\nfn run_ok_straight(mut gate: Gate) {\n    gate.lock()\n    work()\n    gate.unlock()\n}\n"
+        let clean_custom_errdefer_unlock = "namespace sample\nfn run_ok_errdefer(mut gate: Gate) fails { std.sys.IoError } {\n    gate.lock()\n    errdefer { gate.unlock() }\n    work()?\n    gate.unlock()\n}\n"
         let clean_comment_string = "namespace sample\n// std.sys.Fs.lock(fd, .Exclusive)?\nfn explain_lock() -> str {\n    \"std.sys.Fs.lock(fd, .Exclusive)?\"\n}\n"
 
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("bad_early_return.blood", bad_early_return),
             ("bad_no_unlock.blood", bad_no_unlock),
             ("bad_try_fallout.blood", bad_try_fallout),
+            ("bad_custom_early.blood", bad_custom_early),
+            ("bad_custom_missing.blood", bad_custom_missing),
+            ("bad_custom_wrong_recv.blood", bad_custom_wrong_recv),
+            ("bad_custom_errdefer_only.blood", bad_custom_errdefer_only),
             ("clean_defer.blood", clean_defer),
             ("clean_straight_line.blood", clean_straight_line),
+            ("clean_custom_defer.blood", clean_custom_defer),
+            ("clean_custom_straight.blood", clean_custom_straight),
+            ("clean_custom_errdefer_unlock.blood", clean_custom_errdefer_unlock),
             ("clean_comment_string.blood", clean_comment_string),
         ])?
 
@@ -2146,6 +2200,10 @@ priv fn t34_6_blood_resource_leak_unreleased() -> Result<str, str>
         let saw_early = false
         let saw_no_unlock = false
         let saw_try_fallout = false
+        let saw_custom_early = false
+        let saw_custom_missing = false
+        let saw_custom_wrong = false
+        let saw_custom_errdefer = false
         for f in rep.findings {
             if path_basename(f.file).starts_with("clean_") {
                 return .Err("T34-6 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
@@ -2160,12 +2218,98 @@ priv fn t34_6_blood_resource_leak_unreleased() -> Result<str, str>
                 if f.file == "bad_early_return.blood" && f.function == "sync" { saw_early = true }
                 if f.file == "bad_no_unlock.blood" && f.function == "lock_forever" { saw_no_unlock = true }
                 if f.file == "bad_try_fallout.blood" && f.function == "sync_try_leak" { saw_try_fallout = true }
+                if f.file == "bad_custom_early.blood" && f.function == "run_early" { saw_custom_early = true }
+                if f.file == "bad_custom_missing.blood" && f.function == "run_missing" { saw_custom_missing = true }
+                if f.file == "bad_custom_wrong_recv.blood" && f.function == "run_wrong" { saw_custom_wrong = true }
+                if f.file == "bad_custom_errdefer_only.blood" && f.function == "run_errdefer_only" { saw_custom_errdefer = true }
             }
         }
-        if !(saw_early && saw_no_unlock && saw_try_fallout) {
-            return .Err("T34-6 missed Blood RESOURCE_LEAK_UNRELEASED (early=${saw_early}, no_unlock=${saw_no_unlock}, try_fallout=${saw_try_fallout}):\n${format_scan_text(rep)}")
+        if !(saw_early && saw_no_unlock && saw_try_fallout && saw_custom_early && saw_custom_missing && saw_custom_wrong && saw_custom_errdefer) {
+            return .Err("T34-6 missed Blood RESOURCE_LEAK_UNRELEASED (early=${saw_early}, no_unlock=${saw_no_unlock}, try_fallout=${saw_try_fallout}, custom_early=${saw_custom_early}, custom_missing=${saw_custom_missing}, custom_wrong=${saw_custom_wrong}, custom_errdefer=${saw_custom_errdefer}):\n${format_scan_text(rep)}")
         }
-        .Ok("Blood RESOURCE_LEAK_UNRELEASED detects Fs.lock(.Exclusive/.Shared) leaks on early return, ? fall-out, and missing unlock with 0 FPs on defer/straight-line controls")
+        .Ok("Blood RESOURCE_LEAK_UNRELEASED detects Fs.lock and custom <var>.lock()/.unlock() leaks (early return, ? fall-out, missing unlock, wrong receiver, errdefer-only) with 0 FPs on defer/straight-line controls")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t34_7_stress4_lexical_masking_and_recall() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-stress4-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let bad_tpl_expr = "const s = `text $${localStorage.setItem(\"user\", name)}`;\n"
+        let bad_regex_slash_slash = "const r = /[//]/; localStorage.setItem(\"user\", name);\n"
+        let bad_regex_slash_star = "const matcher = /[/*]/;\nlocalStorage.setItem(\"user\", name);\n"
+        let clean_regex_lit = "const re = /localStorage.setItem(\"user\",name)/;\n"
+        let clean_tpl_lit = "const s = `localStorage.setItem(\"user\", name)`;\n"
+        let clean_py_triple_dq = "import requests\ndef doc(url):\n    s = \"\"\"\nrequests.get(url)\n\"\"\"\n    return s\n"
+        let clean_py_triple_sq = "import requests\ndef doc(url):\n    s = '''\nrequests.get(url)\n'''\n    return s\n"
+        let clean_py_triple_raw = "import requests\ndef doc(url):\n    s = r\"\"\"\nrequests.get(url)\n\"\"\"\n    return s\n"
+        let clean_py_triple_fstr_text = "import requests\ndef doc(url):\n    s = f\"\"\"\nrequests.get(url)\n\"\"\"\n    return s\n"
+        let bad_py_triple_fstr_expr = "import requests\ndef call(url):\n    s = f\"\"\"\n{requests.get(url)}\n\"\"\"\n    return s\n"
+        let bad_stale_len_old = "namespace demo\npub fn run(mut rows: Vec<i64>) -> i64 fails { std.NotFound } {\n    let old = rows.len() - 1u64\n    let _ = rows.remove(0u64)?\n    rows[old]\n}\n"
+        let bad_stale_swap_same = "namespace demo\npub fn run(mut rows: Vec<i64>, i: u64) -> i64 fails { std.NotFound } {\n    let _removed = rows.swap_remove(i)?\n    rows[i]\n}\n"
+        let clean_stale_guarded = "namespace demo\npub fn run(mut rows: Vec<i64>, i: u64) -> i64 fails { std.NotFound } {\n    let _removed = rows.swap_remove(i)?\n    if i < rows.len() {\n        return rows[i]\n    }\n    0\n}\n"
+        let bad_redis_lease = "def job(redis, key, owner, data):\n    if not redis.set(key, owner, nx=True, ex=30):\n        return\n    persist(data)\n"
+        let bad_acquire_lease = "def job(resource, data):\n    lease = acquire_lease(resource, ttl=30)\n    store.write(resource, data)\n"
+        let clean_fenced_epoch = "def job(redis, key, owner, data, current_epoch):\n    token = redis.set(key, owner, nx=True, ex=30)\n    if token == current_epoch:\n        persist(data)\n"
+        let clean_fenced_param = "def job(resource, data):\n    fencing_token = acquire_lease(resource, ttl=30)\n    store.write(resource, data, fencing_token=fencing_token)\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_tpl_expr.js", bad_tpl_expr),
+            ("bad_regex_slash_slash.js", bad_regex_slash_slash),
+            ("bad_regex_slash_star.js", bad_regex_slash_star),
+            ("clean_regex_lit.js", clean_regex_lit),
+            ("clean_tpl_lit.js", clean_tpl_lit),
+            ("clean_py_triple_dq.py", clean_py_triple_dq),
+            ("clean_py_triple_sq.py", clean_py_triple_sq),
+            ("clean_py_triple_raw.py", clean_py_triple_raw),
+            ("clean_py_triple_fstr_text.py", clean_py_triple_fstr_text),
+            ("bad_py_triple_fstr_expr.py", bad_py_triple_fstr_expr),
+            ("bad_stale_len_old.blood", bad_stale_len_old),
+            ("bad_stale_swap_same.blood", bad_stale_swap_same),
+            ("clean_stale_guarded.blood", clean_stale_guarded),
+            ("bad_redis_lease.py", bad_redis_lease),
+            ("bad_acquire_lease.py", bad_acquire_lease),
+            ("clean_fenced_epoch.py", clean_fenced_epoch),
+            ("clean_fenced_param.py", clean_fenced_param),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_tpl = false
+        let saw_slash_slash = false
+        let saw_slash_star = false
+        let saw_py_fstr_expr = false
+        let saw_stale_old = false
+        let saw_stale_swap = false
+        let saw_redis_lease = false
+        let saw_acq_lease = false
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-7 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_tpl_expr.js" && f.hazard == "MULTI_TAB_IDENTITY_RACE" { saw_tpl = true }
+            if f.file == "bad_regex_slash_slash.js" && f.hazard == "MULTI_TAB_IDENTITY_RACE" { saw_slash_slash = true }
+            if f.file == "bad_regex_slash_star.js" && f.hazard == "MULTI_TAB_IDENTITY_RACE" { saw_slash_star = true }
+            if f.file == "bad_py_triple_fstr_expr.py" && f.hazard == "PY_HTTP_NO_TIMEOUT" { saw_py_fstr_expr = true }
+            if f.file == "bad_stale_len_old.blood" && f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { saw_stale_old = true }
+            if f.file == "bad_stale_swap_same.blood" && f.hazard == "BLOOD_STALE_INDEX_AFTER_DROP" { saw_stale_swap = true }
+            if f.file == "bad_redis_lease.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_redis_lease = true }
+            if f.file == "bad_acquire_lease.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_acq_lease = true }
+        }
+        if !(saw_tpl && saw_slash_slash && saw_slash_star && saw_py_fstr_expr && saw_stale_old && saw_stale_swap && saw_redis_lease && saw_acq_lease) {
+            return .Err("T34-7 missed Stress #4 repros (tpl=${saw_tpl}, //=${saw_slash_slash}, /*=${saw_slash_star}, py_fstr=${saw_py_fstr_expr}, stale_old=${saw_stale_old}, stale_swap=${saw_stale_swap}, redis_lease=${saw_redis_lease}, acq_lease=${saw_acq_lease}):\n${format_scan_text(rep)}")
+        }
+        .Ok("Stress #4 lexical masking (JS template $${...}, /[//]/, /[/*]/, /re/ masking, Python triple-quoted strings) & Blood/Python recall verified with 0 FPs")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }
@@ -2180,7 +2324,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_4_accurate_prove_model_attribution() is .Err(e) { return .Err(e) }
     if t34_5_cli_help_fail_on_and_critical_consistency() is .Err(e) { return .Err(e) }
     if t34_6_blood_resource_leak_unreleased() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2 & #3 fixes (Python Lock() & alias tracking, UNLOCKED_RMW via atomic_write with honest proof=null, CANCELLED_STATE_COMMIT control-flow abort guards, Blood Fs.lock RESOURCE_LEAK_UNRELEASED, accurate --prove attribution, CLI/README consistency) verified with 0 FPs")
+    if t34_7_stress4_lexical_masking_and_recall() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3 & #4 fixes (Python Lock() & leases, UNLOCKED_RMW, CANCELLED_STATE_COMMIT guards + proof=null, JS/Python lexical masking, Blood stale indexes & custom locks, duplicate CLI boolean flags) verified with 0 FPs")
+}
+
+test "torture_34_7_stress4_lexical_masking_and_recall" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_7_stress4_lexical_masking_and_recall()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_6_blood_resource_leak_unreleased" {

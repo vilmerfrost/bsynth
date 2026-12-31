@@ -446,17 +446,68 @@ priv fn lc_blood_extract_fs_lock_calls(stripped: str) -> Vec<(str, bool)> {
     out
 }
 
+priv fn lc_blood_extract_method_lock_acquires(stripped: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let trimmed = stripped.trim()
+    if trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("priv fn ") {
+        return out
+    }
+    let n = stripped.len()
+    let pos: u64 = 0u64
+    while pos + 6u64 <= n {
+        let .Some(rel) = find_substr(stripped[pos..n], ".lock(") else { break }
+        let dot = pos + rel
+        let recv = extract_ident_before(stripped, dot)
+        if !recv.is_empty() && recv != "Fs" && !recv.ends_with(".Fs") && !recv.ends_with("Fs") {
+            let b0 = recv.byte(0u64)
+            let is_instance = (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8
+            let args_start = dot + 6u64
+            let args_tail = if args_start < n { stripped[args_start..n] } else { "" }
+            let is_unlock_arg = args_tail.contains(".Unlock") || args_tail.contains(".RangeUnlock")
+            if is_instance && !is_unlock_arg && !out.contains(recv) {
+                out.push(recv)
+            }
+        }
+        pos = dot + 6u64
+    }
+    out
+}
+
+priv fn lc_blood_line_unlocks_receiver(stripped: str, recv_name: str) -> bool {
+    let n = stripped.len()
+    let pos: u64 = 0u64
+    while pos + 8u64 <= n {
+        let .Some(rel) = find_substr(stripped[pos..n], ".unlock(") else { break }
+        let dot = pos + rel
+        let recv = extract_ident_before(stripped, dot)
+        if recv == recv_name { return true }
+        pos = dot + 8u64
+    }
+    false
+}
+
 priv fn lc_blood_line_releases_fd(stripped: str, fd_name: str) -> bool {
     for (f, is_acq) in lc_blood_extract_fs_lock_calls(stripped) {
         if !is_acq && f == fd_name { return true }
     }
+    if lc_blood_line_unlocks_receiver(stripped, fd_name) {
+        return true
+    }
     if lc_blood_ident_mentioned(stripped, fd_name) {
         let low = to_ascii_lower(stripped)
-        if low.contains("close(") || low.contains("close_quiet(") || low.contains(".unlock(") {
+        if low.contains("close(") || low.contains("close_quiet(") {
             return true
         }
     }
     false
+}
+
+priv fn lc_blood_line_releases_target(stripped: str, target_name: str, is_method_lock: bool) -> bool {
+    if is_method_lock {
+        lc_blood_line_unlocks_receiver(stripped, target_name)
+    } else {
+        lc_blood_line_releases_fd(stripped, target_name)
+    }
 }
 
 priv fn lc_blood_has_word(s: str, word: str) -> bool {
@@ -491,10 +542,11 @@ priv fn lc_blood_has_try_propagation(s: str) -> bool {
 priv fn lc_blood_line_has_unhandled_exit(
     stripped: str,
     fd_name: str,
+    is_method_lock: bool,
     has_errdefer: bool,
     in_try_block: bool,
 ) -> bool {
-    if lc_blood_line_releases_fd(stripped, fd_name) {
+    if lc_blood_line_releases_target(stripped, fd_name, is_method_lock) {
         return false
     }
     if lc_blood_has_word(stripped, "return") {
@@ -508,12 +560,15 @@ priv fn lc_blood_line_has_unhandled_exit(
     false
 }
 
-priv fn lc_blood_defer_releases_fd(defer_body: str, fd_name: str) -> bool {
+priv fn lc_blood_defer_releases_target(defer_body: str, fd_name: str, is_method_lock: bool) -> bool {
+    if is_method_lock {
+        return lc_blood_line_unlocks_receiver(defer_body, fd_name)
+    }
     if !lc_blood_ident_mentioned(defer_body, fd_name) { return false }
     let low = to_ascii_lower(defer_body)
     defer_body.contains(".Unlock")
         || defer_body.contains(".RangeUnlock")
-        || low.contains("unlock")
+        || lc_blood_line_unlocks_receiver(defer_body, fd_name)
         || low.contains("close(")
         || low.contains("close_quiet(")
 }
@@ -612,7 +667,7 @@ priv fn analyze_blood_resource_leak_unreleased(
             body_low.push("\n")
         }
         if f60_is_test_block(rel_file, blk, body_low) { continue }
-        if !body_low.contains("fs.lock(") { continue }
+        if !body_low.contains("fs.lock(") && !body_low.contains(".lock(") { continue }
 
         let defers = lc_blood_collect_defers(blk)
         let reported_fds = Vec.new<str>()
@@ -647,22 +702,31 @@ priv fn analyze_blood_resource_leak_unreleased(
                 continue
             }
 
-            let calls = lc_blood_extract_fs_lock_calls(stripped)
-            for (fd_name, is_acq) in calls {
-                if !is_acq || reported_fds.contains(fd_name) { continue }
+            // Collect both `Fs.lock(fd, .Exclusive/.Shared)` and custom `<var>.lock()` acquires.
+            let acq_targets = Vec.new<(str, bool)>()
+            for (fd_name, is_acq) in lc_blood_extract_fs_lock_calls(stripped) {
+                if is_acq { acq_targets.push((fd_name.clone(), false)) }
+            }
+            for m_recv in lc_blood_extract_method_lock_acquires(stripped) {
+                acq_targets.push((m_recv.clone(), true))
+            }
 
-                // Check if protected by `defer` (covering both `return` and `?`/`fail`) or `errdefer` (covering `?`/`fail`).
+            for (fd_name, is_method_lock) in acq_targets {
+                let rep_key = if is_method_lock { "m:${fd_name}" } else { "f:${fd_name}" }
+                if reported_fds.contains(rep_key) { continue }
+
+                // Check if protected by `defer` (covering both `return` and `?`/`fail`) or `errdefer` (covering `?`/`fail` ONLY).
                 let has_defer_guard = false
                 let has_errdefer_guard = false
                 for def in defers {
                     if def.scope_depth > acq_depth { continue }
-                    if !lc_blood_defer_releases_fd(def.body, fd_name) { continue }
+                    if !lc_blood_defer_releases_target(def.body, fd_name, is_method_lock) { continue }
                     let reachable = if def.start_li <= li {
                         true
                     } else {
                         for m in (li + 1u64)..def.start_li {
                             let m_stripped = strip_string_literals(blk.lines[m].code)
-                            if lc_blood_line_has_unhandled_exit(m_stripped, fd_name, false, false) {
+                            if lc_blood_line_has_unhandled_exit(m_stripped, fd_name, is_method_lock, false, false) {
                                 break false
                             }
                         } else {
@@ -676,13 +740,15 @@ priv fn analyze_blood_resource_leak_unreleased(
                 }
                 if has_defer_guard { continue }
 
-                // Without `defer`, require an unconditional matching `.Unlock` / `close` at <= `acq_depth`
+                // Without `defer`, require an unconditional matching unlock at <= `acq_depth`
                 // with NO unguarded early `return` / `fail` / `?` between acquire and unlock.
+                // Never treat `errdefer { ... }` or `defer { ... }` blocks as normal-path unlocks!
                 let found_uncond_unlock = false
                 let saw_early_exit = false
                 let k_depth = depth
                 let try_until_depth: Option<i64> = .None
                 let branch_unlocked_depth: Option<i64> = .None
+                let skip_defer_until_depth: Option<i64> = .None
 
                 for k in (li + 1u64)..blk.lines.len() {
                     let kln = blk.lines[k]
@@ -692,6 +758,21 @@ priv fn analyze_blood_resource_leak_unreleased(
 
                     if k_depth < acq_depth { break }
 
+                    if skip_defer_until_depth is .Some(sd) {
+                        k_depth = k_depth + kd
+                        if k_depth <= sd { skip_defer_until_depth = .None }
+                        continue
+                    }
+                    if k_trim.starts_with("errdefer ") || k_trim.starts_with("errdefer{")
+                        || k_trim.starts_with("defer ") || k_trim.starts_with("defer{")
+                    {
+                        if k_saw_open && kd > 0i64 {
+                            skip_defer_until_depth = .Some(k_depth)
+                        }
+                        k_depth = k_depth + kd
+                        continue
+                    }
+
                     if branch_unlocked_depth is .Some(bd) {
                         if k_depth < bd { branch_unlocked_depth = .None }
                     }
@@ -699,7 +780,7 @@ priv fn analyze_blood_resource_leak_unreleased(
                     let enters_try = lc_blood_has_word(k_trim, "try") && k_saw_open
                     let in_try = try_until_depth.is_some() || enters_try
 
-                    if lc_blood_line_releases_fd(k_stripped, fd_name) {
+                    if lc_blood_line_releases_target(k_stripped, fd_name, is_method_lock) {
                         if k_depth <= acq_depth {
                             found_uncond_unlock = true
                             break
@@ -707,7 +788,7 @@ priv fn analyze_blood_resource_leak_unreleased(
                             branch_unlocked_depth = .Some(k_depth)
                         }
                     } else if branch_unlocked_depth.is_none() {
-                        if lc_blood_line_has_unhandled_exit(k_stripped, fd_name, has_errdefer_guard, in_try) {
+                        if lc_blood_line_has_unhandled_exit(k_stripped, fd_name, is_method_lock, has_errdefer_guard, in_try) {
                             saw_early_exit = true
                         }
                     }
@@ -722,12 +803,20 @@ priv fn analyze_blood_resource_leak_unreleased(
                 }
 
                 if !found_uncond_unlock || saw_early_exit {
-                    let why = if !found_uncond_unlock {
-                        "Acquires file lock on `${fd_name}` via `Fs.lock` in `${blk.name}` without a matching `.Unlock` or `defer` cleanup — lock leaks until descriptor close and can deadlock waiters"
+                    let why = if is_method_lock {
+                        if !found_uncond_unlock {
+                            "Acquires lock `${fd_name}.lock()` in `${blk.name}` without a matching `${fd_name}.unlock()` or `defer` cleanup — lock leaks on return and can deadlock waiters"
+                        } else {
+                            "Acquires lock `${fd_name}.lock()` in `${blk.name}` without `defer` cleanup — an early `return` or `?` propagation before `${fd_name}.unlock()` leaks the lock"
+                        }
                     } else {
-                        "Acquires file lock on `${fd_name}` via `Fs.lock` in `${blk.name}` without `defer` cleanup — an early `return` or `?` propagation before `.Unlock` leaks the lock"
+                        if !found_uncond_unlock {
+                            "Acquires file lock on `${fd_name}` via `Fs.lock` in `${blk.name}` without a matching `.Unlock` or `defer` cleanup — lock leaks until descriptor close and can deadlock waiters"
+                        } else {
+                            "Acquires file lock on `${fd_name}` via `Fs.lock` in `${blk.name}` without `defer` cleanup — an early `return` or `?` propagation before `.Unlock` leaks the lock"
+                        }
                     }
-                    reported_fds.push(fd_name.clone())
+                    reported_fds.push(rep_key)
                     out.push(RawFinding {
                         kind: .ResourceLeakUnreleased,
                         severity: "HIGH",
@@ -738,7 +827,11 @@ priv fn analyze_blood_resource_leak_unreleased(
                         detail: why,
                         snippet: redact_secret_snippet(ln.raw),
                         evidence_target: fd_name.clone(),
-                        evidence_exception: "Fs.lock acquire without defer cleanup leaks lock on early return or ? error propagation",
+                        evidence_exception: if is_method_lock {
+                            "lock() acquire without defer or matching unlock() leaks lock on normal/early return or ? error propagation"
+                        } else {
+                            "Fs.lock acquire without defer cleanup leaks lock on early return or ? error propagation"
+                        },
                     })
                 }
             }

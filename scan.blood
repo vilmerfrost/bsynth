@@ -197,7 +197,7 @@ pub fn HazardKind.chaos_models_for(h: HazardKind, detail: str) -> Option<(ModelI
                 .Some((.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64))
             }
         },
-        .StaleAsyncResponse | .CancelledStateCommit =>
+        .StaleAsyncResponse =>
             .Some((.VueAsyncBuggy, .VueAsyncFixed, 0x528c951805ac7532u64)),
         .BicepStateHazard => {
             if detail.contains("Complete") {
@@ -208,7 +208,8 @@ pub fn HazardKind.chaos_models_for(h: HazardKind, detail: str) -> Option<(ModelI
                 .Some((.BicepDeployBuggy, .BicepDeployFixed, 0xf99b31a17e5d5e8bu64))
             }
         },
-        .UnlockedRmw
+        .CancelledStateCommit
+        | .UnlockedRmw
         | .MultiTabIdentityRace
         | .NonTerminalSqlUpdate
         | .FlakyTimerTest
@@ -1607,27 +1608,32 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
     let py_paren_depth: i64 = 0i64
     let brace_depth: i64 = 0i64
     let fn_entry_depth: i64 = 0i64
-    let py_triple = 0u8
     let in_block_comment = false
     let blood_triple = false
     let blood_raw_hashes: u64 = 0u64
 
+    let eff_text = match lang {
+        .JsTs | .Vue => js_strip_comments_and_mask_regexes(raw_text),
+        .Python => mask_python_triple_strings_and_comments(raw_text),
+        _ => raw_text.clone(),
+    }
+    let raw_lines = raw_text.lines()
     let line_no: u64 = 0u64
-    for raw_ln in raw_text.lines() {
+    for eff_ln in eff_text.lines() {
         line_no = line_no + 1u64
+        let raw_ln = if line_no <= raw_lines.len() { raw_lines[line_no - 1u64] } else { eff_ln }
         let raw_trim = raw_ln.trim()
 
-        let no_block = match lang {
-            .Rust => strip_block_comments_line(mask_rust_lifetimes(raw_ln), mut in_block_comment),
+        let code_raw = match lang {
+            .JsTs | .Vue | .Python => eff_ln.clone(),
+            .Rust => strip_line_comment(strip_block_comments_line(mask_rust_lifetimes(raw_ln), mut in_block_comment), lang),
             .Blood => {
                 let masked = mask_blood_multiline_strings_line(raw_ln, mut blood_triple, mut blood_raw_hashes)
-                strip_block_comments_line(masked, mut in_block_comment)
+                strip_line_comment(strip_block_comments_line(masked, mut in_block_comment), lang)
             },
-            .JsTs | .Go | .Vue | .Bicep | .Sql => strip_block_comments_line(raw_ln, mut in_block_comment),
-            .Python => python_code_line(raw_ln, mut py_triple),
-            .GhWorkflow | .Shell => raw_ln.clone(),
+            .Go | .Bicep | .Sql => strip_line_comment(strip_block_comments_line(raw_ln, mut in_block_comment), lang),
+            .GhWorkflow | .Shell => strip_line_comment(raw_ln, lang),
         }
-        let code_raw = strip_line_comment(no_block, lang)
         let trimmed = code_raw.trim()
         if trimmed.is_empty() {
             continue
@@ -2555,6 +2561,9 @@ priv fn fn_has_fencing_guard(body_lower: str) -> bool {
     has_any_marker(body_lower, [
         "next_fence",
         "fencing",
+        "fence_token",
+        "fence_id",
+        "fencing_id",
         "fence + 1",
         "fence +=",
         "fence !=",
@@ -2575,6 +2584,100 @@ priv fn fn_has_fencing_guard(body_lower: str) -> bool {
         "nonce",
         "o_excl",
         "etag",
+        "optimistic_lock",
+        "expected_version",
+        "current_version",
+        "check_version",
+        "if_version",
+        "cas_version",
+        "lease_version",
+        "state_version",
+        "row_version",
+        "version=",
+        "version =",
+        "version ==",
+        "version !=",
+        "== version",
+        "!= version",
+        "token ==",
+        "token !=",
+        "== token",
+        "!= token",
+        "token_version",
+    ])
+}
+
+priv fn py_call_window_lower(lines: Vec<SourceLine>, idx: u64) -> str {
+    let first = to_ascii_lower(strip_string_literals(lines[idx].code))
+    let pdepth = count_parens_outside_strings(lines[idx].code)
+    if pdepth <= 0i64 { return first }
+    let buf = first
+    let end = if idx + 6u64 < lines.len() { idx + 6u64 } else { lines.len() }
+    for j in (idx + 1u64)..end {
+        buf.push(" ")
+        buf.push(to_ascii_lower(strip_string_literals(lines[j].code)))
+        pdepth = pdepth + count_parens_outside_strings(lines[j].code)
+        if pdepth <= 0i64 { break }
+    }
+    buf
+}
+
+priv fn is_py_ttl_lease_acquire(lines: Vec<SourceLine>, idx: u64) -> bool {
+    let win = py_call_window_lower(lines, idx)
+    // 1. Redis / cache NX+TTL acquire: `redis.set(key, owner, nx=True, ex=30)` / `px=30000`
+    if win.contains(".set(")
+        && has_any_marker(win, ["nx=true", "nx = true"])
+        && has_any_marker(win, ["ex=", "ex =", "px=", "px =", "exat=", "pxat=", "ttl=", "ttl =", "timeout=", "timeout ="])
+    {
+        return true
+    }
+    // 2. Explicit lease helper call with TTL: `acquire_lease(..., ttl=30)`
+    if has_any_marker(win, [
+        "acquire_lease(", "take_lease(", "claim_lease(", "get_lease(",
+        "grab_lease(", "lock_lease(", "renew_lease(",
+    ]) && (has_any_marker(win, [
+        "ttl=", "ttl =", "timeout=", "timeout =", "ex=", "ex =", "px=", "px =",
+        "expire=", "expire =", "duration=", "lease_ms=", "lease_s=",
+    ]) || has_ident_word(win, "ttl"))
+    {
+        return true
+    }
+    // 3. Distributed lock constructor with TTL/timeout: `redis.lock(..., timeout=30)`
+    if has_any_marker(win, ["redis.lock(", "r.lock(", "redis_client.lock(", "client.lock("])
+        && has_any_marker(win, ["timeout=", "timeout =", "ttl=", "ttl =", "expire=", "expire ="])
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_py_lease_protected_mutation(code: str, low: str) -> bool {
+    let t = low.trim()
+    if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ")
+        || t.starts_with("if ") || t.starts_with("elif ") || t.starts_with("while ")
+        || t.starts_with("import ") || t.starts_with("from ")
+    {
+        return false
+    }
+    if has_any_marker(t, [
+        "nx=true", "nx = true", "acquire_lease(", "take_lease(", "claim_lease(",
+        "logger.", "logging.", "print(", "log.",
+        ".delete(", ".expire(", "release_lease(", "release_lock(", ".release(", ".unlock(",
+    ]) {
+        return false
+    }
+    if is_takeover_mutation(code, .Python) {
+        return true
+    }
+    has_any_marker(t, [
+        "persist(", ".persist(",
+        ".write(", "write(", "write_state(", "write_record(", "write_data(", "write_row(", "write_value(",
+        ".save(", "save(", "save_state(", "save_record(", "save_data(",
+        ".update(", "update(", "update_state(", "update_record(", "update_row(",
+        ".commit(", "commit(",
+        ".upsert(", "upsert(",
+        ".set_state(", "set_state(",
+        ".put(", ".store(", ".execute(",
     ])
 }
 
@@ -3832,6 +3935,7 @@ priv fn analyze_fn_block(
     let read_lines = Vec.new<u64>()
     let read_spans = Vec.new<u64>()
     let first_ttl_line: Option<u64> = .None
+    let first_py_lease_line: Option<u64> = .None
     let toctou_checks = Vec.new<ToctouCheck>()
 
     for idx in 0..n {
@@ -3850,6 +3954,9 @@ priv fn analyze_fn_block(
                 || trimmed_low.starts_with("function "))
         if !is_fn_hdr_line && is_ttl_or_stale_check(low) {
             first_ttl_line = .Some(ln.line_no)
+        }
+        if lang == .Python && !is_fn_hdr_line && is_py_ttl_lease_acquire(blk.lines, idx) {
+            first_py_lease_line = .Some(ln.line_no)
         }
 
         // Record check-then-act exists() checks (always record negated lock checks for T1741 too).
@@ -3902,6 +4009,27 @@ priv fn analyze_fn_block(
                         snippet: redact_secret_snippet(ln.raw),
                         evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
                     })
+                }
+            }
+            if !emitted_lease_here && lang == .Python {
+                if first_py_lease_line is .Some(lline) {
+                    if ln.line_no > lline
+                        && (ln.line_no - lline) <= 45u64
+                        && is_py_lease_protected_mutation(code, low)
+                    {
+                        emitted_lease_here = true
+                        first_py_lease_line = .None
+                        let lock_expr = extract_line_target_expr(code, lang)
+                        out.push(RawFinding {
+                            kind: .LeaseWithoutFencing,
+                            file: rel_file.clone(),
+                            line: ln.line_no,
+                            function: blk.name.clone(),
+                            detail: HazardKind.LeaseWithoutFencing.summary(),
+                            snippet: redact_secret_snippet(ln.raw),
+                            evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
+                        })
+                    }
                 }
             }
         }
@@ -5640,6 +5768,388 @@ priv fn vue_consume_script_block(
     n
 }
 
+/// Whole-file JS/TS comment stripper and regex-literal masker using full JS regex-prefix
+/// disambiguation (`VueJsRegexState`) and `[...]` character-class tracking.
+/// - Preserves exact newline count and line numbers.
+/// - Replaces `// ...` and `/* ... */` comment bodies with spaces (never triggered inside `'...'`,
+///   `"..."`, `` `...` `` text, or `/.../` regexes including `/[//]/` and `/[/*]/`).
+/// - Replaces `/regex/` literal interiors with spaces so regex patterns never trigger false positives.
+/// - Tracks template literal `${...}` interpolations so comments/regexes inside `${...}` are handled.
+priv fn js_strip_comments_and_mask_regexes(raw_text: str) -> str {
+    if !raw_text.contains("/") && !raw_text.contains("`") {
+        return raw_text.clone()
+    }
+    let n = raw_text.len()
+    let src: [u8] = raw_text
+    let out = std.bytes.Bytes.with_capacity(n)
+    let js_state: u8 = 0u8 // 0=code, 1='...', 2="...", 3=`...`, 4=//, 5=/*...*/
+    let js_esc = false
+    let brace_depth: u64 = 0u64
+    let tpl_stack = Vec.new<u64>()
+    let st = vue_js_regex_state_new()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = src[i]
+        if js_state == 4u8 {
+            if b == 10u8 {
+                out.push_byte(10u8)
+                js_state = 0u8
+            } else {
+                out.push_byte(32u8)
+            }
+            i = i + 1u64
+            continue
+        }
+        if js_state == 5u8 {
+            if b == 42u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
+                out.push_byte(32u8)
+                out.push_byte(32u8)
+                js_state = 0u8
+                i = i + 2u64
+            } else {
+                out.push_byte(if b == 10u8 { 10u8 } else { 32u8 })
+                i = i + 1u64
+            }
+            continue
+        }
+        if js_state == 1u8 || js_state == 2u8 || js_state == 3u8 {
+            if js_state == 3u8 && !js_esc && b == 36u8 && i + 1u64 < n && src[i + 1u64] == 123u8 {
+                out.push_byte(36u8)
+                out.push_byte(123u8)
+                tpl_stack.push(brace_depth)
+                brace_depth = 0u64
+                js_state = 0u8
+                vue_js_on_open_brace(mut st, true)
+                i = i + 2u64
+                continue
+            }
+            out.push_byte(b)
+            if b == 10u8 {
+                if js_state != 3u8 && !js_esc {
+                    js_state = 0u8
+                    vue_js_on_literal_end(mut st)
+                }
+                js_esc = false
+            } else if js_esc {
+                js_esc = false
+            } else if b == 92u8 {
+                js_esc = true
+            } else if (js_state == 1u8 && b == 39u8)
+                || (js_state == 2u8 && b == 34u8)
+                || (js_state == 3u8 && b == 96u8)
+            {
+                js_state = 0u8
+                vue_js_on_literal_end(mut st)
+            }
+            i = i + 1u64
+            continue
+        }
+
+        if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
+            js_state = 4u8
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i = i + 2u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src[i + 1u64] == 42u8 {
+            js_state = 5u8
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i = i + 2u64
+            continue
+        }
+        if b == 47u8 && st.regex_allowed {
+            if vue_scan_js_regex_end(src, i, "", true) is .Some((close_slash, end_after_flags)) {
+                out.push_byte(47u8)
+                for _ in (i + 1u64)..close_slash {
+                    out.push_byte(32u8)
+                }
+                out.push_byte(47u8)
+                for m in (close_slash + 1u64)..end_after_flags {
+                    out.push_byte(src[m])
+                }
+                vue_js_on_literal_end(mut st)
+                i = end_after_flags
+                continue
+            }
+        }
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            out.push_byte(b)
+            js_state = if b == 39u8 { 1u8 } else if b == 34u8 { 2u8 } else { 3u8 }
+            vue_js_on_literal_end(mut st)
+            i = i + 1u64
+            continue
+        }
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if vue_is_js_ident_start(b) {
+            let word_end = i + 1u64
+            while word_end < n && vue_is_js_ident_char(src[word_end]) {
+                word_end = word_end + 1u64
+            }
+            for m in i..word_end {
+                out.push_byte(src[m])
+            }
+            vue_js_on_ident(mut st, src, i, word_end)
+            i = word_end
+            continue
+        }
+        if b >= 48u8 && b <= 57u8 {
+            let num_end = i + 1u64
+            while num_end < n && vue_is_js_ident_char(src[num_end]) {
+                num_end = num_end + 1u64
+            }
+            for m in i..num_end {
+                out.push_byte(src[m])
+            }
+            vue_js_on_literal_end(mut st)
+            i = num_end
+            continue
+        }
+        if b == 123u8 {
+            out.push_byte(b)
+            brace_depth = brace_depth + 1u64
+            vue_js_on_open_brace(mut st, false)
+            i = i + 1u64
+            continue
+        }
+        if b == 125u8 {
+            out.push_byte(b)
+            if brace_depth > 0u64 {
+                brace_depth = brace_depth - 1u64
+                vue_js_on_close_brace(mut st, false)
+            } else if !tpl_stack.is_empty() {
+                brace_depth = try {
+                    tpl_stack.pop()?
+                } catch {
+                    std.NotFound => 0u64,
+                }
+                js_state = 3u8
+                vue_js_on_close_brace(mut st, true)
+            } else {
+                vue_js_on_punct(mut st, b)
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 40u8 {
+            out.push_byte(b)
+            vue_js_on_open_paren(mut st)
+            i = i + 1u64
+            continue
+        }
+        if b == 41u8 {
+            out.push_byte(b)
+            vue_js_on_close_paren(mut st)
+            i = i + 1u64
+            continue
+        }
+        if b == 91u8 {
+            out.push_byte(b)
+            vue_js_on_open_bracket(mut st)
+            i = i + 1u64
+            continue
+        }
+        if b == 93u8 {
+            out.push_byte(b)
+            vue_js_on_close_bracket(mut st)
+            i = i + 1u64
+            continue
+        }
+        if b == 46u8 {
+            if i + 2u64 < n && src[i + 1u64] == 46u8 && src[i + 2u64] == 46u8 {
+                out.push_byte(46u8)
+                out.push_byte(46u8)
+                out.push_byte(46u8)
+                vue_js_on_spread(mut st)
+                i = i + 3u64
+                continue
+            }
+            out.push_byte(b)
+            vue_js_on_dot(mut st)
+            i = i + 1u64
+            continue
+        }
+        if (b == 43u8 || b == 45u8) && i + 1u64 < n && src[i + 1u64] == b {
+            out.push_byte(b)
+            out.push_byte(b)
+            vue_js_on_inc_dec(mut st)
+            i = i + 2u64
+            continue
+        }
+        out.push_byte(b)
+        vue_js_on_punct(mut st, b)
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Whole-file Python multiline triple-quoted string & comment masker.
+/// Masks `"""..."""`, `'''...'''`, raw `r"""..."""` / `rb"""..."""` / `b"""..."""`,
+/// and literal text parts of `f"""..."""` / `rf"""..."""` / `fr"""..."""` with spaces while
+/// preserving exact newline counts, single-line strings, and `{...}` interpolation expressions
+/// inside f-strings.
+priv fn mask_python_triple_strings_and_comments(raw_text: str) -> str {
+    let n = raw_text.len()
+    let src: [u8] = raw_text
+    let out = std.bytes.Bytes.with_capacity(n)
+    let triple_q: u8 = 0u8
+    let triple_is_fstr = false
+    let triple_f_depth: u64 = 0u64
+    let sq_quote: u8 = 0u8
+    let esc = false
+    let in_cmt = false
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = src[i]
+        if in_cmt {
+            if b == 10u8 {
+                in_cmt = false
+                out.push_byte(10u8)
+            } else {
+                out.push_byte(32u8)
+            }
+            i = i + 1u64
+            continue
+        }
+        if sq_quote != 0u8 {
+            out.push_byte(b)
+            if b == 10u8 {
+                sq_quote = 0u8
+                esc = false
+            } else if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == sq_quote {
+                sq_quote = 0u8
+            }
+            i = i + 1u64
+            continue
+        }
+        if triple_q != 0u8 && triple_f_depth == 0u64 {
+            if b == 10u8 {
+                esc = false
+                out.push_byte(10u8)
+                i = i + 1u64
+                continue
+            }
+            if esc {
+                esc = false
+                out.push_byte(32u8)
+                i = i + 1u64
+                continue
+            }
+            if b == 92u8 {
+                esc = true
+                out.push_byte(32u8)
+                i = i + 1u64
+                continue
+            }
+            if b == triple_q && i + 2u64 < n && src[i + 1u64] == triple_q && src[i + 2u64] == triple_q {
+                triple_q = 0u8
+                triple_is_fstr = false
+                out.push_byte(32u8)
+                out.push_byte(32u8)
+                out.push_byte(32u8)
+                i = i + 3u64
+                continue
+            }
+            if triple_is_fstr {
+                if b == 123u8 {
+                    if i + 1u64 < n && src[i + 1u64] == 123u8 {
+                        out.push_byte(32u8)
+                        out.push_byte(32u8)
+                        i = i + 2u64
+                        continue
+                    }
+                    triple_f_depth = 1u64
+                    out.push_byte(123u8)
+                    i = i + 1u64
+                    continue
+                }
+                if b == 125u8 && i + 1u64 < n && src[i + 1u64] == 125u8 {
+                    out.push_byte(32u8)
+                    out.push_byte(32u8)
+                    i = i + 2u64
+                    continue
+                }
+            }
+            out.push_byte(32u8)
+            i = i + 1u64
+            continue
+        }
+
+        // Normal code or inside `{...}` of an f-triple-string.
+        if b == 35u8 {
+            in_cmt = true
+            out.push_byte(32u8)
+            i = i + 1u64
+            continue
+        }
+        if triple_q != 0u8 && triple_f_depth > 0u64 {
+            if b == 123u8 {
+                triple_f_depth = triple_f_depth + 1u64
+                out.push_byte(b)
+                i = i + 1u64
+                continue
+            }
+            if b == 125u8 {
+                triple_f_depth = triple_f_depth - 1u64
+                out.push_byte(b)
+                i = i + 1u64
+                continue
+            }
+        }
+        if triple_q == 0u8 && (b == 34u8 || b == 39u8)
+            && i + 2u64 < n && src[i + 1u64] == b && src[i + 2u64] == b
+        {
+            // Check up to 2 string prefix letters (`r`, `f`, `b`, `u`, `rf`, `fr`, etc.) before `i`.
+            let is_f = false
+            let pstart = i
+            while pstart > 0u64 && i - pstart < 2u64 {
+                let pb = std.text.ascii_lower(src[pstart - 1u64])
+                if pb == 102u8 || pb == 114u8 || pb == 98u8 || pb == 117u8 {
+                    pstart = pstart - 1u64
+                } else {
+                    break
+                }
+            }
+            if pstart < i && (pstart == 0u64 || !is_ident_byte(src[pstart - 1u64])) {
+                for pk in pstart..i {
+                    let pb = std.text.ascii_lower(src[pk])
+                    if pb == 102u8 { is_f = true }
+                }
+            }
+            triple_q = b
+            triple_is_fstr = is_f
+            triple_f_depth = 0u64
+            esc = false
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i = i + 3u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            sq_quote = b
+            esc = false
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 priv fn extract_vue_script_masked(raw_text: str) -> (str, bool) {
     let n = raw_text.len()
     let src: [u8] = raw_text
@@ -6848,12 +7358,17 @@ priv fn verify_balanced_delimiters(text: str, lang: SourceLang) -> (bool, str) {
     let braces: i64 = 0i64
     let in_block_comment = false
 
-    for raw_ln in text.lines() {
-        let no_block = match lang {
-            .JsTs | .Blood | .Go | .Rust | .Vue | .Bicep | .Sql => strip_block_comments_line(raw_ln, mut in_block_comment),
-            .Python | .GhWorkflow | .Shell => raw_ln.clone(),
+    let scan_text = if lang == .JsTs || lang == .Vue {
+        js_strip_comments_and_mask_regexes(text)
+    } else {
+        text.clone()
+    }
+    for raw_ln in scan_text.lines() {
+        let code = match lang {
+            .JsTs | .Vue => raw_ln.clone(),
+            .Blood | .Go | .Rust | .Bicep | .Sql => strip_line_comment(strip_block_comments_line(raw_ln, mut in_block_comment), lang),
+            .Python | .GhWorkflow | .Shell => strip_line_comment(raw_ln, lang),
         }
-        let code = strip_line_comment(no_block, lang)
         let in_sq = false
         let in_dq = false
         let esc = false
@@ -7196,6 +7711,9 @@ priv fn file_might_have_hazard(text: str, lang: SourceLang) -> bool {
                 || text.contains("write_text_atomic(")
                 || text.contains("write_json_atomic(")
                 || text.contains("replace_atomic(")
+                || text.contains(".set(")
+                || text.contains("_lease(")
+                || text.contains(".lock(")
         },
         .JsTs => {
             jsts_might_have_fs_hazard(text) || web_might_have_async_race(text)

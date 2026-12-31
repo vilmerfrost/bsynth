@@ -199,7 +199,7 @@ priv fn analyze_py_silent_except(
     raw_text: str,
     mut out: Vec<RawFinding>,
 ) {
-    let slines = f58_clean_lines(raw_text, .Python)
+    let slines = f58_clean_lines_py_code(raw_text)
     let raw_lines = raw_text.lines()
     let fn_name = "<module>"
     let n = slines.len()
@@ -634,7 +634,7 @@ priv fn analyze_py_http_no_timeout(
         || raw_text.contains("import aiohttp") || raw_text.contains("from aiohttp")
         || raw_text.contains("import urllib") || raw_text.contains("from urllib")
 
-    let slines = f58_clean_lines(raw_text, .Python)
+    let slines = f58_clean_lines_py_code(raw_text)
     let fn_name = "<module>"
     let http_client_vars = Vec.new<str>()
     let http_client_with_timeout = Vec.new<str>()
@@ -1015,7 +1015,7 @@ priv fn analyze_py_unguarded_bg_task(
     mut out: Vec<RawFinding>,
 ) {
     if !raw_text.contains("create_task(") && !raw_text.contains(".submit(") { return }
-    let slines = f58_clean_lines(raw_text, .Python)
+    let slines = f58_clean_lines_py_code(raw_text)
     let fn_name = "<module>"
     for idx in 0..slines.len() {
         let ln = slines[idx]

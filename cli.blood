@@ -339,6 +339,7 @@ fn parse_args(args: Vec<str>) -> Result<Args, str> {
         let arg = specs[at].1.clone()
         if arg.is_empty() {
             if inline is .Some(_) { return .Err("$sub: $a takes no value. $hint") }
+            if has_flag(out, name) { return .Err("$sub: $a given more than once. $hint") }
             out.flags.push((name, ""))
             continue
         }
@@ -419,6 +420,12 @@ test "unknown, repeated and incomplete flags are named" {
     assert refused(["scna"], "unknown command 'scna'. Did you mean scan?")
     assert refused(["scan", "--baseline"], "missing value for --baseline")
     assert refused(["scan", "--baseline", "a", "--baseline", "b"], "--baseline given more than once")
+    assert refused(["scan", "--json", "--json"], "--json given more than once")
+    assert refused(["scan", "--prove", "--prove"], "--prove given more than once")
+    assert refused(["explain", "--list", "--list"], "--list given more than once")
+    assert refused(["scan", "--strict", "--strict"], "--strict given more than once")
+    assert refused(["scan", "--quiet", "-q"], "-q given more than once")
+    assert refused(["pr-check", "--json", "--json"], "--json given more than once")
     assert refused(["pr-check", "--baseline", "a", "--write-baseline", "b"], "use --baseline or --write-baseline")
     assert refused(["pr-check", "--include-dirty", "--committed-only"], "use --include-dirty or --committed-only")
     assert refused(["scan", "--bogus"], "unknown flag '--bogus'")
