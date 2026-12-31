@@ -63,10 +63,9 @@ priv fn sota_is_silent_catch_fragment(compact: str) -> bool {
     ])
 }
 
-priv fn sota_catch_block_is_silent(slines: Vec<SourceLine>, start_idx: u64) -> bool {
-    let n = slines.len()
-    let ln = slines[start_idx]
-    let stripped = web_strip_strings(ln.code)
+priv fn sota_catch_block_is_silent(pairs: Vec<(SourceLine, str)>, start_idx: u64) -> bool {
+    let n = pairs.len()
+    let (ln, stripped) = pairs[start_idx]
     let compact = stripped.replace(" ", "").replace("\t", "")
     if compact.contains("catch{}") || compact.contains("catch(){}")
         || compact.contains("catch(_){}") || compact.contains("catch(e){}")
@@ -77,9 +76,9 @@ priv fn sota_catch_block_is_silent(slines: Vec<SourceLine>, start_idx: u64) -> b
     if !stripped.contains("catch") { return false }
     // Count braces strictly starting at `catch` so a leading `}` closing the `try` block
     // (`} catch (err) {`) does not cancel out the catch block's opening `{`!
-    let catch_tail = match find_substr(ln.code, "catch") {
-        .Some(cp) => ln.code[cp..ln.code.len()].clone(),
-        .None => ln.code.clone(),
+    let catch_tail = match find_substr(stripped, "catch") {
+        .Some(cp) => stripped[cp..stripped.len()].clone(),
+        .None => stripped.clone(),
     }
     let (d0, saw_open) = count_braces_outside_strings(catch_tail)
     if !saw_open { return false }
@@ -87,8 +86,8 @@ priv fn sota_catch_block_is_silent(slines: Vec<SourceLine>, start_idx: u64) -> b
     let body_stmts: u64 = 0u64
     let j = start_idx + 1u64
     while j < n && j <= start_idx + 8u64 && depth > 0i64 {
-        let cur = web_strip_strings(slines[j].code).trim()
-        let (dj, _) = count_braces_outside_strings(slines[j].code)
+        let cur = pairs[j].1.trim()
+        let (dj, _) = count_braces_outside_strings(pairs[j].1)
         depth = depth + dj
         if cur != "}" && cur != "};" && !cur.is_empty() {
             if cur != "return false" && cur != "return false;" && cur != "return null" && cur != "return null;" && cur != "return" && cur != "return;" {
@@ -97,10 +96,11 @@ priv fn sota_catch_block_is_silent(slines: Vec<SourceLine>, start_idx: u64) -> b
         }
         j += 1u64
     }
+    let _ = ln
     depth <= 0i64 && body_stmts == 0u64
 }
 
-priv fn sota_is_post_put_rollback_delete(slines: Vec<SourceLine>, idx: u64, stripped: str, fn_low: str) -> bool {
+priv fn sota_is_post_put_rollback_delete(pairs: Vec<(SourceLine, str)>, idx: u64, stripped: str, fn_low: str) -> bool {
     // Only single-entry `cache.delete(key)` (never whole-cache `caches.delete` / `cacheStorage.delete`).
     if !stripped.contains("cache.delete(") || stripped.contains("caches.delete(") || stripped.contains("cacheStorage.delete(") {
         return false
@@ -110,7 +110,7 @@ priv fn sota_is_post_put_rollback_delete(slines: Vec<SourceLine>, idx: u64, stri
     }
     let start = if idx > 8u64 { idx - 8u64 } else { 0u64 }
     for k in start..idx {
-        let prev = web_strip_strings(slines[k].code)
+        let prev = pairs[k].1
         if prev.contains("cache.put(") {
             return true
         }
@@ -118,53 +118,115 @@ priv fn sota_is_post_put_rollback_delete(slines: Vec<SourceLine>, idx: u64, stri
     false
 }
 
+/// Joins a `.catch(` call that spans multiple lines (up to 6 subsequent lines / matching `)`)
+/// using the whole-file template/string-masked `pairs` text.
+priv fn sota_join_multiline_catch_expr(pairs: Vec<(SourceLine, str)>, idx: u64) -> str {
+    let first = pairs[idx].1
+    let n = pairs.len()
+    let flen = first.len()
+    let pos: u64 = 0u64
+    let open_depth: i64 = 0i64
+    while pos + 7u64 <= flen {
+        let .Some(rel) = find_substr(first[pos..flen], ".catch(") else { break }
+        let cp = pos + rel
+        let open_pos = cp + 6u64
+        let pdepth: i64 = 0i64
+        let closed_at: Option<u64> = .None
+        for k in open_pos..flen {
+            let b = first.byte(k)
+            if b == 40u8 { pdepth += 1i64 }
+            else if b == 41u8 {
+                pdepth -= 1i64
+                if pdepth <= 0i64 {
+                    closed_at = .Some(k)
+                    break
+                }
+            }
+        }
+        if closed_at is .Some(end_k) {
+            pos = end_k + 1u64
+        } else {
+            open_depth = pdepth
+            break
+        }
+    }
+    if open_depth <= 0i64 { return first.clone() }
+    let buf = first.clone()
+    let pdepth = open_depth
+    let limit = if idx + 6u64 < n { idx + 6u64 } else { n }
+    for j in (idx + 1u64)..limit {
+        let nxt = pairs[j].1.trim()
+        if nxt.is_empty() { continue }
+        buf.push(" ")
+        buf.push(nxt)
+        for k in 0..nxt.len() {
+            let b = nxt.byte(k)
+            if b == 40u8 { pdepth += 1i64 }
+            else if b == 41u8 {
+                pdepth -= 1i64
+                if pdepth <= 0i64 { break }
+            }
+        }
+        if pdepth <= 0i64 { break }
+    }
+    buf
+}
+
 priv fn analyze_sw_cache_leak(
     rel_file: str,
     lang: SourceLang,
-    slines: Vec<SourceLine>,
+    pairs: Vec<(SourceLine, str)>,
     mut out: Vec<RawFinding>,
     mut sw_reported_lines: Vec<u64>,
 ) {
     let fn_name = "<module>"
-    let n = slines.len()
+    let n = pairs.len()
     for i in 0..n {
-        let ln = slines[i]
-        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+        let (ln, stripped) = pairs[i]
+        if stripped.trim().is_empty() { continue }
+        if web_detect_async_fn_header(stripped) is .Some(nm) {
             fn_name = nm
-        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+        } else if detect_fn_header(stripped, .JsTs) is .Some(nm) {
             fn_name = nm
         }
-        let stripped = web_strip_strings(ln.code)
         if !sota_is_cache_delete_call(stripped) { continue }
         let fn_low = to_ascii_lower(fn_name)
-        if sota_is_post_put_rollback_delete(slines, i, stripped, fn_low) {
+        if sota_is_post_put_rollback_delete(pairs, i, stripped, fn_low) {
             // Suppress both SW_CACHE_LEAK and duplicate TS_UNHANDLED_PROMISE on best-effort post-put rollback.
             sw_reported_lines.push(ln.line_no)
             continue
         }
 
-        // Gather up to 4 lines for chained `.catch(...)` or surrounding `try { ... } catch {}`.
-        let chain = stripped.clone()
-        let j = i + 1u64
-        while j < n && j <= i + 3u64 {
-            let nxt = web_strip_strings(slines[j].code).trim()
-            if nxt.starts_with(".") || nxt.starts_with(")") || nxt.starts_with("catch") {
-                chain.push(" ")
-                chain.push(nxt)
-                j += 1u64
-            } else {
-                break
+        // Gather up to 5 lines for chained `.catch(...)` (including multiline `.catch(\n () => {}\n)`) or surrounding `try { ... } catch {}`.
+        let chain = sota_join_multiline_catch_expr(pairs, i)
+        if !chain.contains(".catch(") {
+            let j = i + 1u64
+            while j < n && j <= i + 3u64 {
+                let nxt = pairs[j].1.trim()
+                if nxt.is_empty() { j += 1u64; continue }
+                if nxt.starts_with(".") || nxt.starts_with(")") || nxt.starts_with("catch") {
+                    if nxt.contains(".catch(") {
+                        chain.push(" ")
+                        chain.push(sota_join_multiline_catch_expr(pairs, j))
+                        break
+                    }
+                    chain.push(" ")
+                    chain.push(nxt)
+                    j += 1u64
+                } else {
+                    break
+                }
             }
         }
-        let compact = chain.replace(" ", "").replace("\t", "")
+        let compact = chain.replace(" ", "").replace("\t", "").replace("\r", "")
         let swallowed_chain = sota_is_silent_catch_fragment(compact)
 
         let swallowed_try = false
         let scan_end = if i + 6u64 < n { i + 6u64 } else { n }
         for k in (i + 1u64)..scan_end {
-            let kstr = web_strip_strings(slines[k].code).trim()
+            let kstr = pairs[k].1.trim()
             if kstr.starts_with("} catch") || kstr.starts_with("catch") {
-                if sota_catch_block_is_silent(slines, k) {
+                if sota_catch_block_is_silent(pairs, k) {
                     swallowed_try = true
                 }
                 break
@@ -225,13 +287,13 @@ priv fn sota_has_vue_cleanup_hook(file_code_low: str) -> bool {
     ])
 }
 
-priv fn sota_add_event_has_auto_cleanup(slines: Vec<SourceLine>, idx: u64) -> bool {
+priv fn sota_add_event_has_auto_cleanup(pairs: Vec<(SourceLine, str)>, idx: u64) -> bool {
     let buf = ""
-    let end = if idx + 8u64 < slines.len() { idx + 8u64 } else { slines.len() }
+    let end = if idx + 8u64 < pairs.len() { idx + 8u64 } else { pairs.len() }
     let depth: i64 = 0i64
     let started = false
     for k in idx..end {
-        let stripped = web_strip_strings(slines[k].code)
+        let stripped = pairs[k].1
         let scan_from: u64 = 0u64
         if k == idx {
             if find_substr(stripped, "addEventListener(") is .Some(ap) {
@@ -277,8 +339,8 @@ priv fn sota_extract_first_event_arg(code: str, after_paren: u64) -> (str, str) 
     ("", "")
 }
 
-priv fn sota_extract_first_event_arg_multiline(slines: Vec<SourceLine>, line_idx: u64, after_paren: u64) -> (str, str) {
-    let first = slines[line_idx].code
+priv fn sota_extract_first_event_arg_multiline(pairs: Vec<(SourceLine, str)>, line_idx: u64, after_paren: u64) -> (str, str) {
+    let first = pairs[line_idx].0.code
     let (lit0, var0) = sota_extract_first_event_arg(first, after_paren)
     if !lit0.is_empty() || !var0.is_empty() {
         return (lit0, var0)
@@ -287,9 +349,9 @@ priv fn sota_extract_first_event_arg_multiline(slines: Vec<SourceLine>, line_idx
     if after_paren < first.len() && !first[after_paren..first.len()].trim().is_empty() {
         return ("", "")
     }
-    let end = if line_idx + 6u64 < slines.len() { line_idx + 6u64 } else { slines.len() }
+    let end = if line_idx + 6u64 < pairs.len() { line_idx + 6u64 } else { pairs.len() }
     for k in (line_idx + 1u64)..end {
-        let code = slines[k].code
+        let code = pairs[k].0.code
         let trimmed = code.trim()
         if trimmed.is_empty() { continue }
         if trimmed.starts_with(")") { return ("", "") }
@@ -409,7 +471,7 @@ priv fn analyze_vue_unbound_listener(
     rel_file: str,
     lang: SourceLang,
     raw_text: str,
-    slines: Vec<SourceLine>,
+    pairs: Vec<(SourceLine, str)>,
     mut out: Vec<RawFinding>,
 ) {
     let is_vue_ctx = lang == .Vue
@@ -422,19 +484,19 @@ priv fn analyze_vue_unbound_listener(
     let disconnected_observers = Vec.new<str>()
     let cleared_timers = Vec.new<str>()
 
-    for li in 0..slines.len() {
-        let ln = slines[li]
-        let stripped = web_strip_strings(ln.code)
+    for li in 0..pairs.len() {
+        let (_, stripped) = pairs[li]
+        if stripped.trim().is_empty() { continue }
         let low = to_ascii_lower(stripped)
         file_low.push(low)
         file_low.push("\n")
 
         // Collect removed event names from `removeEventListener('<evt>', ...)` (including multiline calls)
         let rpos: u64 = 0u64
-        while rpos + 20u64 <= ln.code.len() {
-            let .Some(rel) = find_substr(ln.code[rpos..ln.code.len()], "removeEventListener(") else { break }
+        while rpos + 20u64 <= stripped.len() {
+            let .Some(rel) = find_substr(stripped[rpos..stripped.len()], "removeEventListener(") else { break }
             let at = rpos + rel
-            let (lit_evt, var_evt) = sota_extract_first_event_arg_multiline(slines, li, at + 20u64)
+            let (lit_evt, var_evt) = sota_extract_first_event_arg_multiline(pairs, li, at + 20u64)
             if !lit_evt.is_empty() && !removed_events.contains(lit_evt) {
                 removed_events.push(lit_evt)
             }
@@ -472,13 +534,13 @@ priv fn analyze_vue_unbound_listener(
     let has_clear_interval = file_low.contains("clearinterval(")
 
     let fn_name = "<script setup>"
-    for i in 0..slines.len() {
-        let ln = slines[i]
-        let stripped = web_strip_strings(ln.code)
+    for i in 0..pairs.len() {
+        let (ln, stripped) = pairs[i]
+        if stripped.trim().is_empty() { continue }
         let low = to_ascii_lower(stripped)
-        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+        if web_detect_async_fn_header(stripped) is .Some(nm) {
             fn_name = nm
-        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+        } else if detect_fn_header(stripped, .JsTs) is .Some(nm) {
             fn_name = nm
         } else if stripped.contains("onMounted(") {
             fn_name = "onMounted"
@@ -486,11 +548,11 @@ priv fn analyze_vue_unbound_listener(
 
         // 1. window/document addEventListener — match each registered event individually!
         if has_any_marker(stripped, ["window.addEventListener(", "document.addEventListener(", "globalThis.addEventListener("]) {
-            let cleaned = sota_add_event_has_auto_cleanup(slines, i)
+            let cleaned = sota_add_event_has_auto_cleanup(pairs, i)
             let evt_label = ""
             if !cleaned {
-                if find_substr(ln.code, "addEventListener(") is .Some(ap) {
-                    let (lit_evt, var_evt) = sota_extract_first_event_arg_multiline(slines, i, ap + 17u64)
+                if find_substr(stripped, "addEventListener(") is .Some(ap) {
+                    let (lit_evt, var_evt) = sota_extract_first_event_arg_multiline(pairs, i, ap + 17u64)
                     if !lit_evt.is_empty() {
                         evt_label = lit_evt.clone()
                         if has_cleanup_hook && removed_events.contains(lit_evt) {
@@ -690,12 +752,13 @@ priv fn analyze_vue_template_vhtml(
     }
 }
 
-priv fn sota_collect_sanitized_bindings(slines: Vec<SourceLine>) -> Vec<str> {
+priv fn sota_collect_sanitized_bindings(pairs: Vec<(SourceLine, str)>) -> Vec<str> {
     let vars = Vec.new<str>()
-    for ln in slines {
-        let low = to_ascii_lower(ln.code)
+    for (_, stripped) in pairs {
+        if stripped.trim().is_empty() { continue }
+        let low = to_ascii_lower(stripped)
         if !sota_expr_is_sanitized(low) { continue }
-        let trimmed = ln.code.trim()
+        let trimmed = stripped.trim()
         for kw in ["const ", "let ", "var "] {
             if trimmed.starts_with(kw) {
                 let nm = extract_ident_after(trimmed, kw.len())
@@ -712,28 +775,28 @@ priv fn analyze_vue_unsafe_vhtml(
     rel_file: str,
     lang: SourceLang,
     raw_text: str,
-    slines: Vec<SourceLine>,
+    pairs: Vec<(SourceLine, str)>,
     mut out: Vec<RawFinding>,
 ) {
-    let sanitized_vars = sota_collect_sanitized_bindings(slines)
+    let sanitized_vars = sota_collect_sanitized_bindings(pairs)
     if lang == .Vue && raw_text.contains("v-html") {
         analyze_vue_template_vhtml(rel_file, raw_text, sanitized_vars, mut out)
     }
 
     let fn_name = "<module>"
-    for ln in slines {
-        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+    for (ln, stripped) in pairs {
+        if stripped.trim().is_empty() { continue }
+        if web_detect_async_fn_header(stripped) is .Some(nm) {
             fn_name = nm
-        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+        } else if detect_fn_header(stripped, .JsTs) is .Some(nm) {
             fn_name = nm
         }
-        let stripped = web_strip_strings(ln.code)
         for prop in [".innerHTML", ".outerHTML"] {
             if find_substr(stripped, prop) is .Some(pos) {
                 let after_s = stripped[(pos + prop.len())..stripped.len()]
                 if find_substr(after_s, "=") is .Some(eq_rel) && web_is_single_assign_at(stripped, pos + prop.len() + eq_rel) {
-                    if find_substr(ln.code, prop) is .Some(rpos) {
-                        let tail = ln.code[(rpos + prop.len())..ln.code.len()]
+                    if pos + prop.len() <= ln.code.len() {
+                        let tail = ln.code[(pos + prop.len())..ln.code.len()]
                         if find_substr(tail, "=") is .Some(req) {
                             let rhs = tail[(req + 1u64)..tail.len()].trim()
                             if sota_rhs_is_static_literal(rhs) { continue }
@@ -762,10 +825,10 @@ priv fn analyze_vue_unsafe_vhtml(
             }
         }
         if find_substr(stripped, "dangerouslySetInnerHTML") is .Some(_) {
-            let low = to_ascii_lower(ln.code)
+            let low = to_ascii_lower(stripped)
             if !sota_expr_is_sanitized(low) {
                 let has_safe_var = for sv in sanitized_vars {
-                    if ln.code.contains(sv) { break true }
+                    if stripped.contains(sv) { break true }
                 } else { false }
                 if !has_safe_var {
                     out.push(RawFinding {
@@ -844,59 +907,76 @@ priv fn sota_is_floating_async_stmt(trimmed: str) -> Option<str> {
 
 priv fn analyze_ts_unhandled_promise(
     rel_file: str,
-    slines: Vec<SourceLine>,
+    pairs: Vec<(SourceLine, str)>,
     sw_reported_lines: Vec<u64>,
     mut out: Vec<RawFinding>,
 ) {
     let fn_name = "<module>"
-    let n = slines.len()
+    let n = pairs.len()
     for i in 0..n {
-        let ln = slines[i]
-        if web_detect_async_fn_header(ln.code) is .Some(nm) {
+        let (ln, stripped) = pairs[i]
+        if stripped.trim().is_empty() { continue }
+        if web_detect_async_fn_header(stripped) is .Some(nm) {
             fn_name = nm
-        } else if detect_fn_header(ln.code, .JsTs) is .Some(nm) {
+        } else if detect_fn_header(stripped, .JsTs) is .Some(nm) {
             fn_name = nm
         }
         if sw_reported_lines.contains(ln.line_no) { continue }
 
-        let stripped = web_strip_strings(ln.code)
         let low = to_ascii_lower(stripped)
         if sota_is_benign_ui_promise(low) { continue }
 
-        // Pattern A: Silent `.catch(() => {})` / `.catch(() => undefined/null/false)`
-        let compact = stripped.replace(" ", "").replace("\t", "")
-        if sota_is_silent_catch_fragment(compact) {
-            // Allow intentional HTTP body-parse fallbacks like `const body = await response.json().catch(() => null)`.
-            if has_any_marker(compact, [".json().catch(()=>null)", ".json().catch(()=>undefined)", ".text().catch(()=>null)", ".text().catch(()=>undefined)"])
-                && (stripped.contains("=") || stripped.trim().starts_with("return "))
-            {
+        // Pattern A: Silent `.catch(() => {})` / `.catch(() => undefined/null/false)` (single-line or multiline)
+        if stripped.contains(".catch(") {
+            let joined = sota_join_multiline_catch_expr(pairs, i)
+            let compact = joined.replace(" ", "").replace("\t", "").replace("\r", "")
+            if sota_is_silent_catch_fragment(compact) {
+                let prev_stripped = ""
+                let prev_line_no: u64 = 0u64
+                let pk = i
+                while pk > 0u64 {
+                    pk -= 1u64
+                    if !pairs[pk].1.trim().is_empty() {
+                        prev_stripped = pairs[pk].1
+                        prev_line_no = pairs[pk].0.line_no
+                        break
+                    }
+                }
+                let prev_plus_compact = "${prev_stripped.replace(" ", "").replace("\t", "")}${compact}"
+                // Allow intentional HTTP body-parse fallbacks like `const body = await response.json().catch(() => null)`.
+                if has_any_marker(prev_plus_compact, [".json().catch(()=>null)", ".json().catch(()=>undefined)", ".text().catch(()=>null)", ".text().catch(()=>undefined)"])
+                    && (joined.contains("=") || stripped.trim().starts_with("return ") || prev_stripped.contains("=") || prev_stripped.trim().starts_with("return "))
+                {
+                    continue
+                }
+                if !prev_stripped.is_empty() && sota_is_benign_ui_promise(to_ascii_lower(prev_stripped)) { continue }
+                if prev_line_no > 0u64 && sw_reported_lines.contains(prev_line_no) { continue }
+                out.push(RawFinding {
+                    kind: .TsUnhandledPromise,
+                    severity: "HIGH",
+                    confidence: "high",
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: fn_name.clone(),
+                    detail: "Empty `.catch(() => {})` silently swallows rejected promise failures (hides auth, network, or persistence errors)",
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_target: ".catch(() => {})",
+                    evidence_exception: "silent rejection handler discards async failure without logging, recovery, or rethrow",
+                })
                 continue
             }
-            let prev_low = if i > 0u64 { to_ascii_lower(web_strip_strings(slines[i - 1u64].code)) } else { "" }
-            if sota_is_benign_ui_promise(prev_low) { continue }
-            if i > 0u64 && sw_reported_lines.contains(slines[i - 1u64].line_no) { continue }
-            out.push(RawFinding {
-                kind: .TsUnhandledPromise,
-                severity: "HIGH",
-                confidence: "high",
-                file: rel_file.clone(),
-                line: ln.line_no,
-                function: fn_name.clone(),
-                detail: "Empty `.catch(() => {})` silently swallows rejected promise failures (hides auth, network, or persistence errors)",
-                snippet: redact_secret_snippet(ln.raw),
-                evidence_target: ".catch(() => {})",
-                evidence_exception: "silent rejection handler discards async failure without logging, recovery, or rethrow",
-            })
-            continue
         }
 
         // Pattern B: Floating fire-and-forget async network/write call statement
         let trimmed = stripped.trim()
         if sota_is_floating_async_stmt(trimmed) is .Some(call_name) {
-            // Check if next line chains `.then(` or `.catch(`
-            let next_chains = i + 1u64 < n && {
-                let nt = web_strip_strings(slines[i + 1u64].code).trim()
-                nt.starts_with(".then(") || nt.starts_with(".catch(") || nt.starts_with(".finally(")
+            // Check if next non-empty code line chains `.then(` or `.catch(` or `.finally(`
+            let next_chains = false
+            for nk in (i + 1u64)..n {
+                let nt = pairs[nk].1.trim()
+                if nt.is_empty() { continue }
+                next_chains = nt.starts_with(".then(") || nt.starts_with(".catch(") || nt.starts_with(".finally(")
+                break
             }
             if !next_chains {
                 out.push(RawFinding {
@@ -924,12 +1004,12 @@ priv fn analyze_sota_web_file(
     mut out: Vec<RawFinding>,
 ) {
     if !sota_web_might_have_hazard(raw_text, lang) { return }
-    let slines = f58_clean_lines(raw_text, lang)
+    let pairs = f58_clean_js_lines_with_stripped(raw_text, lang)
     let sw_reported = Vec.new<u64>()
-    if !slines.is_empty() {
-        analyze_sw_cache_leak(rel_file, lang, slines, mut out, mut sw_reported)
-        analyze_vue_unbound_listener(rel_file, lang, raw_text, slines, mut out)
-        analyze_ts_unhandled_promise(rel_file, slines, sw_reported, mut out)
+    if !pairs.is_empty() {
+        analyze_sw_cache_leak(rel_file, lang, pairs, mut out, mut sw_reported)
+        analyze_vue_unbound_listener(rel_file, lang, raw_text, pairs, mut out)
+        analyze_ts_unhandled_promise(rel_file, pairs, sw_reported, mut out)
     }
-    analyze_vue_unsafe_vhtml(rel_file, lang, raw_text, slines, mut out)
+    analyze_vue_unsafe_vhtml(rel_file, lang, raw_text, pairs, mut out)
 }

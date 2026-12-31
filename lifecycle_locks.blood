@@ -187,6 +187,10 @@ priv fn lc_collect_bare_calls_on_line(stripped: str, mut out_calls: Vec<str>) {
             while end > 0u64 && (stripped.byte(end - 1u64) == 32u8 || stripped.byte(end - 1u64) == 9u8) {
                 end -= 1u64
             }
+            // Support optional chaining call `release?.()`
+            if end >= 2u64 && stripped.byte(end - 1u64) == 46u8 && stripped.byte(end - 2u64) == 63u8 {
+                end -= 2u64
+            }
             let start = end
             while start > 0u64 && is_ident_byte(stripped.byte(start - 1u64)) {
                 start -= 1u64
@@ -1551,26 +1555,109 @@ priv fn lc_py_extract_single_acquire_call(expr: str) -> Option<(str, str)> {
     .Some((recv, trailing))
 }
 
+/// Splits `s` on top-level Python boolean keyword `op` (`"or"` or `"and"`) at paren/bracket/brace depth 0.
+priv fn lc_py_split_top_level_bool_op(s: str, op: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let olen = op.len()
+    let depth: i64 = 0i64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth > 0i64 { depth -= 1i64 }
+            i += 1u64
+            continue
+        }
+        if depth == 0i64 && i + olen <= n && bytes_match_at(s, i, op) {
+            let left_ok = i == 0u64 || !is_ident_byte(s.byte(i - 1u64))
+            let right_ok = i + olen >= n || !is_ident_byte(s.byte(i + olen))
+            if left_ok && right_ok {
+                let part = s[start..i].trim()
+                if !part.is_empty() { out.push(part) }
+                i += olen
+                start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if start < n {
+        let tail = s[start..n].trim()
+        if !tail.is_empty() { out.push(tail) }
+    }
+    out
+}
+
+priv fn lc_py_pure_neg_acquire(expr: str) -> Option<str> {
+    let c = lc_strip_matching_outer_parens(expr.trim())
+    if c.starts_with("not ") || c.starts_with("not(") {
+        let inner = lc_strip_matching_outer_parens(c[3..c.len()].trim())
+        if lc_py_extract_single_acquire_call(inner) is .Some((recv, trailing)) {
+            if trailing.is_empty() { return .Some(recv) }
+        }
+    }
+    if lc_py_extract_single_acquire_call(c) is .Some((recv, trailing)) {
+        if trailing == "is False" || trailing == "== False" { return .Some(recv) }
+    }
+    .None
+}
+
+priv fn lc_py_pure_pos_acquire(expr: str) -> Option<str> {
+    let c = lc_strip_matching_outer_parens(expr.trim())
+    if lc_py_extract_single_acquire_call(c) is .Some((recv, trailing)) {
+        if trailing.is_empty() || trailing == "is True" || trailing == "== True" {
+            return .Some(recv)
+        }
+    }
+    .None
+}
+
 /// Classifies an `if <cond>:` header containing `.acquire(`.
-/// Only a pure negated guard (`not lock.acquire(...)` / `lock.acquire(...) is False` / `== False`)
-/// or pure positive guard (`lock.acquire(...)` / `is True` / `== True`) is safe; any extra `or`/`and`
-/// condition (like `if not lock.acquire() or not data: return`) returns `.UnsafeIf`.
+/// - Safe negated guard (`.PureNegIf`): `not lock.acquire(...)` / `lock.acquire(...) is False`,
+///   or short-circuiting `<pre_cond> or not lock.acquire(...)` where `not lock.acquire(...)` is
+///   the FINAL top-level `or` operand and no earlier operand contains `.acquire(`.
+/// - Safe positive guard (`.PurePosIf`): `lock.acquire(...)` / `is True`, or short-circuiting
+///   `<pre_cond> and lock.acquire(...)` where `lock.acquire(...)` is the FINAL top-level `and`
+///   operand (with no top-level `or`) and no earlier operand contains `.acquire(`.
+/// - Any condition with a trailing `or`/`and` clause after `acquire(...)` (such as
+///   `if not lock.acquire() or not data: return`) returns `.UnsafeIf`.
 priv fn lc_py_classify_if_acquire(cond_raw: str) -> (Vec<str>, PyAcquireGuardKind) {
     let cond = lc_strip_matching_outer_parens(cond_raw.trim())
-    if cond.starts_with("not ") || cond.starts_with("not(") {
-        let inner = lc_strip_matching_outer_parens(cond[3..cond.len()].trim())
-        if lc_py_extract_single_acquire_call(inner) is .Some((recv, trailing)) {
-            if trailing.is_empty() {
+    let or_parts = lc_py_split_top_level_bool_op(cond, "or")
+    if !or_parts.is_empty() {
+        let last_idx = or_parts.len() - 1u64
+        let earlier_has_acq = for oi in 0..last_idx {
+            if or_parts[oi].contains(".acquire(") { break true }
+        } else {
+            false
+        }
+        if !earlier_has_acq {
+            if lc_py_pure_neg_acquire(or_parts[last_idx]) is .Some(recv) {
                 return ([recv], .PureNegIf)
             }
         }
     }
-    if lc_py_extract_single_acquire_call(cond) is .Some((recv, trailing)) {
-        if trailing == "is False" || trailing == "== False" {
-            return ([recv], .PureNegIf)
-        }
-        if trailing.is_empty() || trailing == "is True" || trailing == "== True" {
-            return ([recv], .PurePosIf)
+    if or_parts.len() <= 1u64 {
+        let and_parts = lc_py_split_top_level_bool_op(cond, "and")
+        if !and_parts.is_empty() {
+            let last_idx = and_parts.len() - 1u64
+            let earlier_has_acq = for ai in 0..last_idx {
+                if and_parts[ai].contains(".acquire(") { break true }
+            } else {
+                false
+            }
+            if !earlier_has_acq {
+                if lc_py_pure_pos_acquire(and_parts[last_idx]) is .Some(recv) {
+                    return ([recv], .PurePosIf)
+                }
+            }
         }
     }
     let recvs = Vec.new<str>()
@@ -1885,6 +1972,355 @@ priv fn analyze_py_resource_leak_unreleased(
     }
 }
 
+priv struct JsTryFinallySpan {
+    try_kw_pos: u64,
+    try_depth: i64,
+    try_body_open: u64,
+    try_body_close: u64,
+    released_locks: Vec<str>,
+    released_handles: Vec<str>,
+}
+
+priv fn lc_js_skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn lc_js_match_delim(s: str, open_pos: u64, open_b: u8, close_b: u8) -> Option<u64> {
+    if open_pos >= s.len() || s.byte(open_pos) != open_b { return .None }
+    let depth: i64 = 0i64
+    for i in open_pos..s.len() {
+        let b = s.byte(i)
+        if b == open_b { depth += 1i64 }
+        else if b == close_b {
+            depth -= 1i64
+            if depth == 0i64 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn lc_js_word_at(s: str, pos: u64, word: str) -> bool {
+    let w = word.len()
+    if pos + w > s.len() { return false }
+    if !bytes_match_at(s, pos, word) { return false }
+    let left_ok = pos == 0u64 || (!is_ident_byte(s.byte(pos - 1u64)) && s.byte(pos - 1u64) != 46u8)
+    let right_ok = pos + w >= s.len() || !is_ident_byte(s.byte(pos + w))
+    left_ok && right_ok
+}
+
+priv fn lc_js_collect_try_finally_spans(flat: str) -> Vec<JsTryFinallySpan> {
+    let spans = Vec.new<JsTryFinallySpan>()
+    let n = flat.len()
+    let depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b = flat.byte(i)
+        if b == 123u8 { depth += 1i64; i += 1u64; continue }
+        if b == 125u8 { if depth > 0i64 { depth -= 1i64 }; i += 1u64; continue }
+        if b == 116u8 && lc_js_word_at(flat, i, "try") {
+            let after_try = lc_js_skip_ws(flat, i + 3u64)
+            if after_try < n && flat.byte(after_try) == 123u8 {
+                if lc_js_match_delim(flat, after_try, 123u8, 125u8) is .Some(try_close) {
+                    let cur = lc_js_skip_ws(flat, try_close + 1u64)
+                    // Optional `catch (...) { ... }` or `catch { ... }`
+                    if cur < n && lc_js_word_at(flat, cur, "catch") {
+                        cur = lc_js_skip_ws(flat, cur + 5u64)
+                        if cur < n && flat.byte(cur) == 40u8 {
+                            if lc_js_match_delim(flat, cur, 40u8, 41u8) is .Some(cp) {
+                                cur = lc_js_skip_ws(flat, cp + 1u64)
+                            }
+                        }
+                        if cur < n && flat.byte(cur) == 123u8 {
+                            if lc_js_match_delim(flat, cur, 123u8, 125u8) is .Some(cc) {
+                                cur = lc_js_skip_ws(flat, cc + 1u64)
+                            }
+                        }
+                    }
+                    if cur < n && lc_js_word_at(flat, cur, "finally") {
+                        let fin_open = lc_js_skip_ws(flat, cur + 7u64)
+                        if fin_open < n && flat.byte(fin_open) == 123u8 {
+                            if lc_js_match_delim(flat, fin_open, 123u8, 125u8) is .Some(fin_close) {
+                                let fin_body = flat[(fin_open + 1u64)..fin_close]
+                                let rel_locks = Vec.new<str>()
+                                let rel_handles = Vec.new<str>()
+                                lc_collect_method_releases_on_line(fin_body, [".release(", ".unlock("], mut rel_locks)
+                                lc_collect_bare_calls_on_line(fin_body, mut rel_handles)
+                                spans.push(JsTryFinallySpan {
+                                    try_kw_pos: i,
+                                    try_depth: depth,
+                                    try_body_open: after_try,
+                                    try_body_close: try_close,
+                                    released_locks: rel_locks,
+                                    released_handles: rel_handles,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            i += 3u64
+            continue
+        }
+        i += 1u64
+    }
+    spans
+}
+
+priv fn lc_js_is_handle_null_guard_only(gap_trim: str, handle_name: str) -> bool {
+    if handle_name.is_empty() { return false }
+    if !(gap_trim.starts_with("if ") || gap_trim.starts_with("if(")) { return false }
+    let .Some(lp) = find_substr(gap_trim, "(") else { return false }
+    let .Some(rp) = lc_js_match_delim(gap_trim, lp, 40u8, 41u8) else { return false }
+    let cond = gap_trim[(lp + 1u64)..rp].trim()
+    cond == "!${handle_name}"
+        || cond == "${handle_name} == null"
+        || cond == "${handle_name} === null"
+        || cond == "${handle_name} === undefined"
+        || cond == "${handle_name} == undefined"
+}
+
+priv fn lc_js_gap_is_unsafe(gap: str, handle_name: str) -> bool {
+    let t = gap.trim()
+    if t.is_empty() { return false }
+    // Ensure brace depth never drops below 0 inside the gap (which would mean leaving the enclosing block).
+    let d: i64 = 0i64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 123u8 { d += 1i64 }
+        else if b == 125u8 {
+            d -= 1i64
+            if d < 0i64 { return true }
+        }
+    }
+    if d != 0i64 { return true }
+
+    // Allow a pure null-check guard on the acquire handle itself (`if (!release) return`),
+    // provided nothing else unsafe follows it in the gap.
+    if lc_js_is_handle_null_guard_only(t, handle_name) {
+        let .Some(lp) = find_substr(t, "(") else { return true }
+        if lc_js_match_delim(t, lp, 40u8, 41u8) is .Some(rp) {
+            let after_cond = t[(rp + 1u64)..t.len()].trim()
+            if after_cond.starts_with("{") {
+                if lc_js_match_delim(after_cond, 0u64, 123u8, 125u8) is .Some(cb) {
+                    let rest = after_cond[(cb + 1u64)..after_cond.len()].trim()
+                    if rest.is_empty() { return false }
+                    return lc_js_gap_is_unsafe(rest, "")
+                }
+            } else {
+                // Single unbraced statement (ends at newline or `;`).
+                let end_stmt = after_cond.len()
+                for ci in 0..after_cond.len() {
+                    let cb = after_cond.byte(ci)
+                    if cb == 10u8 || cb == 59u8 { end_stmt = ci; break }
+                }
+                let rest = if end_stmt + 1u64 < after_cond.len() {
+                    after_cond[(end_stmt + 1u64)..after_cond.len()].trim()
+                } else {
+                    ""
+                }
+                if rest.is_empty() { return false }
+                return lc_js_gap_is_unsafe(rest, "")
+            }
+        }
+    }
+
+    // Check line/semicolon segments in the gap: allow sibling lock acquires (`const r2 = await lockB.acquire()`)
+    // and pure local assignments without calls/await/return/throw/if.
+    for raw_ln in t.lines() {
+        for seg in lc_split_top_level_semis(raw_ln) {
+            let st = seg.trim()
+            if st.is_empty() || st == ";" { continue }
+            if (st.contains(".acquire(") || st.contains(".lock("))
+                && !lc_blood_has_word(st, "return")
+                && !lc_blood_has_word(st, "throw")
+                && !lc_blood_has_word(st, "if")
+            {
+                continue
+            }
+            if lc_blood_has_word(st, "return")
+                || lc_blood_has_word(st, "throw")
+                || lc_blood_has_word(st, "await")
+                || lc_blood_has_word(st, "if")
+                || lc_blood_has_word(st, "break")
+                || lc_blood_has_word(st, "continue")
+                || lc_blood_has_word(st, "yield")
+                || st.contains("(")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn lc_js_span_releases(sp: JsTryFinallySpan, lock_name: str, handle_name: str) -> bool {
+    if sp.released_locks.contains(lock_name) { return true }
+    if !handle_name.is_empty() && sp.released_handles.contains(handle_name) { return true }
+    false
+}
+
+priv fn lc_js_acquire_is_protected(
+    flat: str,
+    acq_pos: u64,
+    acq_end_pos: u64,
+    acq_depth: i64,
+    lock_name: str,
+    handle_name: str,
+    spans: Vec<JsTryFinallySpan>,
+) -> bool {
+    for sp in spans {
+        if !lc_js_span_releases(sp, lock_name, handle_name) { continue }
+        // Position 1: acquired inside the `try { ... }` body itself.
+        if acq_pos > sp.try_body_open && acq_pos < sp.try_body_close {
+            return true
+        }
+        // Position 2: acquired immediately before `try { ... } finally { ... }` at the same brace depth
+        // with zero unsafe gap statements (`return`, `throw`, `await`, `if`, risky call) in between.
+        if acq_end_pos <= sp.try_kw_pos && acq_depth == sp.try_depth {
+            let gap = flat[acq_end_pos..sp.try_kw_pos]
+            if !lc_js_gap_is_unsafe(gap, handle_name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn analyze_js_resource_leak_unreleased(
+    rel_file: str,
+    blocks: Vec<FnBlock>,
+    mut out: Vec<RawFinding>,
+) {
+    for blk in blocks {
+        if blk.lines.len() < 2u64 { continue }
+        let fn_low = to_ascii_lower(blk.name)
+        if fn_low.starts_with("acquire") || fn_low.starts_with("lock_") || fn_low == "lock" || fn_low == "__enter__" || fn_low == "__aenter__" {
+            continue
+        }
+        // Build whole-block string/template/regex-stripped view with exact per-line byte offsets.
+        let raw_flat = ""
+        let line_starts = Vec.with_capacity<u64>(blk.lines.len())
+        let line_depths = Vec.with_capacity<i64>(blk.lines.len())
+        for li in 0..blk.lines.len() {
+            line_starts.push(raw_flat.len())
+            raw_flat.push(blk.lines[li].code)
+            raw_flat.push("\n")
+        }
+        let flat = web_strip_strings(raw_flat)
+        let cur_depth: i64 = 0i64
+        for li in 0..blk.lines.len() {
+            line_depths.push(cur_depth)
+            let ls = line_starts[li]
+            let le = if li + 1u64 < blk.lines.len() { line_starts[li + 1u64] - 1u64 } else { flat.len() - 1u64 }
+            let (d, _) = count_braces_outside_strings(flat[ls..le])
+            cur_depth = cur_depth + d
+        }
+        let spans = lc_js_collect_try_finally_spans(flat)
+        let reported_locks = Vec.new<str>()
+
+        for li in 1..blk.lines.len() {
+            let ln = blk.lines[li]
+            let line_start = line_starts[li]
+            let line_end = if li + 1u64 < blk.lines.len() { line_starts[li + 1u64] - 1u64 } else { flat.len() - 1u64 }
+            let stripped = flat[line_start..line_end].clone()
+            if !stripped.contains(".acquire(") && !stripped.contains(".lock(") { continue }
+
+            let line_low = to_ascii_lower(stripped)
+            let same_line_has_release = line_low.contains(".release(") || line_low.contains(".unlock(") || line_low.contains("release()")
+            let same_line_has_multi_stmt = stripped.contains(";")
+
+            // Track statement offset & brace depth across `;`-separated segments on this line.
+            let seg_depth = line_depths[li]
+            let seg_start: u64 = 0u64
+            let scan_i: u64 = 0u64
+            let pdepth: i64 = 0i64
+            let sn = stripped.len()
+            while scan_i <= sn {
+                let is_sep = scan_i == sn || (stripped.byte(scan_i) == 59u8 && pdepth == 0i64)
+                if !is_sep {
+                    let sb = stripped.byte(scan_i)
+                    if sb == 40u8 || sb == 91u8 || sb == 123u8 { pdepth += 1i64 }
+                    else if sb == 41u8 || sb == 93u8 || sb == 125u8 { if pdepth > 0i64 { pdepth -= 1i64 } }
+                    scan_i += 1u64
+                    continue
+                }
+                let seg = stripped[seg_start..scan_i]
+                let acquires = lc_extract_lock_acquires(seg, .JsTs)
+                if !acquires.is_empty() {
+                    let acq_pos = line_start + seg_start
+                    let acq_end = line_start + (if scan_i < sn { scan_i + 1u64 } else { scan_i })
+                    // Anchor `acq_pos` on the `.acquire(`/`.lock(` call itself (for inline `try { await lock.acquire(); ... }`)
+                    // and advance `acq_end` past matching `)` if multiline args remain open.
+                    if find_substr(seg, ".acquire(") is .Some(ap) {
+                        acq_pos = line_start + seg_start + ap
+                        let open_p = acq_pos + 8u64
+                        if lc_js_match_delim(flat, open_p, 40u8, 41u8) is .Some(cp) {
+                            let after_call = cp + 1u64
+                            if after_call < flat.len() && flat.byte(after_call) == 59u8 { after_call += 1u64 }
+                            if after_call > acq_end { acq_end = after_call }
+                        }
+                    } else if find_substr(seg, ".lock(") is .Some(lp) {
+                        acq_pos = line_start + seg_start + lp
+                        let open_p = acq_pos + 5u64
+                        if lc_js_match_delim(flat, open_p, 40u8, 41u8) is .Some(cp) {
+                            let after_call = cp + 1u64
+                            if after_call < flat.len() && flat.byte(after_call) == 59u8 { after_call += 1u64 }
+                            if after_call > acq_end { acq_end = after_call }
+                        }
+                    }
+
+                    for (lock_name, handle_name) in acquires {
+                        if reported_locks.contains(lock_name) { continue }
+                        if lc_js_acquire_is_protected(flat, acq_pos, acq_end, seg_depth, lock_name, handle_name, spans) {
+                            continue
+                        }
+                        let has_unprotected_release = same_line_has_release
+                        let has_early_exit_or_call = same_line_has_multi_stmt
+                        for k in (li + 1u64)..blk.lines.len() {
+                            let klow = to_ascii_lower(web_strip_strings(blk.lines[k].code))
+                            if klow.contains(".release(") || klow.contains(".unlock(") || klow.contains("release()") || (!handle_name.is_empty() && klow.contains("${to_ascii_lower(handle_name)}(")) {
+                                has_unprotected_release = true
+                                break
+                            }
+                            if klow.contains("(") || klow.contains("return") || klow.contains("throw") || klow.contains("await") {
+                                has_early_exit_or_call = true
+                            }
+                        }
+                        if has_unprotected_release || has_early_exit_or_call {
+                            let why = "Acquires lock `${lock_name}` in `${blk.name}` without an immediate `try ... finally` release for `${lock_name}` — any exception, early `return`/`throw`, or pre-`try` `await` permanently leaks the lock and deadlocks callers"
+                            reported_locks.push(lock_name.clone())
+                            out.push(RawFinding {
+                                kind: .ResourceLeakUnreleased,
+                                severity: "HIGH",
+                                confidence: "high",
+                                file: rel_file.clone(),
+                                line: ln.line_no,
+                                function: blk.name.clone(),
+                                detail: why,
+                                snippet: redact_secret_snippet(ln.raw),
+                                evidence_target: lock_name.clone(),
+                                evidence_exception: "manual lock acquire without immediate try/finally cleanup leaks lock on exception, early return/throw, or pre-try await",
+                            })
+                        }
+                    }
+                }
+                for bi in seg_start..scan_i {
+                    let bb = stripped.byte(bi)
+                    if bb == 123u8 { seg_depth += 1i64 }
+                    else if bb == 125u8 && seg_depth > 0i64 { seg_depth -= 1i64 }
+                }
+                seg_start = scan_i + 1u64
+                scan_i += 1u64
+            }
+        }
+    }
+}
+
 priv fn analyze_resource_leak_unreleased(
     rel_file: str,
     lang: SourceLang,
@@ -1900,7 +2336,11 @@ priv fn analyze_resource_leak_unreleased(
         analyze_py_resource_leak_unreleased(rel_file, blocks, scopes, mut out)
         return
     }
-    if lang != .JsTs && lang != .Vue && lang != .Go { return }
+    if lang == .JsTs || lang == .Vue {
+        analyze_js_resource_leak_unreleased(rel_file, blocks, mut out)
+        return
+    }
+    if lang != .Go { return }
     for blk in blocks {
         if blk.lines.len() < 2u64 { continue }
         // Exclude wrapper helper functions specifically named acquire/lock (caller owns release)

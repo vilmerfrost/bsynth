@@ -393,7 +393,7 @@ pub fn HazardKind.fix_recommendation(h: HazardKind, file: str, line: u64, func: 
         .SqlMissingWhere => "In ${file}:${line} (${func}), add an explicit `WHERE` predicate scoping the rows to delete (or use `TRUNCATE TABLE` intentionally in migrations only).",
         .TaintCmdEvalInjection => "In ${file}:${line} (${func}), pass argv as a list with `shell=False` (`subprocess.run([cmd, arg])` / `execFile`), validate against an allowlist, and never pass untrusted input into `eval`/`exec`/`shell=True`.",
         .TaintPathTraversal => "In ${file}:${line} (${func}), strip directory components via `os.path.basename` / `path.basename` and verify `resolved.is_relative_to(base_dir)` before opening or serving files.",
-        .ResourceLeakUnreleased => "In ${file}:${line} (${func}), acquire the lock/resource with a context manager (`with lock:`), `try ... finally: lock.release()`, or `defer mu.Unlock()` so exceptions cannot leak it.",
+        .ResourceLeakUnreleased => "In ${file}:${line} (${func}), acquire the lock/resource with a context manager (`with lock:`), `try ... finally: lock.release()`, `defer { lock.unlock() }`, or `defer mu.Unlock()` so exceptions cannot leak it.",
         .LockOrderInversion => "In ${file}:${line} (${func}), enforce one consistent global lock acquisition hierarchy across all functions so no two paths acquire locks in opposite orders.",
     }
 }
@@ -2807,32 +2807,6 @@ priv fn extract_call_top_level_args(seg_low: str, open_paren: u64) -> str {
     out
 }
 
-priv fn line_has_before_write_fencing(line_low: str) -> bool {
-    for seg in lc_split_top_level_semis(line_low) {
-        let st = seg.trim()
-        if st.is_empty() { continue }
-        // A fencing kwarg on an earlier write call ONLY protects that earlier write call, never subsequent writes.
-        let is_ctrl = st.starts_with("if ") || st.starts_with("if(")
-            || st.starts_with("elif ") || st.starts_with("elif(")
-            || st.starts_with("while ") || st.starts_with("while(")
-            || st.starts_with("assert ")
-        if !is_ctrl && find_write_call_open_paren(st).is_some() {
-            continue
-        }
-        if has_fencing_word_use_mode(st, "version", false)
-            || has_fencing_word_use_mode(st, "token", false)
-            || has_fencing_word_use_mode(st, "fence", false)
-            || has_fencing_word_use_mode(st, "epoch", false)
-        {
-            return true
-        }
-        if has_strong_fencing_marker(st) && !is_unrelated_kwarg_only_call(st) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn py_call_window_with_end(lines: Vec<SourceLine>, idx: u64) -> (str, u64) {
     let first_raw = strip_string_literals(lines[idx].code)
     let first = to_ascii_lower(first_raw)
@@ -2882,33 +2856,468 @@ priv fn write_call_has_fencing_arg(lines: Vec<SourceLine>, write_idx: u64) -> bo
     write_text_has_fencing_arg(win)
 }
 
-priv fn write_is_fenced(blk: FnBlock, lang: SourceLang, lows: Vec<str>, start_idx: u64, write_idx: u64) -> bool {
-    if write_call_has_fencing_arg(blk.lines, write_idx) {
+priv fn fencing_seg_terminates_flow(seg_low: str) -> bool {
+    let st = seg_low.trim()
+    if st.is_empty() { return false }
+    if st.starts_with("if ") || st.starts_with("if(")
+        || st.starts_with("elif ") || st.starts_with("elif(")
+        || st.starts_with("for ") || st.starts_with("for(")
+        || st.starts_with("while ") || st.starts_with("while(")
+    {
+        return false
+    }
+    st == "return" || st.starts_with("return ") || st.starts_with("return(") || st.starts_with("return;")
+        || st == "raise" || st.starts_with("raise ") || st.starts_with("raise(")
+        || st == "throw" || st.starts_with("throw ") || st.starts_with("throw(")
+        || st == "break" || st.starts_with("break ") || st == "break;"
+        || st == "continue" || st.starts_with("continue ") || st == "continue;"
+        || st == "fail" || st.starts_with("fail ")
+        || st.starts_with("sys.exit(")
+        || st.starts_with("os._exit(")
+        || st.starts_with("process.exit(")
+        || st.starts_with("std.os.exit(")
+        || st.starts_with("panic(")
+        || st.starts_with("panic!(")
+        || st.starts_with("exit(")
+        || st.starts_with("abort(")
+}
+
+priv fn fencing_inline_body_terminates(body_low: str) -> bool {
+    for seg in lc_split_top_level_semis(body_low) {
+        if fencing_seg_terminates_flow(seg) { return true }
+    }
+    false
+}
+
+priv fn fencing_expr_has_check(expr_low: str) -> bool {
+    if has_fencing_word_use_mode(expr_low, "version", false)
+        || has_fencing_word_use_mode(expr_low, "token", false)
+        || has_fencing_word_use_mode(expr_low, "fence", false)
+        || has_fencing_word_use_mode(expr_low, "epoch", false)
+    {
         return true
     }
+    if has_strong_fencing_marker(expr_low) && !is_unrelated_kwarg_only_call(expr_low) {
+        return true
+    }
+    has_any_marker(expr_low, [
+        "check_fence(", "verify_fence(", "valid_fence(", "validate_fence(",
+        "is_valid_fence(", "is_fence_valid(", "check_epoch(", "verify_epoch(",
+        "check_token(", "verify_token(",
+    ])
+}
+
+priv fn fencing_has_eq_cmp(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if s.byte(i) == 61u8 && s.byte(i + 1u64) == 61u8 {
+            let prev = if i > 0u64 { s.byte(i - 1u64) } else { 0u8 }
+            if prev != 33u8 && prev != 60u8 && prev != 62u8 && prev != 61u8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fencing_cond_sense(cond_raw: str, bool_vars: Vec<(str, bool)>) -> (bool, bool, bool) {
+    let c = lc_strip_matching_outer_parens(cond_raw.trim())
+    if c.is_empty() { return (false, false, false) }
+
+    // 1. Check tracked boolean variables assigned earlier from a fencing comparison (e.g. `ok = (token == read_epoch(key))`).
+    for (v, is_mismatch) in bool_vars {
+        let is_pos_exact = c == v
+            || c == "${v} == true" || c == "${v} is true" || c == "${v} === true"
+            || c == "${v} != false" || c == "${v} !== false"
+        if is_pos_exact {
+            return if is_mismatch { (true, true, false) } else { (true, false, true) }
+        }
+        let is_neg_exact = c == "not ${v}" || c == "not(${v})" || c == "!${v}" || c == "!(${v})"
+            || c == "${v} == false" || c == "${v} is false" || c == "${v} === false"
+            || c == "${v} != true" || c == "${v} !== true"
+        if is_neg_exact {
+            return if is_mismatch { (true, false, true) } else { (true, true, false) }
+        }
+        if has_ident_word(c, v) {
+            let has_neg_v = c.contains("not ${v}") || c.contains("not(${v})") || c.contains("!${v}")
+                || c.contains("${v} == false") || c.contains("${v} is false") || c.contains("${v} === false")
+            if (c.contains(" or ") || c.contains("||")) && ((has_neg_v && !is_mismatch) || (!has_neg_v && is_mismatch)) {
+                return (true, true, false)
+            }
+            if (c.contains(" and ") || c.contains("&&")) && ((!has_neg_v && !is_mismatch) || (has_neg_v && is_mismatch)) {
+                return (true, false, true)
+            }
+        }
+    }
+
+    // 2. Direct fencing comparison or check in condition.
+    if !fencing_expr_has_check(c) { return (false, false, false) }
+    let has_neq = c.contains("!=")
+    let has_eq = fencing_has_eq_cmp(c)
+    let has_ord = c.contains("<") || c.contains(">")
+    let is_neg = c.starts_with("not ") || c.starts_with("not(") || c.starts_with("!")
+    if has_neq && !has_eq && !has_ord {
+        return if is_neg { (true, false, true) } else { (true, true, false) }
+    }
+    if has_eq && !has_neq && !has_ord {
+        return if is_neg { (true, true, false) } else { (true, false, true) }
+    }
+    if has_ord || (has_eq && has_neq) {
+        return (true, true, true)
+    }
+    if is_neg { (true, true, false) } else { (true, false, true) }
+}
+
+priv fn fencing_is_plain_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    if !is_ident_byte(s.byte(0u64)) { return false }
+    for i in 0..s.len() {
+        if !is_ident_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn fencing_set_bool_var(mut vars: Vec<(str, bool)>, name: str, is_mismatch: bool) {
+    for i in 0..vars.len() {
+        if vars[i].0 == name {
+            vars[i] = (name.clone(), is_mismatch)
+            return
+        }
+    }
+    vars.push((name.clone(), is_mismatch))
+}
+
+priv fn fencing_remove_bool_var(vars: Vec<(str, bool)>, name: str) -> Vec<(str, bool)> {
+    let out = Vec.new<(str, bool)>()
+    for (k, v) in vars {
+        if k != name { out.push((k.clone(), v)) }
+    }
+    out
+}
+
+priv fn fencing_is_standalone_verify_call(st: str) -> bool {
+    if lc_find_top_level_assign_eq(st).is_some() { return false }
+    let .Some(lp) = find_substr(st, "(") else { return false }
+    let callee = st[0..lp].trim()
+    let has_verifying_name = has_any_marker(callee, [
+        "assert_", "require_", "ensure_", "enforce_", "verify_", "validate_",
+        "compare_and_swap", "cas_", "check_fence", "check_epoch", "check_version",
+    ])
+    has_verifying_name && fencing_expr_has_check(st)
+}
+
+priv fn py_line_dominates_write(lines: Vec<SourceLine>, j: u64, write_idx: u64) -> bool {
+    if j >= write_idx { return false }
+    let ji = lines[j].indent
+    if ji > lines[write_idx].indent { return false }
+    for m in (j + 1u64)..write_idx {
+        if lines[m].indent < ji { return false }
+    }
+    true
+}
+
+priv fn py_extract_if_header(lines: Vec<SourceLine>, j: u64, write_idx: u64) -> Option<(str, str, u64, bool)> {
+    let first = to_ascii_lower(strip_string_literals(lines[j].code)).trim()
+    let is_elif = first.starts_with("elif ") || first.starts_with("elif(")
+    let is_if = first.starts_with("if ") || first.starts_with("if(")
+    if !is_if && !is_elif { return .None }
+    let joined = first.clone()
+    let pdepth = count_parens_outside_strings(lines[j].code)
+    let end_hdr = j
+    let limit = if j + 12u64 < write_idx { j + 12u64 } else { write_idx }
+    while pdepth > 0i64 && end_hdr + 1u64 < limit {
+        end_hdr += 1u64
+        joined.push(" ")
+        joined.push(to_ascii_lower(strip_string_literals(lines[end_hdr].code)).trim())
+        pdepth = pdepth + count_parens_outside_strings(lines[end_hdr].code)
+    }
+    let kw_len = if is_elif { 4u64 } else { 2u64 }
+    let .Some(cp) = lc_top_level_colon_pos(joined) else { return .None }
+    let cond_low = joined[kw_len..cp].trim()
+    let inline_body = joined[(cp + 1u64)..joined.len()].trim()
+    .Some((cond_low, inline_body, end_hdr, is_elif))
+}
+
+priv fn fencing_rhs_is_monotonic_increment(rhs_low: str) -> bool {
+    if !(rhs_low.contains("+ 1") || rhs_low.contains("+1") || rhs_low.contains("+= 1") || rhs_low.contains("+=1")) {
+        return false
+    }
+    has_ident_word(rhs_low, "fence")
+        || has_ident_word(rhs_low, "epoch")
+        || has_ident_word(rhs_low, "version")
+        || has_ident_word(rhs_low, "token")
+        || has_ident_word(rhs_low, "generation")
+        || has_ident_word(rhs_low, "revision")
+        || has_strong_fencing_marker(rhs_low)
+}
+
+priv fn write_is_fenced_py(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_idx: u64) -> bool {
+    let write_win = py_call_window_lower(blk.lines, write_idx)
+    let bool_vars = Vec.new<(str, bool)>()
     let j = start_idx
     while j < write_idx && j < lows.len() {
-        let lj = lows[j].trim()
+        let lj = to_ascii_lower(strip_string_literals(blk.lines[j].code)).trim()
         let is_ctrl = lj.starts_with("if ") || lj.starts_with("if(")
             || lj.starts_with("elif ") || lj.starts_with("elif(")
             || lj.starts_with("while ") || lj.starts_with("while(")
-            || lj.starts_with("assert ")
-        // Earlier write calls (including multi-line calls with `fencing_token=...`) only protect
-        // themselves, NEVER subsequent write calls.
-        let is_earlier_write = !is_ctrl
-            && ((lang == .Python && is_py_lease_protected_mutation(blk.lines[j].code, lows[j], blk.lines[j].raw))
-                || is_takeover_mutation(blk.lines[j].code, lang))
-        if is_earlier_write {
+            || lj.starts_with("assert ") || lj.starts_with("assert(")
+
+        // Earlier write calls only protect themselves, NEVER subsequent write calls.
+        if !is_ctrl && (is_py_lease_protected_mutation(blk.lines[j].code, lows[j], blk.lines[j].raw)
+            || is_takeover_mutation(blk.lines[j].code, .Python))
+        {
             let (_, end_j) = py_call_window_with_end(blk.lines, j)
             j = end_j + 1u64
             continue
         }
-        if line_has_before_write_fencing(lows[j]) {
-            return true
+
+        if !py_line_dominates_write(blk.lines, j, write_idx) {
+            j += 1u64
+            continue
+        }
+
+        // 1. `if ...:` / `elif ...:` pre-write fencing gate
+        if py_extract_if_header(blk.lines, j, write_idx) is .Some((cond_low, inline_body, end_hdr, is_elif)) {
+            let (is_fencing, allows_mismatch_exit, allows_match_enclose) = fencing_cond_sense(cond_low, bool_vars)
+            if is_fencing {
+                let if_indent = blk.lines[j].indent
+                if !is_elif && allows_mismatch_exit {
+                    let body_terminates = if !inline_body.is_empty() {
+                        fencing_inline_body_terminates(inline_body)
+                    } else if end_hdr + 1u64 < write_idx && blk.lines[end_hdr + 1u64].indent > if_indent {
+                        let body_indent = blk.lines[end_hdr + 1u64].indent
+                        let term = false
+                        let k = end_hdr + 1u64
+                        while k < write_idx && blk.lines[k].indent > if_indent {
+                            if blk.lines[k].indent == body_indent {
+                                let klow = to_ascii_lower(strip_string_literals(blk.lines[k].code))
+                                if fencing_inline_body_terminates(klow) {
+                                    term = true
+                                    break
+                                }
+                            }
+                            k += 1u64
+                        }
+                        term
+                    } else {
+                        false
+                    }
+                    if body_terminates { return true }
+
+                    // Also accept `if <mismatch>: ... else:\n    store.write(...)` when write is strictly in paired `else:`.
+                    let after_body = end_hdr + 1u64
+                    if inline_body.is_empty() {
+                        while after_body < write_idx && blk.lines[after_body].indent > if_indent {
+                            after_body += 1u64
+                        }
+                    }
+                    if after_body < write_idx
+                        && blk.lines[after_body].indent == if_indent
+                        && lows[after_body].trim().starts_with("else:")
+                        && blk.lines[write_idx].indent > if_indent
+                    {
+                        let write_in_else = for m in (after_body + 1u64)..(write_idx + 1u64) {
+                            if blk.lines[m].indent <= if_indent { break false }
+                        } else {
+                            true
+                        }
+                        if write_in_else { return true }
+                    }
+                }
+                if allows_match_enclose && inline_body.is_empty() && blk.lines[write_idx].indent > if_indent {
+                    let write_in_if = for m in (end_hdr + 1u64)..(write_idx + 1u64) {
+                        if blk.lines[m].indent <= if_indent { break false }
+                    } else {
+                        true
+                    }
+                    if write_in_if { return true }
+                }
+            }
+            j = end_hdr + 1u64
+            continue
+        }
+
+        // 2. Non-`if` statements at dominating scope (`assert`, boolean assignment tracking, standalone verify calls)
+        for seg in lc_split_top_level_semis(lj) {
+            let st = seg.trim()
+            if st.is_empty() { continue }
+            if st.starts_with("assert ") || st.starts_with("assert(") {
+                let raw_aexpr = st[6..st.len()].trim()
+                let comma_parts = lc_split_top_level_commas(raw_aexpr)
+                let aexpr = if !comma_parts.is_empty() { comma_parts[0].trim() } else { raw_aexpr }
+                let (is_f, _, allows_pos) = fencing_cond_sense(aexpr, bool_vars)
+                if is_f && allows_pos { return true }
+                if fencing_expr_has_check(aexpr) { return true }
+                continue
+            }
+            if find_write_call_open_paren(st).is_some() { continue }
+            if lc_find_top_level_assign_eq(st) is .Some(eq) {
+                let lhs = st[0..eq].trim()
+                if lc_top_level_colon_pos(lhs) is .Some(cp) { lhs = lhs[0..cp].trim() }
+                let rhs = st[(eq + 1u64)..st.len()].trim()
+                if fencing_is_plain_ident(lhs) {
+                    if fencing_rhs_is_monotonic_increment(rhs) && has_ident_word(write_win, lhs) {
+                        return true
+                    }
+                    let (is_f, allows_mis, allows_pos) = fencing_cond_sense(rhs, bool_vars)
+                    if is_f {
+                        let is_mismatch = allows_mis && !allows_pos
+                        fencing_set_bool_var(mut bool_vars, lhs, is_mismatch)
+                    } else {
+                        bool_vars = fencing_remove_bool_var(bool_vars, lhs)
+                    }
+                }
+                continue
+            }
+            if fencing_is_standalone_verify_call(st) {
+                return true
+            }
         }
         j += 1u64
     }
     false
+}
+
+priv fn write_is_fenced_brace(blk: FnBlock, lang: SourceLang, lows: Vec<str>, start_idx: u64, write_idx: u64) -> bool {
+    let write_win = py_call_window_lower(blk.lines, write_idx)
+    let depths_before = Vec.with_capacity<i64>(write_idx + 1u64)
+    let cur_depth: i64 = 0i64
+    for i in 0..(write_idx + 1u64) {
+        depths_before.push(cur_depth)
+        let (d, _) = count_braces_outside_strings(blk.lines[i].code)
+        cur_depth = cur_depth + d
+    }
+    let write_depth = depths_before[write_idx]
+    let bool_vars = Vec.new<(str, bool)>()
+    let j = start_idx
+    while j < write_idx && j < lows.len() {
+        let lj = to_ascii_lower(strip_string_literals(blk.lines[j].code)).trim()
+        let is_ctrl = lj.starts_with("if ") || lj.starts_with("if(")
+            || lj.starts_with("while ") || lj.starts_with("while(")
+            || lj.starts_with("assert ") || lj.starts_with("assert(")
+        if !is_ctrl && is_takeover_mutation(blk.lines[j].code, lang) {
+            let (_, end_j) = py_call_window_with_end(blk.lines, j)
+            j = end_j + 1u64
+            continue
+        }
+
+        // Check dominance in brace scope
+        let dj = depths_before[j]
+        let dominates = dj <= write_depth && {
+            for m in (j + 1u64)..(write_idx + 1u64) {
+                if depths_before[m] < dj { break false }
+            } else {
+                true
+            }
+        }
+        if !dominates {
+            j += 1u64
+            continue
+        }
+
+        if (lj.starts_with("if ") || lj.starts_with("if(")) && !lj.starts_with("else if") {
+            let cond_low = lj[2..lj.len()].trim()
+            let inline_after = ""
+            if find_substr(lj, "(") is .Some(lp) && (lang == .JsTs || lang == .Vue) {
+                let pdepth: i64 = 0i64
+                let rp = lp
+                for k in lp..lj.len() {
+                    let b = lj.byte(k)
+                    if b == 40u8 { pdepth += 1i64 }
+                    else if b == 41u8 {
+                        pdepth -= 1i64
+                        if pdepth == 0i64 { rp = k; break }
+                    }
+                }
+                if rp > lp {
+                    cond_low = lj[(lp + 1u64)..rp].trim()
+                    inline_after = lj[(rp + 1u64)..lj.len()].trim()
+                }
+            } else if find_substr(cond_low, "{") is .Some(ob) {
+                inline_after = cond_low[ob..cond_low.len()].trim()
+                cond_low = cond_low[0..ob].trim()
+            }
+            let (is_fencing, allows_mismatch_exit, allows_match_enclose) = fencing_cond_sense(cond_low, bool_vars)
+            if is_fencing {
+                let (d_line, saw_open) = count_braces_outside_strings(blk.lines[j].code)
+                if allows_mismatch_exit {
+                    if !saw_open {
+                        if fencing_inline_body_terminates(inline_after) { return true }
+                    } else if d_line == 0i64 {
+                        // Single-line braced `if (...) { return; }`
+                        if find_substr(inline_after, "{") is .Some(ob) && find_substr(inline_after, "}") is .Some(cb) && cb > ob {
+                            if fencing_inline_body_terminates(inline_after[(ob + 1u64)..cb]) { return true }
+                        }
+                    } else {
+                        let k = j + 1u64
+                        while k < write_idx && depths_before[k] > dj {
+                            if depths_before[k] == dj + 1i64 {
+                                let klow = to_ascii_lower(strip_string_literals(blk.lines[k].code))
+                                if fencing_inline_body_terminates(klow) { return true }
+                            }
+                            k += 1u64
+                        }
+                    }
+                }
+                if allows_match_enclose && saw_open && d_line > 0i64 && write_depth > dj {
+                    let write_in_if = for m in (j + 1u64)..(write_idx + 1u64) {
+                        if depths_before[m] <= dj { break false }
+                    } else {
+                        true
+                    }
+                    if write_in_if { return true }
+                }
+            }
+            j += 1u64
+            continue
+        }
+
+        for seg in lc_split_top_level_semis(lj) {
+            let st = seg.trim()
+            if st.is_empty() { continue }
+            if st.starts_with("assert ") || st.starts_with("assert(") || st.starts_with("assert!(") {
+                if fencing_expr_has_check(st) { return true }
+                let (is_f, _, allows_pos) = fencing_cond_sense(st[6..st.len()].trim(), bool_vars)
+                if is_f && allows_pos { return true }
+                continue
+            }
+            if find_write_call_open_paren(st).is_some() { continue }
+            if lc_find_top_level_assign_eq(st) is .Some(eq) {
+                let lhs = st[0..eq].trim()
+                for kw in ["const ", "let ", "var ", "let mut "] {
+                    if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim() }
+                }
+                let rhs = st[(eq + 1u64)..st.len()].trim()
+                if fencing_is_plain_ident(lhs) {
+                    if fencing_rhs_is_monotonic_increment(rhs) && has_ident_word(write_win, lhs) {
+                        return true
+                    }
+                    let (is_f, allows_mis, allows_pos) = fencing_cond_sense(rhs, bool_vars)
+                    if is_f {
+                        fencing_set_bool_var(mut bool_vars, lhs, allows_mis && !allows_pos)
+                    } else {
+                        bool_vars = fencing_remove_bool_var(bool_vars, lhs)
+                    }
+                }
+                continue
+            }
+            if fencing_is_standalone_verify_call(st) { return true }
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn write_is_fenced(blk: FnBlock, lang: SourceLang, lows: Vec<str>, start_idx: u64, write_idx: u64) -> bool {
+    if write_call_has_fencing_arg(blk.lines, write_idx) {
+        return true
+    }
+    if lang == .Python {
+        return write_is_fenced_py(blk, lows, start_idx, write_idx)
+    }
+    write_is_fenced_brace(blk, lang, lows, start_idx, write_idx)
 }
 
 priv fn py_has_kwarg(win: str, kw: str, expected_val: Option<str>) -> bool {
@@ -4338,7 +4747,8 @@ priv fn check_lease_without_fencing_line(
         return true
     }
     if first_ttl_line is .Some(tline) {
-        if ln.line_no >= tline
+        if !(lang == .Blood && body_lower.contains("crashfs"))
+            && ln.line_no >= tline
             && (ln.line_no - tline) <= 45u64
             && is_takeover_mutation(code, lang)
             && lease_context_once(mut lease_context, blk.lines, fn_lower)

@@ -325,6 +325,42 @@ priv fn fix_bicep(detail: str) -> str {
     "forceUpdateTag: '1', cleanupPreference: 'OnSuccess'"
 }
 
+priv fn fix_safe_lock_target(raw: str, fallback: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 40u64 { return fallback.clone() }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !is_ident_byte(b) && b != 46u8 { return fallback.clone() }
+    }
+    t
+}
+
+priv fn fix_resource_leak_unreleased(lang: SourceLang, f: RawFinding) -> str {
+    match lang {
+        .Blood => {
+            if f.snippet.contains("Fs.lock(") || f.detail.contains("Fs.lock") {
+                let fd = fix_safe_lock_target(f.evidence_target, "fd")
+                return "defer { _ = std.sys.Fs.lock(${fd}, .Unlock) }  // release file lock on every return or ? error path"
+            }
+            let recv = fix_safe_lock_target(f.evidence_target, "mu")
+            "defer { ${recv}.unlock() }  // release lock on every return or ? error path"
+        },
+        .Python => {
+            let recv = fix_safe_lock_target(f.evidence_target, "lock")
+            "with ${recv}: process()  # or try: ... finally: ${recv}.release()"
+        },
+        .Go => {
+            let recv = fix_safe_lock_target(f.evidence_target, "mu")
+            "defer ${recv}.Unlock()  // register immediately after ${recv}.Lock()"
+        },
+        .JsTs | .Vue => {
+            let recv = fix_safe_lock_target(f.evidence_target, "lock")
+            "const release = await ${recv}.acquire(); try { await work() } finally { release() }"
+        },
+        _ => "with lock: process()  # or try: ... finally: lock.release() / defer mu.Unlock()",
+    }
+}
+
 /// One line of code that removes the hazard, in the language of the file. Names such as `data` and
 /// `my_token` stand for the reader's own.
 fn suggest_fix(f: RawFinding) -> str {
@@ -403,7 +439,7 @@ fn suggest_fix(f: RawFinding) -> str {
         .SqlMissingWhere => "DELETE FROM table WHERE id = $1  -- always scope DELETE with an explicit WHERE predicate",
         .TaintCmdEvalInjection => "subprocess.run([cmd, safe_arg], shell=False)  # use argv list + allowlist; never pass untrusted input to shell=True/eval",
         .TaintPathTraversal => "target = (BASE_DIR / os.path.basename(name)).resolve(); assert target.is_relative_to(BASE_DIR)",
-        .ResourceLeakUnreleased => "with lock: process()  # or try: ... finally: lock.release() / defer mu.Unlock()",
+        .ResourceLeakUnreleased => fix_resource_leak_unreleased(lang, f),
         .LockOrderInversion => "acquire lock_a before lock_b in every function (single global lock hierarchy)",
     }
 }

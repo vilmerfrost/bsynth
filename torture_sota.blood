@@ -2731,6 +2731,142 @@ priv fn t34_10_qa6_exact_repro_regressions() -> Result<str, str>
     }
 }
 
+priv fn t34_11_cold_stress6_six_fixes() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-stress6-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. CRITICAL: Ineffective pre-write fencing checks (positive + clean controls)
+        let bad_fence_log_inline = "def job(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token != read_epoch(key): log_expiry()\n    store.write(key, data)\n"
+        let bad_fence_log_block = "def job(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token != read_epoch(key):\n        log_expiry()\n    store.write(key, data)\n"
+        let bad_fence_unused_bool = "def job(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    ok = (token == read_epoch(key))\n    store.write(key, data)\n"
+        let bad_fence_opt_branch = "def job(key, data, flag):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if flag:\n        if token != read_epoch(key): return\n    store.write(key, data)\n"
+        let bad_fence_non_encl = "def job(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token == read_epoch(key):\n        log_ok()\n    store.write(key, data)\n"
+        let clean_fence_controls = "import sys\ndef ok_assert(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    assert token == read_epoch(key)\n    store.write(key, data)\n\ndef ok_mismatch_ret(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token != read_epoch(key): return\n    store.write(key, data)\n\ndef ok_mismatch_exit(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token != read_epoch(key): sys.exit(1)\n    store.write(key, data)\n\ndef ok_match_nested(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token == read_epoch(key):\n        store.write(key, data)\n\ndef ok_bool_guarded(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    ok = (token == read_epoch(key))\n    if not ok: return\n    store.write(key, data)\n\ndef ok_bool_assert(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    ok = (token == read_epoch(key))\n    assert ok, \"stale\"\n    store.write(key, data)\n\ndef ok_bool_nested(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    ok = (token == read_epoch(key))\n    if ok:\n        store.write(key, data)\n"
+
+        // 2. HIGH: JS/TS lock.acquire() pre-try early return/throw/await
+        let bad_ts_ret = "async function run(lock: Mutex, stop: boolean) {\n  const release = await lock.acquire()\n  if (stop) return\n  try { await work() } finally { release() }\n}\n"
+        let bad_ts_braced_ret = "async function run(lock: Mutex, stop: boolean) {\n  const release = await lock.acquire()\n  if (stop) { return }\n  try { await work() } finally { release() }\n}\n"
+        let bad_ts_throw = "async function run(lock: Mutex) {\n  const release = await lock.acquire()\n  throw new Error('boom')\n  try { await work() } finally { release() }\n}\n"
+        let bad_ts_await = "async function run(lock: Mutex) {\n  const release = await lock.acquire()\n  await risky()\n  try { await work() } finally { release() }\n}\n"
+        let bad_ts_bare = "async function run(lock: Mutex, stop: boolean) {\n  await lock.acquire()\n  if (stop) return\n  try { await work() } finally { lock.release() }\n}\n"
+        let clean_ts_locks = "async function okInline(lock: Mutex) {\n  const release = await lock.acquire(); try { await work() } finally { release(); }\n}\nasync function okNextLine(lock: Mutex) {\n  const release = await lock.acquire()\n  try { await work() } finally { release() }\n}\nasync function okBare(lock: Mutex) {\n  await lock.acquire()\n  try { await work() } finally { lock.release() }\n}\nasync function okNullGuard(lock: Mutex) {\n  const release = await lock.acquire()\n  if (!release) return\n  try { await work() } finally { release() }\n}\n"
+
+        // 3. HIGH: Safe Python short-circuit `if not data or not lock.acquire(): return`
+        let clean_py_short_or = "def run(lock, data):\n    if not data or not lock.acquire(): return\n    try:\n        work(data)\n    finally:\n        lock.release()\n\ndef run_multi(lock, a, b):\n    if not a or not b or not lock.acquire(blocking=False): raise BusyError()\n    try:\n        work(a, b)\n    finally:\n        lock.release()\n\ndef run_and(lock, data):\n    if data and lock.acquire():\n        try:\n            work(data)\n        finally:\n            lock.release()\n"
+        let bad_py_trail_or = "def run(lock, data):\n    if not lock.acquire() or not data: return\n    try:\n        work(data)\n    finally:\n        lock.release()\n"
+        let bad_py_trail_and = "def run(lock, data, flag):\n    if not data or not lock.acquire() and flag: return\n    try:\n        work(data)\n    finally:\n        lock.release()\n"
+
+        // 4. HIGH: Multiline JS/TS template-literal masking in sota_web.blood
+        let clean_js_tpl = "const txt = `example\nsavePreferences(data).catch(() => {});\n`;\nconst nested = `outer $${`inner\nsavePreferences(data).catch(() => {});\n`}\nstill outer savePreferences(data).catch(() => {});\n`;\n"
+        let bad_js_tpl_interp = "const out = `prefix $${\n  savePreferences(data).catch(() => {})\n}`;\n"
+
+        // 5. HIGH: Multiline empty .catch(\n () => {}\n)
+        let bad_ts_multi_catch = "export function save(data: any) {\n  savePreferences(data).catch(\n    () => {}\n  );\n}\n"
+        let bad_ts_multi_catch_braced = "export function save2(data: any) {\n  savePreferences(data).catch(\n    (err) => {\n    }\n  );\n}\n"
+        let clean_ts_multi_catch = "export async function saveOk(data: any, resp: Response) {\n  savePreferences(data).catch(\n    (err) => {\n      console.error(err);\n    }\n  );\n  const body = await resp.json().catch(\n    () => null\n  );\n  return body;\n}\n"
+
+        // 6. Blood-idiomatic fix suggestion for Blood lock leaks
+        let bad_blood_mu = "namespace sample\nfn hold(mu: Mutex, stop: bool) {\n    mu.lock()\n    if stop { return }\n    mu.unlock()\n}\n"
+        let bad_blood_fs = "namespace sample\nfn hold_fd(fd: std.os.Fd, stop: bool) needs { std.sys.Fs } fails { std.sys.IoError } {\n    std.sys.Fs.lock(fd, .Exclusive)?\n    if stop { return }\n    std.sys.Fs.lock(fd, .Unlock)?\n}\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_fence_log_inline.py", bad_fence_log_inline),
+            ("bad_fence_log_block.py", bad_fence_log_block),
+            ("bad_fence_unused_bool.py", bad_fence_unused_bool),
+            ("bad_fence_opt_branch.py", bad_fence_opt_branch),
+            ("bad_fence_non_encl.py", bad_fence_non_encl),
+            ("clean_fence_controls.py", clean_fence_controls),
+            ("bad_ts_ret.ts", bad_ts_ret),
+            ("bad_ts_braced_ret.ts", bad_ts_braced_ret),
+            ("bad_ts_throw.ts", bad_ts_throw),
+            ("bad_ts_await.ts", bad_ts_await),
+            ("bad_ts_bare.ts", bad_ts_bare),
+            ("clean_ts_locks.ts", clean_ts_locks),
+            ("clean_py_short_or.py", clean_py_short_or),
+            ("bad_py_trail_or.py", bad_py_trail_or),
+            ("bad_py_trail_and.py", bad_py_trail_and),
+            ("clean_js_tpl.js", clean_js_tpl),
+            ("bad_js_tpl_interp.js", bad_js_tpl_interp),
+            ("bad_ts_multi_catch.ts", bad_ts_multi_catch),
+            ("bad_ts_multi_catch_braced.ts", bad_ts_multi_catch_braced),
+            ("clean_ts_multi_catch.ts", clean_ts_multi_catch),
+            ("bad_blood_mu.blood", bad_blood_mu),
+            ("bad_blood_fs.blood", bad_blood_fs),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_fence_inline = false
+        let saw_fence_block = false
+        let saw_fence_bool = false
+        let saw_fence_opt = false
+        let saw_fence_non_encl = false
+        let saw_ts_ret = false
+        let saw_ts_braced = false
+        let saw_ts_throw = false
+        let saw_ts_await = false
+        let saw_ts_bare = false
+        let saw_py_trail_or = false
+        let saw_py_trail_and = false
+        let saw_js_interp = false
+        let saw_multi_catch = false
+        let saw_multi_catch_braced = false
+        let saw_blood_mu_fix = false
+        let saw_blood_fs_fix = false
+
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-11 FP on ${f.file}:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_fence_log_inline.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_fence_inline = true }
+            if f.file == "bad_fence_log_block.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_fence_block = true }
+            if f.file == "bad_fence_unused_bool.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_fence_bool = true }
+            if f.file == "bad_fence_opt_branch.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_fence_opt = true }
+            if f.file == "bad_fence_non_encl.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_fence_non_encl = true }
+            if f.file == "bad_ts_ret.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_ts_ret = true }
+            if f.file == "bad_ts_braced_ret.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_ts_braced = true }
+            if f.file == "bad_ts_throw.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_ts_throw = true }
+            if f.file == "bad_ts_await.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_ts_await = true }
+            if f.file == "bad_ts_bare.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_ts_bare = true }
+            if f.file == "bad_py_trail_or.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_py_trail_or = true }
+            if f.file == "bad_py_trail_and.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_py_trail_and = true }
+            if f.file == "bad_js_tpl_interp.js" && f.hazard == "TS_UNHANDLED_PROMISE" { saw_js_interp = true }
+            if f.file == "bad_ts_multi_catch.ts" && f.hazard == "TS_UNHANDLED_PROMISE" { saw_multi_catch = true }
+            if f.file == "bad_ts_multi_catch_braced.ts" && f.hazard == "TS_UNHANDLED_PROMISE" { saw_multi_catch_braced = true }
+            if f.file == "bad_blood_mu.blood" && f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                if !f.suggested_fix.contains("defer { mu.unlock() }") || f.suggested_fix.contains("with lock:") || f.suggested_fix.contains("defer mu.Unlock()") {
+                    return .Err("T34-11 bad Blood mu suggested_fix: ${f.suggested_fix}")
+                }
+                saw_blood_mu_fix = true
+            }
+            if f.file == "bad_blood_fs.blood" && f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                if !f.suggested_fix.contains("defer { _ = std.sys.Fs.lock(fd, .Unlock) }") || f.suggested_fix.contains("with lock:") || f.suggested_fix.contains("defer mu.Unlock()") {
+                    return .Err("T34-11 bad Blood fs suggested_fix: ${f.suggested_fix}")
+                }
+                saw_blood_fs_fix = true
+            }
+        }
+        if !(saw_fence_inline && saw_fence_block && saw_fence_bool && saw_fence_opt && saw_fence_non_encl
+            && saw_ts_ret && saw_ts_braced && saw_ts_throw && saw_ts_await && saw_ts_bare
+            && saw_py_trail_or && saw_py_trail_and && saw_js_interp
+            && saw_multi_catch && saw_multi_catch_braced && saw_blood_mu_fix && saw_blood_fs_fix)
+        {
+            return .Err("T34-11 missed Stress #6 repros (fence=${saw_fence_inline}/${saw_fence_block}/${saw_fence_bool}/${saw_fence_opt}/${saw_fence_non_encl}, ts=${saw_ts_ret}/${saw_ts_braced}/${saw_ts_throw}/${saw_ts_await}/${saw_ts_bare}, py=${saw_py_trail_or}/${saw_py_trail_and}, js_interp=${saw_js_interp}, mcatch=${saw_multi_catch}/${saw_multi_catch_braced}, blood=${saw_blood_mu_fix}/${saw_blood_fs_fix}):\n${format_scan_text(rep)}")
+        }
+        .Ok("All 6 Cold Stress #6 fixes (effective pre-write fencing, JS/TS pre-try lock leaks, Python short-circuit or-acquire, multiline JS template masking, multiline empty .catch, Blood defer unlock fix) verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
 {
@@ -2744,7 +2880,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_8_astra_qa_audit_8_repros() is .Err(e) { return .Err(e) }
     if t34_9_stress5_fencing_lifecycle_alias_redis_cli() is .Err(e) { return .Err(e) }
     if t34_10_qa6_exact_repro_regressions() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2, #3, #4, #5 & QA Audit regressions verified with 0 FPs")
+    if t34_11_cold_stress6_six_fixes() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6 & QA Audit regressions verified with 0 FPs")
+}
+
+test "torture_34_11_cold_stress6_six_fixes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_11_cold_stress6_six_fixes()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_10_qa6_exact_repro_regressions" {
