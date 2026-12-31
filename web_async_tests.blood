@@ -418,3 +418,43 @@ test "pr_check_auto_detects_non_main_tracking_base_origin_head_master_and_dirty_
         assert oh_rep.changed_files == ["clean.py"]
     }
 }
+
+test "inline_vue_watch_post_await_guard_slicing_and_fp_control" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-inline-vue-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let inline_bad = "<script setup>\nwatch(() => props.id, async id => { const result = await fetchRows(id); if (result.count < 1) return; rows.value = result.items })\n</script>\n"
+        let inline_arg_bad = "<script setup>\nwatch(() => props.id, async () => { const result = await fetchRows(props.id); if (result.count < 1) return; rows.value = result.items })\n</script>\n"
+        let inline_good = "<script setup>\nwatch(() => props.id, async id => { const r = await fetchRows(id); if (props.id !== id) return; rows.value = r.items })\nwatch(() => props.id, async id => { const r = await fetchRows(id); props.id === id && (rows.value = r.items) })\n</script>\n"
+        let guarded_card = "<script setup lang=\"ts\">\nwatch([() => props.itemId], ([id], _, cleanup) => {\n  let current = true\n  cleanup(() => { current = false })\n  apiCache.load(id, () => fetchSummary(id)).then(ans => {\n    if (current) { summary.value = ans }\n  })\n})\n</script>\n"
+
+        std.sys.write_text(dir.join("Inline.vue")?, inline_bad)?
+        std.sys.write_text(dir.join("InlineArg.vue")?, inline_arg_bad)?
+        std.sys.write_text(dir.join("InlineGuarded.vue")?, inline_good)?
+        std.sys.write_text(dir.join("GuardedCard.vue")?, guarded_card)?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+
+        let saw_inline = false
+        let saw_inline_arg = false
+        for f in rep.findings {
+            assert f.file != "InlineGuarded.vue"
+            assert f.file != "GuardedCard.vue"
+            if f.file == "Inline.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 2u64 {
+                saw_inline = true
+            }
+            if f.file == "InlineArg.vue" && f.hazard == "VUE_ASYNC_RACE" && f.line == 2u64 {
+                saw_inline_arg = true
+            }
+        }
+        assert saw_inline
+        assert saw_inline_arg
+        assert rep.total_hazards == 2u64
+    }
+}

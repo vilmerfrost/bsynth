@@ -1388,11 +1388,13 @@ priv fn t33_3_vue_async_staleness_guards() -> Result<str, str>
     try {
         let dir = std.r#test.TempDir.with_prefix("bsynth-t33-vue-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let clean_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch, onUnmounted } from 'vue'\nconst props = defineProps<{ itemId: string }>()\nconst summary = ref<any>(null)\nconst metrics = ref<any>(null)\nconst rows = ref<any[]>([])\nconst open = ref(false)\nlet turn = 0\n\nwatch([() => props.itemId], ([id], _, cleanup) => {\n  let current = true\n  cleanup(() => { current = false })\n  apiCache.load(id, () => fetchSummary(id)).then(ans => {\n    if (current) { summary.value = ans }\n  })\n})\n\nwatch(open, async (shown, _prev, onCleanup) => {\n  if (!shown) return\n  let current = true\n  onCleanup(() => { current = false })\n  const ans = await fetchMetrics(props.itemId)\n  if (!current) return\n  metrics.value = ans\n})\n\nasync function reloadRows() {\n  const mine = ++turn\n  const ans = await fetchRows(props.itemId)\n  if (mine !== turn) return\n  rows.value = ans\n}\n\nonUnmounted(() => { turn++ })\n</script>\n"
+        let clean_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch, onUnmounted } from 'vue'\nconst props = defineProps<{ itemId: string }>()\nconst summary = ref<any>(null)\nconst metrics = ref<any>(null)\nconst rows = ref<any[]>([])\nconst open = ref(false)\nlet turn = 0\n\nwatch([() => props.itemId], ([id], _, cleanup) => {\n  let current = true\n  cleanup(() => { current = false })\n  apiCache.load(id, () => fetchSummary(id)).then(ans => {\n    if (current) { summary.value = ans }\n  })\n})\n\nwatch(open, async (shown, _prev, onCleanup) => {\n  if (!shown) return\n  let current = true\n  onCleanup(() => { current = false })\n  const ans = await fetchMetrics(props.itemId)\n  if (!current) return\n  metrics.value = ans\n})\n\nwatch(() => props.itemId, async id => { const r = await fetchRows(id); if (props.itemId !== id) return; rows.value = r.items })\n\nwatch(() => props.itemId, async id => { const r = await fetchRows(id); props.itemId === id && (rows.value = r.items) })\n\nwatch(() => props.itemId, id => { fetch('/api/rows/' + id).then(r => { if (props.itemId !== id) return; rows.value = r.items }) })\n\nasync function reloadRows() {\n  const mine = ++turn\n  const ans = await fetchRows(props.itemId)\n  if (mine !== turn) return\n  rows.value = ans\n}\n\nonUnmounted(() => { turn++ })\n</script>\n"
         let bad_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst props = defineProps<{ itemId: string; tab: string }>()\nconst summary = ref<any>(null)\nconst rows = ref<any[]>([])\nconst extra = ref<any[]>([])\nconst audit = ref<any[]>([])\n\nwatch(() => props.itemId, async (id) => {\n  const current = await fetchSummary(id)\n  if (current) { summary.value = current }\n})\n\nwatch(() => props.tab, (tab) => {\n  apiClient.get('/api/rows/' + tab).then(res => {\n    rows.value = res\n  })\n})\n\nwatch(() => props.itemId, async id => {\n  const result = await fetchRows(id)\n  if (result.count < 1) return\n  extra.value = result.items\n})\n\nwatch(() => props.tab, async tab => {\n  const res = await fetchRows(tab)\n  if (res.consequence < 1 || res.prevent !== true || res.reactive === false || res.concurrent > 0 || res.generic !== 'ok') return\n  audit.value = res.items\n})\n</script>\n"
+        let bad_inline_vue = "<script setup>\nwatch(() => props.id, async id => { const result = await fetchRows(id); if (result.count < 1) return; rows.value = result.items })\nwatch(() => props.id, async () => { const result = await fetchRows(props.id); if (result.count < 1) return; rows.value = result.items })\nwatch(() => props.id, async id => { const result = await fetchRows(id); if (result.count < 1) return; this.rows = result.items })\nwatch(() => props.id, id => { fetch('/api/rows/' + id).then(result => { if (result.count < 1) return; rows.value = result.items }) })\n</script>\n"
         bsafe.fixture.write_fixture_tree(dir.path(), [
             ("clean_guarded_card.vue", clean_vue),
             ("bad_unguarded_card.vue", bad_vue),
+            ("bad_inline_watch.vue", bad_inline_vue),
         ])?
         let rep = scan_repo(ScanConfig {
             repo_path: dir.path(),
@@ -1401,6 +1403,7 @@ priv fn t33_3_vue_async_staleness_guards() -> Result<str, str>
             include_tests: false,
         })?
         let bad_hits: u64 = 0u64
+        let inline_hits: u64 = 0u64
         for f in rep.findings {
             if path_basename(f.file).starts_with("clean_") {
                 return .Err("T33-3 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
@@ -1408,11 +1411,14 @@ priv fn t33_3_vue_async_staleness_guards() -> Result<str, str>
             if f.file == "bad_unguarded_card.vue" && (f.hazard == "VUE_ASYNC_RACE" || f.hazard == "STALE_ASYNC_RESPONSE") {
                 bad_hits += 1u64
             }
+            if f.file == "bad_inline_watch.vue" && f.hazard == "VUE_ASYNC_RACE" {
+                inline_hits += 1u64
+            }
         }
-        if bad_hits != 4u64 {
-            return .Err("T33-3 FAIL: expected 4 unguarded Vue async catches (including return/word-boundary traps), got ${bad_hits}:\n${format_scan_text(rep)}")
+        if bad_hits != 4u64 || inline_hits != 4u64 {
+            return .Err("T33-3 FAIL: expected 4 multiline + 4 inline unguarded Vue async catches, got multiline=${bad_hits} inline=${inline_hits}:\n${format_scan_text(rep)}")
         }
-        .Ok("Guarded Vue watch cleanup/current/++turn patterns produce 0 FPs while unguarded watches (including return & word-boundary traps) stay 100% caught")
+        .Ok("Guarded Vue watch cleanup/current/++turn & inline guard patterns produce 0 FPs while multiline and single-line unguarded watches stay 100% caught")
     } catch {
         std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
     }

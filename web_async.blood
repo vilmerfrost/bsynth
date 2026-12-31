@@ -719,6 +719,227 @@ priv fn web_has_word_eq_cmp(low: str, word: str) -> bool {
     false
 }
 
+/// Finds the byte offset immediately after the earliest `await` or `.then(` in `low`.
+priv fn web_find_first_async_end(low: str) -> Option<u64> {
+    let slen = low.len()
+    let best: Option<u64> = .None
+
+    let pos: u64 = 0u64
+    while pos + 5u64 <= slen {
+        let .Some(rel) = find_substr(low[pos..slen], "await") else {
+            break
+        }
+        let at = pos + rel
+        let after = at + 5u64
+        let left_ok = at == 0u64 || !is_ident_byte(low.byte(at - 1u64))
+        let right_ok = after == slen
+            || low.byte(after) == 32u8
+            || low.byte(after) == 9u8
+            || low.byte(after) == 40u8
+        if left_ok && right_ok {
+            best = .Some(after)
+            break
+        }
+        pos = at + 1u64
+    }
+
+    if find_substr(low, ".then(") is .Some(tpos) {
+        let tend = tpos + 6u64
+        match best {
+            .None => { best = .Some(tend) },
+            .Some(cur) => {
+                if tend < cur {
+                    best = .Some(tend)
+                }
+            },
+        }
+    }
+
+    best
+}
+
+/// Trims any leading enclosing call prefix (before an unmatched `(`) or top-level
+/// assignment LHS (`this.rows = ...`) so only the condition operand remains.
+priv fn web_trim_cond_assign_lhs(slice: str) -> str {
+    let slen = slice.len()
+    let close_depth: i64 = 0i64
+    let start: u64 = 0u64
+    let rev = slen
+    while rev > 0u64 {
+        rev = rev - 1u64
+        let b = slice.byte(rev)
+        if b == 41u8 {
+            close_depth = close_depth + 1i64
+        } else if b == 40u8 {
+            if close_depth == 0i64 {
+                start = rev
+                break
+            }
+            close_depth = close_depth - 1i64
+        }
+    }
+    let depth: i64 = 0i64
+    let eq_after = start
+    let k = if start < slen && slice.byte(start) == 40u8 { start + 1u64 } else { start }
+    while k < slen {
+        let b = slice.byte(k)
+        if b == 40u8 {
+            depth = depth + 1i64
+        } else if b == 41u8 && depth > 0i64 {
+            depth = depth - 1i64
+        } else if depth == 0i64 && web_is_single_assign_at(slice, k) {
+            eq_after = k + 1u64
+        }
+        k = k + 1u64
+    }
+    slice[eq_after..slen].clone()
+}
+
+/// Extracts post-async conditional guard expressions from `post_low`:
+/// - every balanced `if (...)` / `else if (...)` condition as `"(...)"`
+/// - every short-circuit `&&` LHS or ternary `?` LHS (excluding `?.` and `??`)
+///   within the current statement.
+priv fn web_extract_cond_exprs(post_low: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let slen = post_low.len()
+    let stmt_start: u64 = 0u64
+    let paren_depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < slen {
+        let b = post_low.byte(i)
+        if b == 105u8 && i + 2u64 < slen && post_low.byte(i + 1u64) == 102u8 {
+            let left_ok = i == 0u64
+                || (!is_ident_byte(post_low.byte(i - 1u64)) && post_low.byte(i - 1u64) != 46u8)
+            if left_ok {
+                let k = i + 2u64
+                while k < slen && (post_low.byte(k) == 32u8 || post_low.byte(k) == 9u8) {
+                    k = k + 1u64
+                }
+                if k < slen && post_low.byte(k) == 40u8 {
+                    let depth: i64 = 1i64
+                    let j = k + 1u64
+                    while j < slen && depth > 0i64 {
+                        let cb = post_low.byte(j)
+                        if cb == 40u8 {
+                            depth = depth + 1i64
+                        } else if cb == 41u8 {
+                            depth = depth - 1i64
+                        }
+                        j = j + 1u64
+                    }
+                    out.push(post_low[k..j].clone())
+                    stmt_start = j
+                    i = j
+                    continue
+                }
+            }
+        }
+        if b == 40u8 {
+            paren_depth = paren_depth + 1i64
+            i = i + 1u64
+            continue
+        }
+        if b == 41u8 {
+            if paren_depth > 0i64 {
+                paren_depth = paren_depth - 1i64
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 59u8 || b == 123u8 || b == 125u8 {
+            stmt_start = i + 1u64
+            paren_depth = 0i64
+            i = i + 1u64
+            continue
+        }
+        if b == 61u8 && i + 1u64 < slen && post_low.byte(i + 1u64) == 62u8 && paren_depth == 0i64 {
+            stmt_start = i + 2u64
+            i = i + 2u64
+            continue
+        }
+        if b == 38u8 && i + 1u64 < slen && post_low.byte(i + 1u64) == 38u8 {
+            let clause = web_trim_cond_assign_lhs(post_low[stmt_start..(i + 2u64)])
+            if !clause.trim().is_empty() {
+                out.push(clause)
+            }
+            stmt_start = i + 2u64
+            i = i + 2u64
+            continue
+        }
+        if b == 63u8 {
+            let prev_q = i > 0u64 && post_low.byte(i - 1u64) == 63u8
+            let next_b: u8 = if i + 1u64 < slen { post_low.byte(i + 1u64) } else { 0u8 }
+            if !prev_q && next_b != 46u8 && next_b != 63u8 {
+                let clause = web_trim_cond_assign_lhs(post_low[stmt_start..(i + 1u64)])
+                if !clause.trim().is_empty() {
+                    out.push(clause)
+                }
+                stmt_start = i + 1u64
+            }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// True when an extracted post-async condition expression checks a staleness/cancellation guard.
+priv fn web_cond_has_stale_guard(
+    cond: str,
+    has_counter_inc: bool,
+    has_current_flag_flip: bool,
+) -> bool {
+    // Boolean stale/cancelled/disposed/mounted/active/ignore flag check after await (strict word boundaries).
+    if web_has_any_ident_word(cond, [
+        "cancelled", "canceled", "iscancelled", "iscanceled",
+        "isstale", "stale", "disposed", "isdisposed",
+        "unmounted", "isunmounted", "aborted", "isaborted",
+        "ignored", "isignored",
+    ]) {
+        return true
+    }
+    for flag_tok in ["ignore", "active", "isactive", "mounted", "ismounted", "alive"] {
+        if web_has_bool_flag_cond(cond, flag_tok) {
+            return true
+        }
+    }
+    if has_current_flag_flip
+        && (web_has_bool_flag_cond(cond, "current") || web_has_bool_flag_cond(cond, "iscurrent"))
+    {
+        return true
+    }
+    // Comparison guard (`!==`, `!=`, `===`, `==`, `<`, `>`) inside the condition (strict ASCII identifier word boundaries).
+    let has_cmp = has_any_marker(cond, ["!==", "!=", "===", "==", " < ", " > "])
+    if has_cmp && !web_line_is_status_or_null_check(cond) {
+        if has_counter_inc {
+            return true
+        }
+        if web_has_any_ident_word(cond, [
+            "seq", "reqseq", "requestseq", "latestseq", "currentseq", "seqref", "fetchseq", "loadseq",
+            "reqid", "requestid", "fetchid", "loadid", "callid", "runid", "latestid", "currentid", "activeid",
+            "gen", "generation", "reqgen", "latestgen", "currentgen",
+            "epoch", "reqepoch", "latestepoch", "currentepoch",
+            "nonce", "reqnonce", "latestnonce", "currentnonce",
+            "latest", "latestrequest", "latestfetch", "latesttoken",
+            "current", "currentrequest", "currentfetch", "currenttoken",
+            "active", "activerequest", "activefetch", "activetoken",
+            "version", "latestversion", "currentversion", "reqversion",
+            "rev", "revision", "latestrev", "currentrev", "latestrevision", "currentrevision",
+            "turn", "latestturn", "currentturn", "myturn",
+            "reqtoken", "fetchtoken", "requesttoken",
+        ])
+            || web_has_word_eq_cmp(cond, "token")
+            || has_any_marker(cond, [".value !=", ".value!=", ".value ==", ".value=="])
+            || web_has_ident_dot_prefix(cond, "props.")
+            || web_has_ident_dot_prefix(cond, "this.")
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// High-precision stale-request guard detector.
 /// Returns true iff the handler uses a real cancellation/fencing mechanism:
 /// - AbortController / AbortSignal / `.abort(` / `.aborted` / `{ signal }` / CancelToken
@@ -822,60 +1043,17 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
     for ln in lines {
         let stripped = web_strip_strings(ln.code)
         let low = to_ascii_lower(stripped)
-        if low.contains("await ") || low.contains(".then(") {
-            seen_async = true
-        }
+        let post_low = low.clone()
         if !seen_async {
-            continue
-        }
-        let is_cond = low.contains("if (") || low.contains("if(") || low.contains("&&") || low.contains("?")
-        if !is_cond {
-            continue
-        }
-        // Boolean stale/cancelled/disposed/mounted/active/ignore flag check after await (strict word boundaries).
-        if web_has_any_ident_word(low, [
-            "cancelled", "canceled", "iscancelled", "iscanceled",
-            "isstale", "stale", "disposed", "isdisposed",
-            "unmounted", "isunmounted", "aborted", "isaborted",
-            "ignored", "isignored",
-        ]) {
-            return true
-        }
-        for flag_tok in ["ignore", "active", "isactive", "mounted", "ismounted", "alive"] {
-            if web_has_bool_flag_cond(low, flag_tok) {
-                return true
+            let .Some(async_end) = web_find_first_async_end(low) else {
+                continue
             }
+            seen_async = true
+            post_low = low[async_end..low.len()].clone()
         }
-        if has_current_flag_flip
-            && (web_has_bool_flag_cond(low, "current") || web_has_bool_flag_cond(low, "iscurrent"))
-        {
-            return true
-        }
-        // Comparison guard (`!==`, `!=`, `===`, `==`, `<`, `>`) after await (strict ASCII identifier word boundaries).
-        let has_cmp = has_any_marker(low, ["!==", "!=", "===", "==", " < ", " > "])
-        if has_cmp && !web_line_is_status_or_null_check(low) {
-            if has_counter_inc {
-                return true
-            }
-            if web_has_any_ident_word(low, [
-                "seq", "reqseq", "requestseq", "latestseq", "currentseq", "seqref", "fetchseq", "loadseq",
-                "reqid", "requestid", "fetchid", "loadid", "callid", "runid", "latestid", "currentid", "activeid",
-                "gen", "generation", "reqgen", "latestgen", "currentgen",
-                "epoch", "reqepoch", "latestepoch", "currentepoch",
-                "nonce", "reqnonce", "latestnonce", "currentnonce",
-                "latest", "latestrequest", "latestfetch", "latesttoken",
-                "current", "currentrequest", "currentfetch", "currenttoken",
-                "active", "activerequest", "activefetch", "activetoken",
-                "version", "latestversion", "currentversion", "reqversion",
-                "rev", "revision", "latestrev", "currentrev", "latestrevision", "currentrevision",
-                "turn", "latestturn", "currentturn", "myturn",
-                "reqtoken", "fetchtoken", "requesttoken",
-            ])
-                || web_has_word_eq_cmp(low, "token")
-                || has_any_marker(low, [".value !=", ".value!=", ".value ==", ".value=="])
-                || web_has_ident_dot_prefix(low, "props.")
-                || web_has_ident_dot_prefix(low, "this.")
-            {
+        let conds = web_extract_cond_exprs(post_low)
+        for cond in conds {
+            if web_cond_has_stale_guard(cond, has_counter_inc, has_current_flag_flip) {
                 return true
             }
         }
