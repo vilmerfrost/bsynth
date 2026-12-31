@@ -307,6 +307,9 @@ priv fn cmd_nightwatch(args: Args) -> u8
 priv fn cmd_explain(args: Args) -> u8 needs { std.sys.Stdio } {
     let as_json = has_flag(args, "--json")
     let rule_raw = flag_value(args, "--rule", "").trim()
+    if has_flag(args, "--list") && !rule_raw.is_empty() {
+        return refuse("explain: use --list or a rule ID, not both. Run `bsynth explain --help`.")
+    }
     if has_flag(args, "--list") || rule_raw.is_empty() {
         if !has_flag(args, "--list") && rule_raw.is_empty() {
             return refuse("explain needs a rule ID (e.g. `bsynth explain SW_CACHE_LEAK`) or `--list`. Run `bsynth explain --help`.")

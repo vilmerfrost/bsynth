@@ -370,6 +370,9 @@ fn parse_args(args: Vec<str>) -> Result<Args, str> {
     if has_flag(out, "--include-dirty") && has_flag(out, "--committed-only") {
         return .Err("pr-check: use --include-dirty or --committed-only, not both")
     }
+    if sub == "explain" && has_flag(out, "--list") && has_flag(out, "--rule") {
+        return .Err("explain: use --list or a rule ID, not both. $hint")
+    }
     .Ok(out)
 }
 
@@ -423,6 +426,9 @@ test "unknown, repeated and incomplete flags are named" {
     assert refused(["scan", "--json", "--json"], "--json given more than once")
     assert refused(["scan", "--prove", "--prove"], "--prove given more than once")
     assert refused(["explain", "--list", "--list"], "--list given more than once")
+    assert refused(["explain", "--list", "UNKNOWN_RULE", "--json"], "use --list or a rule ID, not both")
+    assert refused(["explain", "SW_CACHE_LEAK", "--list"], "use --list or a rule ID, not both")
+    assert refused(["explain", "--list", "--rule", "SW_CACHE_LEAK"], "use --list or a rule ID, not both")
     assert refused(["scan", "--strict", "--strict"], "--strict given more than once")
     assert refused(["scan", "--quiet", "-q"], "-q given more than once")
     assert refused(["pr-check", "--json", "--json"], "--json given more than once")

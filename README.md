@@ -158,7 +158,7 @@ The self-scan reports no hazards. Eight intentional writes in the simulated cras
 
 ## Local telemetry
 
-`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.4.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

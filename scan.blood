@@ -2557,7 +2557,7 @@ priv fn fn_has_fsync_guard(body_lower: str) -> bool {
     ])
 }
 
-priv fn has_fencing_word_use(body_lower: str, word: str) -> bool {
+priv fn has_fencing_word_use_mode(body_lower: str, word: str, allow_kwarg: bool) -> bool {
     let n = body_lower.len()
     let w = word.len()
     if n < w { return false }
@@ -2588,9 +2588,9 @@ priv fn has_fencing_word_use(body_lower: str, word: str) -> bool {
                 if rb == 43u8 && (r2 == 61u8 || (r + 1u64 < n && body_lower[r..n].trim().starts_with("+ 1")) || r2 == 49u8) {
                     return true
                 }
-                // Keyword argument in a call: `store.write(k, v, version=ver)` or `check(token=tok)`
+                // Keyword argument in a write call: `store.write(k, v, version=ver)` or `store.write(k, v, token=tok)`
                 // Require `(` or `,` immediately before `word` (ignoring spaces), NEVER a standalone assignment `version = 1`.
-                if rb == 61u8 && r2 != 61u8 {
+                if allow_kwarg && rb == 61u8 && r2 != 61u8 {
                     let l = at
                     while l > 0u64 && (body_lower.byte(l - 1u64) == 32u8 || body_lower.byte(l - 1u64) == 9u8) {
                         l -= 1u64
@@ -2624,8 +2624,12 @@ priv fn has_fencing_word_use(body_lower: str, word: str) -> bool {
     false
 }
 
-priv fn fn_has_fencing_guard(body_lower: str) -> bool {
-    if has_any_marker(body_lower, [
+priv fn has_fencing_word_use(body_lower: str, word: str) -> bool {
+    has_fencing_word_use_mode(body_lower, word, true)
+}
+
+priv fn has_strong_fencing_marker(body_lower: str) -> bool {
+    has_any_marker(body_lower, [
         "next_fence",
         "fencing",
         "fence_token",
@@ -2661,33 +2665,182 @@ priv fn fn_has_fencing_guard(body_lower: str) -> bool {
         "state_version",
         "row_version",
         "token_version",
-    ]) {
+    ])
+}
+
+priv fn fn_has_fencing_guard(body_lower: str) -> bool {
+    if has_strong_fencing_marker(body_lower) {
         return true
     }
     has_fencing_word_use(body_lower, "version") || has_fencing_word_use(body_lower, "token")
 }
 
-priv fn py_call_window_lower(lines: Vec<SourceLine>, idx: u64) -> str {
-    let first = to_ascii_lower(strip_string_literals(lines[idx].code))
+priv fn is_unrelated_kwarg_only_call(line_low: str) -> bool {
+    let t = line_low.trim()
+    if t.starts_with("if ") || t.starts_with("if(")
+        || t.starts_with("elif ") || t.starts_with("elif(")
+        || t.starts_with("while ") || t.starts_with("while(")
+        || t.starts_with("assert ")
+        || t.starts_with("return ")
+    {
+        return false
+    }
+    if t.contains("==") || t.contains("!=") || t.contains("<") || t.contains(">")
+        || t.contains("+=") || t.contains("+ 1") || t.contains("+1")
+    {
+        return false
+    }
+    let .Some(lp) = find_substr(t, "(") else { return false }
+    let prefix = t[0..lp].trim()
+    // Top-level assignment (e.g. `next_fence = ...`) is not an unrelated call.
+    if prefix.contains("=") { return false }
+    if has_any_marker(prefix, [
+        "verify", "check", "valid", "assert", "fence", "cas", "compare_and_swap",
+        "lock", "lease", "open", "write", "save", "update", "persist", "commit",
+        "upsert", "atomic",
+    ]) {
+        return false
+    }
+    let args = t[(lp + 1u64)..t.len()]
+    args.contains("=")
+}
+
+priv fn line_has_before_write_fencing(line_low: str) -> bool {
+    if has_fencing_word_use_mode(line_low, "version", false)
+        || has_fencing_word_use_mode(line_low, "token", false)
+        || has_fencing_word_use_mode(line_low, "fence", false)
+        || has_fencing_word_use_mode(line_low, "epoch", false)
+    {
+        return true
+    }
+    if has_strong_fencing_marker(line_low) && !is_unrelated_kwarg_only_call(line_low) {
+        return true
+    }
+    false
+}
+
+priv fn py_call_window_with_end(lines: Vec<SourceLine>, idx: u64) -> (str, u64) {
+    let first_raw = strip_string_literals(lines[idx].code)
+    let first = to_ascii_lower(first_raw)
     let pdepth = count_parens_outside_strings(lines[idx].code)
-    if pdepth <= 0i64 { return first }
+    if pdepth <= 0i64 { return (first, idx) }
     let buf = first
-    let end = if idx + 6u64 < lines.len() { idx + 6u64 } else { lines.len() }
-    for j in (idx + 1u64)..end {
+    let end_idx = idx
+    let limit = if idx + 12u64 < lines.len() { idx + 12u64 } else { lines.len() }
+    for j in (idx + 1u64)..limit {
         buf.push(" ")
         buf.push(to_ascii_lower(strip_string_literals(lines[j].code)))
+        end_idx = j
         pdepth = pdepth + count_parens_outside_strings(lines[j].code)
         if pdepth <= 0i64 { break }
     }
-    buf
+    (buf, end_idx)
+}
+
+priv fn py_call_window_lower(lines: Vec<SourceLine>, idx: u64) -> str {
+    let (win, _) = py_call_window_with_end(lines, idx)
+    win
+}
+
+priv fn write_text_has_fencing_arg(call_low: str) -> bool {
+    // Only inspect up to the first top-level `;` so a trailing unrelated call like
+    // `store.write(k, v); metrics.record(version=api_version)` cannot hide an unfenced write.
+    let seg = call_low.clone()
+    let depth: i64 = 0i64
+    for i in 0..call_low.len() {
+        let b = call_low.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0i64 { depth -= 1i64 } }
+        else if b == 59u8 && depth == 0i64 {
+            seg = call_low[0..i].clone()
+            break
+        }
+    }
+    has_fencing_word_use_mode(seg, "version", true)
+        || has_fencing_word_use_mode(seg, "token", true)
+        || has_fencing_word_use_mode(seg, "epoch", true)
+        || has_fencing_word_use_mode(seg, "fence", true)
+        || has_strong_fencing_marker(seg)
+}
+
+priv fn write_call_has_fencing_arg(lines: Vec<SourceLine>, write_idx: u64) -> bool {
+    let win = py_call_window_lower(lines, write_idx)
+    write_text_has_fencing_arg(win)
+}
+
+priv fn write_is_fenced(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_idx: u64) -> bool {
+    if write_call_has_fencing_arg(blk.lines, write_idx) {
+        return true
+    }
+    let j = start_idx
+    while j < write_idx && j < lows.len() {
+        if line_has_before_write_fencing(lows[j]) {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn py_has_kwarg(win: str, kw: str, expected_val: Option<str>) -> bool {
+    let n = win.len()
+    let klen = kw.len()
+    if n < klen + 1u64 { return false }
+    let pos: u64 = 0u64
+    while pos + klen <= n {
+        let .Some(rel) = find_substr(win[pos..n], kw) else { break }
+        let at = pos + rel
+        let after = at + klen
+        let left_ok = at == 0u64 || !is_ident_byte(win.byte(at - 1u64))
+        let right_ok = after >= n || !is_ident_byte(win.byte(after))
+        if left_ok && right_ok {
+            // Require `(` or `,` before `kw` (skipping optional spaces/tabs) so this is a real call keyword arg.
+            let l = at
+            while l > 0u64 && (win.byte(l - 1u64) == 32u8 || win.byte(l - 1u64) == 9u8) {
+                l -= 1u64
+            }
+            let in_call_arg = l > 0u64 && (win.byte(l - 1u64) == 40u8 || win.byte(l - 1u64) == 44u8)
+            if in_call_arg {
+                let r = after
+                while r < n && (win.byte(r) == 32u8 || win.byte(r) == 9u8) { r += 1u64 }
+                if r < n && win.byte(r) == 61u8 && (r + 1u64 >= n || win.byte(r + 1u64) != 61u8) {
+                    let vpos = r + 1u64
+                    while vpos < n && (win.byte(vpos) == 32u8 || win.byte(vpos) == 9u8) { vpos += 1u64 }
+                    match expected_val {
+                        .Some(ev) => {
+                            let elen = ev.len()
+                            if vpos + elen <= n && bytes_match_at(win, vpos, ev) {
+                                let vend = vpos + elen
+                                if vend >= n || !is_ident_byte(win.byte(vend)) {
+                                    return true
+                                }
+                            }
+                        },
+                        .None => {
+                            if vpos < n && win.byte(vpos) != 41u8 && win.byte(vpos) != 44u8 {
+                                return true
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        pos = at + 1u64
+    }
+    false
 }
 
 priv fn is_py_ttl_lease_acquire(lines: Vec<SourceLine>, idx: u64) -> bool {
     let win = py_call_window_lower(lines, idx)
-    // 1. Redis / cache NX+TTL acquire: `redis.set(key, owner, nx=True, ex=30)` / `px=30000`
+    // 1. Redis / cache NX+TTL acquire: `redis.set(key, owner, nx=True, ex=30)` / `nx= True` / `px = 30000`
     if win.contains(".set(")
-        && has_any_marker(win, ["nx=true", "nx = true"])
-        && has_any_marker(win, ["ex=", "ex =", "px=", "px =", "exat=", "pxat=", "ttl=", "ttl =", "timeout=", "timeout ="])
+        && py_has_kwarg(win, "nx", .Some("true"))
+        && (py_has_kwarg(win, "ex", .None)
+            || py_has_kwarg(win, "px", .None)
+            || py_has_kwarg(win, "exat", .None)
+            || py_has_kwarg(win, "pxat", .None)
+            || py_has_kwarg(win, "ttl", .None)
+            || py_has_kwarg(win, "timeout", .None))
     {
         return true
     }
@@ -2695,16 +2848,23 @@ priv fn is_py_ttl_lease_acquire(lines: Vec<SourceLine>, idx: u64) -> bool {
     if has_any_marker(win, [
         "acquire_lease(", "take_lease(", "claim_lease(", "get_lease(",
         "grab_lease(", "lock_lease(", "renew_lease(",
-    ]) && (has_any_marker(win, [
-        "ttl=", "ttl =", "timeout=", "timeout =", "ex=", "ex =", "px=", "px =",
-        "expire=", "expire =", "duration=", "lease_ms=", "lease_s=",
-    ]) || has_ident_word(win, "ttl"))
+    ]) && (py_has_kwarg(win, "ttl", .None)
+        || py_has_kwarg(win, "timeout", .None)
+        || py_has_kwarg(win, "ex", .None)
+        || py_has_kwarg(win, "px", .None)
+        || py_has_kwarg(win, "expire", .None)
+        || py_has_kwarg(win, "duration", .None)
+        || py_has_kwarg(win, "lease_ms", .None)
+        || py_has_kwarg(win, "lease_s", .None)
+        || has_ident_word(win, "ttl"))
     {
         return true
     }
     // 3. Distributed lock constructor with TTL/timeout: `redis.lock(..., timeout=30)`
     if has_any_marker(win, ["redis.lock(", "r.lock(", "redis_client.lock(", "client.lock("])
-        && has_any_marker(win, ["timeout=", "timeout =", "ttl=", "ttl =", "expire=", "expire ="])
+        && (py_has_kwarg(win, "timeout", .None)
+            || py_has_kwarg(win, "ttl", .None)
+            || py_has_kwarg(win, "expire", .None))
     {
         return true
     }
@@ -2831,8 +2991,8 @@ priv fn is_py_lease_protected_mutation(code: str, low: str, raw: str) -> bool {
     {
         return false
     }
-    if has_any_marker(t, [
-        "nx=true", "nx = true", "acquire_lease(", "take_lease(", "claim_lease(",
+    if py_has_kwarg(t, "nx", .Some("true")) || has_any_marker(t, [
+        "acquire_lease(", "take_lease(", "claim_lease(",
         "logger.", "logging.", "print(", "log.",
         ".delete(", ".expire(", "release_lease(", "release_lock(", ".release(", ".unlock(",
     ]) {
@@ -2936,7 +3096,7 @@ priv fn is_lease_context(body_lower: str, fn_lower: str) -> bool {
 }
 
 priv fn is_unlink_or_remove_line(code: str) -> bool {
-    let lower = to_ascii_lower(code)
+    let lower = to_ascii_lower(strip_string_literals(code))
     has_any_marker(lower, [
         ".unlink(",
         "os.unlink(",
@@ -4015,6 +4175,86 @@ priv fn compute_line_lock_spans(blk: FnBlock, lang: SourceLang, lock_helpers: Ve
     spans
 }
 
+priv fn check_lease_without_fencing_line(
+    rel_file: str,
+    lang: SourceLang,
+    blk: FnBlock,
+    lows: Vec<str>,
+    idx: u64,
+    fn_lower: str,
+    body_lower: str,
+    has_lock: bool,
+    inline_py_lease_mutation: bool,
+    first_ttl_line: Option<u64>,
+    first_py_lease_end_idx: u64,
+    mut first_py_lease_line: Option<u64>,
+    mut lease_context: Option<bool>,
+    mut out: Vec<RawFinding>,
+) -> bool {
+    let ln = blk.lines[idx]
+    let code = ln.code
+    let low = lows[idx]
+    if inline_py_lease_mutation {
+        first_py_lease_line = .None
+        let lock_expr = extract_line_target_expr(code, lang)
+        out.push(RawFinding {
+            kind: .LeaseWithoutFencing,
+            file: rel_file.clone(),
+            line: ln.line_no,
+            function: blk.name.clone(),
+            detail: HazardKind.LeaseWithoutFencing.summary(),
+            snippet: redact_secret_snippet(ln.raw),
+            evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
+        })
+        return true
+    }
+    if first_ttl_line is .Some(tline) {
+        if ln.line_no >= tline
+            && (ln.line_no - tline) <= 45u64
+            && is_takeover_mutation(code, lang)
+            && lease_context_once(mut lease_context, blk.lines, fn_lower)
+            && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
+            && !write_is_fenced(blk, lows, 1u64, idx)
+        {
+            let lock_expr = extract_line_target_expr(code, lang)
+            out.push(RawFinding {
+                kind: .LeaseWithoutFencing,
+                file: rel_file.clone(),
+                line: ln.line_no,
+                function: blk.name.clone(),
+                detail: HazardKind.LeaseWithoutFencing.summary(),
+                snippet: redact_secret_snippet(ln.raw),
+                evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
+            })
+            return true
+        }
+    }
+    if lang == .Python {
+        if first_py_lease_line is .Some(lline) {
+            if ln.line_no > lline
+                && idx > first_py_lease_end_idx
+                && (ln.line_no - lline) <= 45u64
+                && is_py_lease_protected_mutation(code, low, ln.raw)
+                && !write_is_fenced(blk, lows, first_py_lease_end_idx + 1u64, idx)
+            {
+                first_py_lease_line = .None
+                let lock_expr = extract_line_target_expr(code, lang)
+                out.push(RawFinding {
+                    kind: .LeaseWithoutFencing,
+                    file: rel_file.clone(),
+                    line: ln.line_no,
+                    function: blk.name.clone(),
+                    detail: HazardKind.LeaseWithoutFencing.summary(),
+                    snippet: redact_secret_snippet(ln.raw),
+                    evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
+                })
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn analyze_fn_block(
     rel_file: str,
     lang: SourceLang,
@@ -4054,7 +4294,6 @@ priv fn analyze_fn_block(
     let uses_flock = if block_may_have_lock_race { block_uses_flock(blk.lines) } else { false }
     // Set by the first line that needs it: the answer is the same for the whole function.
     let lease_context: Option<bool> = .None
-    let has_fencing = fn_has_fencing_guard(body_lower)
     let has_toctou_guard = has_lock || fn_has_toctou_error_guard(body_lower)
     let is_atomic_helper = has_any_marker(fn_lower, [
         "atomic_write",
@@ -4114,6 +4353,7 @@ priv fn analyze_fn_block(
     let read_spans = Vec.new<u64>()
     let first_ttl_line: Option<u64> = .None
     let first_py_lease_line: Option<u64> = .None
+    let first_py_lease_end_idx: u64 = 0u64
     let toctou_checks = Vec.new<ToctouCheck>()
 
     for idx in 0..n {
@@ -4133,8 +4373,22 @@ priv fn analyze_fn_block(
         if !is_fn_hdr_line && is_ttl_or_stale_check(low) {
             first_ttl_line = .Some(ln.line_no)
         }
+        let inline_py_lease_mutation = false
         if lang == .Python && !is_fn_hdr_line && is_py_ttl_lease_acquire(blk.lines, idx) {
+            let (_, end_idx) = py_call_window_with_end(blk.lines, idx)
             first_py_lease_line = .Some(ln.line_no)
+            first_py_lease_end_idx = end_idx
+            // Handle single-line `if redis.set(key, owner, nx= True, ex=30): store.write(key, data)`
+            if lc_top_level_colon_pos(code) is .Some(cp) {
+                let tail = code[(cp + 1u64)..code.len()].trim()
+                let tail_low = to_ascii_lower(tail)
+                if !tail.is_empty()
+                    && is_py_lease_protected_mutation(tail, tail_low, tail)
+                    && !write_text_has_fencing_arg(tail_low)
+                {
+                    inline_py_lease_mutation = true
+                }
+            }
         }
 
         // Record check-then-act exists() checks (always record negated lock checks for T1741 too).
@@ -4167,50 +4421,24 @@ priv fn analyze_fn_block(
         }
 
         // 4. LEASE_WITHOUT_FENCING (evaluated before T1741 so stale-lease takeover stays CRITICAL without duplication)
-        let emitted_lease_here = false
-        if !has_fencing {
-            if first_ttl_line is .Some(tline) {
-                if ln.line_no >= tline
-                    && (ln.line_no - tline) <= 45u64
-                    && is_takeover_mutation(code, lang)
-                    && lease_context_once(mut lease_context, blk.lines, fn_lower)
-                    && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
-                {
-                    emitted_lease_here = true
-                    let lock_expr = extract_line_target_expr(code, lang)
-                    out.push(RawFinding {
-                        kind: .LeaseWithoutFencing,
-                        file: rel_file.clone(),
-                        line: ln.line_no,
-                        function: blk.name.clone(),
-                        detail: HazardKind.LeaseWithoutFencing.summary(),
-                        snippet: redact_secret_snippet(ln.raw),
-                        evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
-                    })
-                }
-            }
-            if !emitted_lease_here && lang == .Python {
-                if first_py_lease_line is .Some(lline) {
-                    if ln.line_no > lline
-                        && (ln.line_no - lline) <= 45u64
-                        && is_py_lease_protected_mutation(code, low, ln.raw)
-                    {
-                        emitted_lease_here = true
-                        first_py_lease_line = .None
-                        let lock_expr = extract_line_target_expr(code, lang)
-                        out.push(RawFinding {
-                            kind: .LeaseWithoutFencing,
-                            file: rel_file.clone(),
-                            line: ln.line_no,
-                            function: blk.name.clone(),
-                            detail: HazardKind.LeaseWithoutFencing.summary(),
-                            snippet: redact_secret_snippet(ln.raw),
-                            evidence_lock: if lock_expr.is_empty() { "" } else { redact_secret_snippet(lock_expr) },
-                        })
-                    }
-                }
-            }
-        }
+        // Check fencing order per write line: a fencing check ONLY protects `idx` if strictly BEFORE `idx`,
+        // and a fencing kwarg (`version=`, `fencing_token=`, `epoch=`, `token=`) ONLY protects if passed directly in that write call!
+        let emitted_lease_here = check_lease_without_fencing_line(
+            rel_file,
+            lang,
+            blk,
+            lows,
+            idx,
+            fn_lower,
+            body_lower,
+            has_lock,
+            inline_py_lease_mutation,
+            first_ttl_line,
+            first_py_lease_end_idx,
+            mut first_py_lease_line,
+            mut lease_context,
+            mut out,
+        )
 
         // 4b. T1741 LOCK_FILE_RACE (macOS/POSIX exclusive-create TOCTOU & flock-unlink races)
         let emitted_lock_race_here = false

@@ -2443,6 +2443,120 @@ priv fn t34_8_astra_qa_audit_8_repros() -> Result<str, str>
     }
 }
 
+priv fn t34_9_stress5_fencing_lifecycle_alias_redis_cli() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-stress5-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. CRITICAL #1: Post-write fencing check & unrelated kwarg calls must NOT suppress LEASE_WITHOUT_FENCING
+        let bad_post_fence = "def job(lock, key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token:\n        return\n    store.write(key, data)\n    if token != read_epoch(key):\n        raise LeaseExpired()\n"
+        let bad_post_metrics_ver = "def job(lock, key, data, api_version):\n    token = acquire_lease(key, ttl=30)\n    if not token:\n        return\n    store.write(key, data)\n    metrics.record(version=api_version)\n"
+        let bad_pre_unrelated_kwargs = "def job(lock, key, data, api_version, auth, ep):\n    token = acquire_lease(key, ttl=30)\n    if not token:\n        return\n    metrics.record(version=api_version)\n    audit(token=auth)\n    metrics.record(epoch=ep)\n    store.write(key, data)\n"
+        let clean_pre_fence = "def job(lock, key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token:\n        return\n    if token != read_epoch(key):\n        raise LeaseExpired()\n    store.write(key, data)\n"
+        let clean_multiline_write_kwarg = "def job(key, data):\n    lease = acquire_lease(key, ttl=30)\n    store.write(\n        key,\n        data,\n        version=lease.version,\n    )\n"
+
+        // 2. HIGH #2: Python lock.acquire() early return / pre-try call / conditional release inside finally
+        let bad_py_early_ret = "def job(lock, key, data):\n    lock.acquire()\n    if not data:\n        return\n    try:\n        work()\n    finally:\n        lock.release()\n"
+        let bad_py_pre_try_call = "def job(lock, key, data):\n    lock.acquire()\n    validate(data)\n    try:\n        work()\n    finally:\n        lock.release()\n"
+        let bad_py_cond_finally = "def job(lock, key, data):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        if data:\n            lock.release()\n"
+        let bad_py_elif_miss = "def job(lock, a, b):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        if a:\n            lock.release()\n        elif b:\n            log_skip()\n        else:\n            lock.release()\n"
+        let clean_py_finally_if_else = "def job(lock, fast):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        if fast:\n            lock.release()\n        else:\n            log_slow()\n            lock.release()\n"
+        let clean_py_acq_guard = "def job_inline(lock):\n    if not lock.acquire(blocking=False):\n        return\n    try:\n        work()\n    finally:\n        lock.release()\n\ndef job_var(lock):\n    acquired = lock.acquire(blocking=False)\n    if not acquired:\n        return\n    try:\n        work()\n    finally:\n        lock.release()\n"
+
+        // 3. HIGH #3: Python lock alias canonicalization in both directions (0 FP) + mismatched alias (TP)
+        let clean_alias_fwd = "def job(lock):\n    guard = lock\n    guard.acquire()\n    try:\n        work()\n    finally:\n        lock.release()\n"
+        let clean_alias_rev = "def job(lock):\n    guard = lock\n    lock.acquire()\n    try:\n        work()\n    finally:\n        guard.release()\n"
+        let clean_alias_chain = "def job(lock):\n    g1 = lock; g2 = g1\n    g2.acquire()\n    try:\n        work()\n    finally:\n        lock.release()\n"
+        let bad_alias_mismatch = "def job(lock_a, lock_b):\n    guard = lock_a\n    guard.acquire()\n    try:\n        work()\n    finally:\n        lock_b.release()\n"
+
+        // 4. CRITICAL #4: Whitespace around `=` in `redis.set(..., nx= True, ex= 30)` (multi-line & inline)
+        let bad_redis_ws_1 = "def job(redis, key, owner, data):\n    if redis.set(key, owner, nx= True, ex=30):\n        store.write(key, data)\n"
+        let bad_redis_ws_2 = "def job(redis, key, owner, data):\n    if redis.set(key, owner, nx =True, ex = 30):\n        store.write(key, data)\n"
+        let bad_redis_ws_3 = "def job(redis, key, owner, data):\n    if redis.set(key, owner, nx = True, px = 30000):\n        store.write(key, data)\n"
+        let bad_redis_ws_inline = "def job(redis, key, owner, data):\n    if redis.set(key, owner, nx= True, ex=30): store.write(key, data)\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_post_fence.py", bad_post_fence),
+            ("bad_post_metrics_ver.py", bad_post_metrics_ver),
+            ("bad_pre_unrelated_kwargs.py", bad_pre_unrelated_kwargs),
+            ("clean_pre_fence.py", clean_pre_fence),
+            ("clean_multiline_write_kwarg.py", clean_multiline_write_kwarg),
+            ("bad_py_early_ret.py", bad_py_early_ret),
+            ("bad_py_pre_try_call.py", bad_py_pre_try_call),
+            ("bad_py_cond_finally.py", bad_py_cond_finally),
+            ("bad_py_elif_miss.py", bad_py_elif_miss),
+            ("clean_py_finally_if_else.py", clean_py_finally_if_else),
+            ("clean_py_acq_guard.py", clean_py_acq_guard),
+            ("clean_alias_fwd.py", clean_alias_fwd),
+            ("clean_alias_rev.py", clean_alias_rev),
+            ("clean_alias_chain.py", clean_alias_chain),
+            ("bad_alias_mismatch.py", bad_alias_mismatch),
+            ("bad_redis_ws_1.py", bad_redis_ws_1),
+            ("bad_redis_ws_2.py", bad_redis_ws_2),
+            ("bad_redis_ws_3.py", bad_redis_ws_3),
+            ("bad_redis_ws_inline.py", bad_redis_ws_inline),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_post_fence = false
+        let saw_post_metrics = false
+        let saw_pre_kwargs = false
+        let saw_early_ret = false
+        let saw_pre_try_call = false
+        let saw_cond_fin = false
+        let saw_elif_miss = false
+        let saw_alias_mis = false
+        let saw_ws_1 = false
+        let saw_ws_2 = false
+        let saw_ws_3 = false
+        let saw_ws_inline = false
+
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-9 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_post_fence.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_post_fence = true }
+            if f.file == "bad_post_metrics_ver.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_post_metrics = true }
+            if f.file == "bad_pre_unrelated_kwargs.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_pre_kwargs = true }
+            if f.file == "bad_py_early_ret.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_early_ret = true }
+            if f.file == "bad_py_pre_try_call.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_pre_try_call = true }
+            if f.file == "bad_py_cond_finally.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_cond_fin = true }
+            if f.file == "bad_py_elif_miss.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_elif_miss = true }
+            if f.file == "bad_alias_mismatch.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_alias_mis = true }
+            if f.file == "bad_redis_ws_1.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_ws_1 = true }
+            if f.file == "bad_redis_ws_2.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_ws_2 = true }
+            if f.file == "bad_redis_ws_3.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_ws_3 = true }
+            if f.file == "bad_redis_ws_inline.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_ws_inline = true }
+        }
+        if !(saw_post_fence && saw_post_metrics && saw_pre_kwargs
+            && saw_early_ret && saw_pre_try_call && saw_cond_fin && saw_elif_miss && saw_alias_mis
+            && saw_ws_1 && saw_ws_2 && saw_ws_3 && saw_ws_inline)
+        {
+            return .Err("T34-9 missed Stress #5 repros (post_fence=${saw_post_fence}, post_metrics=${saw_post_metrics}, pre_kwargs=${saw_pre_kwargs}, early_ret=${saw_early_ret}, pre_try_call=${saw_pre_try_call}, cond_fin=${saw_cond_fin}, elif_miss=${saw_elif_miss}, alias_mis=${saw_alias_mis}, ws1=${saw_ws_1}, ws2=${saw_ws_2}, ws3=${saw_ws_3}, ws_inline=${saw_ws_inline}):\n${format_scan_text(rep)}")
+        }
+
+        // 5. Q5 CLI: `explain --list UNKNOWN_RULE --json` must reject conflicting `--list` + rule ID with exit 2
+        if parse_args(["explain", "--list", "UNKNOWN_RULE", "--json"]) is .Ok(_) {
+            return .Err("T34-9 FAIL: explain --list UNKNOWN_RULE --json must be rejected")
+        }
+        if parse_args(["explain", "SW_CACHE_LEAK", "--list"]) is .Ok(_) {
+            return .Err("T34-9 FAIL: explain SW_CACHE_LEAK --list must be rejected")
+        }
+
+        .Ok("All Stress #5 Q2/Q5 repros (post-write fencing, unrelated kwargs, Python pre-try/conditional-finally lock leaks, bidirectional lock aliases, redis.set kwarg whitespace, explain --list conflict) verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
 {
@@ -2454,7 +2568,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_6_blood_resource_leak_unreleased() is .Err(e) { return .Err(e) }
     if t34_7_stress4_lexical_masking_and_recall() is .Err(e) { return .Err(e) }
     if t34_8_astra_qa_audit_8_repros() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2, #3, #4 & QA Audit 8-bug fixes verified with 0 FPs")
+    if t34_9_stress5_fencing_lifecycle_alias_redis_cli() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3, #4, #5 & QA Audit regressions verified with 0 FPs")
+}
+
+test "torture_34_9_stress5_fencing_lifecycle_alias_redis_cli" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_9_stress5_fencing_lifecycle_alias_redis_cli()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_8_astra_qa_audit_8_repros" {
