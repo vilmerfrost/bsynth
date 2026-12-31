@@ -414,10 +414,30 @@ priv fn extract_temp_root_hint(code: str, body_lower: str) -> str {
     ""
 }
 
-priv struct LockRaceCtx {
-    code: str,
-    fn_lower: str,
-    body_lower: str,
+priv fn block_uses_flock(lines: Vec<SourceLine>) -> bool {
+    for ln in lines {
+        let low = to_ascii_lower(strip_string_literals(ln.code))
+        if has_any_marker(low, [
+            "fcntl.flock",
+            "fcntl.lockf",
+            ".flock(",
+            " flock(",
+            "\tflock(",
+            "syscall.flock(",
+            "unix.flock(",
+            "lock_exclusive(",
+            "try_lock_exclusive(",
+            "fs.lock(",
+            "fs.with_lock(",
+            "fs.lock_path(",
+            "lock_ex",
+            "msvcrt.locking",
+            "portalocker.",
+        ]) {
+            return true
+        }
+    }
+    false
 }
 
 /// Detects T1741 macOS/POSIX lock-file TOCTOU & exclusive-create / flock-unlink races on one line.
@@ -427,21 +447,22 @@ priv fn detect_lock_file_race_line(
     lang: SourceLang,
     blk: FnBlock,
     idx: u64,
-    ctx: LockRaceCtx,
+    code: str,
+    fn_lower: str,
+    body_lower: str,
+    uses_flock: bool,
     has_lock: bool,
     toctou_checks: Vec<ToctouCheck>,
     emitted_lease_here: bool,
 ) -> Option<RawFinding> {
     if emitted_lease_here { return .None }
-    let code = ctx.code
-    let fn_lower = ctx.fn_lower
-    let body_lower = ctx.body_lower
     let ln = blk.lines[idx]
     let stripped = strip_string_literals(code)
     let stripped_low = to_ascii_lower(stripped)
     let target_expr = extract_line_target_expr(code, lang)
     let target_low = to_ascii_lower(target_expr)
     let line_is_lock = is_lock_target_expr(target_low) || is_lock_target_expr(stripped_low)
+    if !line_is_lock && toctou_checks.is_empty() { return .None }
 
     // Case A: Check-then-create lock file (`if not exists(lock): open(lock, 'w')` / `.write_text` / `.touch` / `O_CREAT` without `O_EXCL`).
     if !toctou_checks.is_empty() && is_non_exclusive_lock_open(code, lang) {
@@ -474,25 +495,6 @@ priv fn detect_lock_file_race_line(
             }
         }
     }
-
-    let body_code_low = to_ascii_lower(stripped_body(blk.lines))
-    let uses_flock = has_any_marker(body_code_low, [
-        "fcntl.flock",
-        "fcntl.lockf",
-        ".flock(",
-        " flock(",
-        "\tflock(",
-        "syscall.flock(",
-        "unix.flock(",
-        "lock_exclusive(",
-        "try_lock_exclusive(",
-        "fs.lock(",
-        "fs.with_lock(",
-        "fs.lock_path(",
-        "lock_ex",
-        "msvcrt.locking",
-        "portalocker.",
-    ])
 
     // Case B: Direct `os.open(lock, O_CREAT | ...)` or `os.OpenFile(lock, O_CREATE | ...)` without `O_EXCL` and without `flock`.
     // Check `uses_flock` rather than `has_lock` so a function named `def acquire_lock(lock):` is never misread as locked!

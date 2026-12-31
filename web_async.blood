@@ -305,7 +305,7 @@ priv fn web_has_react_setter_write(stripped: str) -> bool {
                         return true
                     }
                     // Point-free promise callback `.then(setData)`
-                    if at >= 6u64 && stripped[(at - 6u64)..at] == ".then(" && k < slen && (stripped.byte(k) == 41u8 || stripped.byte(k) == 44u8) {
+                    if at >= 6u64 && bytes_match_at(stripped, at - 6u64, ".then(") && k < slen && (stripped.byte(k) == 41u8 || stripped.byte(k) == 44u8) {
                         return true
                     }
                 }

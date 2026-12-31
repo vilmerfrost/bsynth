@@ -328,8 +328,9 @@ priv fn sota_collect_py_call_args(slines: Vec<SourceLine>, start_idx: u64, open_
 }
 
 priv fn sota_count_top_level_args(args_paren: str) -> u64 {
-    if args_paren.len() < 2u64 { return 0u64 }
-    let inner = args_paren[1..(args_paren.len() - 1u64)].trim()
+    if args_paren.len() < 2u64 || args_paren.byte(0u64) != 40u8 { return 0u64 }
+    let end_idx = if args_paren.byte(args_paren.len() - 1u64) == 41u8 { args_paren.len() - 1u64 } else { args_paren.len() }
+    let inner = args_paren[1..end_idx].trim()
     if inner.is_empty() { return 0u64 }
     let count: u64 = 1u64
     let depth: i64 = 0i64
@@ -401,12 +402,25 @@ priv fn analyze_py_http_no_timeout(
 priv fn sota_is_all_caps_const(expr: str) -> bool {
     let t = expr.trim()
     if t.is_empty() { return false }
+    // Allow module/object-qualified ALL_CAPS constants such as `mm.LEDGER` or `cfg.TABLE_NAME`.
+    let parts = t.split(".")
+    let leaf = parts[parts.len() - 1u64]
+    if leaf.is_empty() { return false }
+    if parts.len() > 1u64 {
+        for pi in 0..(parts.len() - 1u64) {
+            let seg = parts[pi]
+            if seg.is_empty() { return false }
+            for k in 0..seg.len() {
+                if !is_ident_byte(seg.byte(k)) { return false }
+            }
+        }
+    }
     let has_alpha = false
-    for i in 0..t.len() {
-        let b = t.byte(i)
+    for i in 0..leaf.len() {
+        let b = leaf.byte(i)
         if b >= 97u8 && b <= 122u8 { return false }
         if b >= 65u8 && b <= 90u8 { has_alpha = true }
-        else if !(b >= 48u8 && b <= 57u8) && b != 95u8 && b != 46u8 { return false }
+        else if !(b >= 48u8 && b <= 57u8) && b != 95u8 { return false }
     }
     has_alpha
 }
@@ -473,14 +487,15 @@ priv fn sota_has_unsafe_fstring_sql(buf: str, fn_ctx_low: str) -> Option<str> {
         }
     }
 
-    // 2. `.format(...)` on SQL string inside execute(...)
-    if buf.contains(".format(") {
+    let stripped_buf = strip_string_literals(buf)
+    // 2. `.format(...)` on SQL string inside execute(...) (outside string literals)
+    if stripped_buf.contains(".format(") {
         return .Some(".format(...)")
     }
 
-    // 3. String `%` interpolation directly on the SQL string (NOT `, (param,)` parameterized execute!)
-    if find_substr(buf, "\" % ") is .Some(_) || find_substr(buf, "' % ") is .Some(_)
-        || find_substr(buf, "\"%") is .Some(_) || find_substr(buf, "'%") is .Some(_)
+    // 3. String `%` interpolation directly on the SQL string (outside string literals so SQL `LIKE '%foo%'` never FPs!)
+    if find_substr(stripped_buf, "\" % ") is .Some(_) || find_substr(stripped_buf, "' % ") is .Some(_)
+        || find_substr(stripped_buf, "\"%") is .Some(_) || find_substr(stripped_buf, "'%") is .Some(_)
     {
         return .Some("% interpolation")
     }
@@ -546,7 +561,8 @@ priv fn analyze_py_unguarded_bg_task(
     if !raw_text.contains("create_task(") && !raw_text.contains(".submit(") { return }
     let slines = f58_clean_lines(raw_text, .Python)
     let fn_name = "<module>"
-    for ln in slines {
+    for idx in 0..slines.len() {
+        let ln = slines[idx]
         if detect_fn_header(ln.code, .Python) is .Some(nm) {
             fn_name = nm
         }
@@ -556,6 +572,14 @@ priv fn analyze_py_unguarded_bg_task(
         let is_bare_submit = (stripped.starts_with("executor.submit(") || stripped.starts_with("pool.submit(") || stripped.starts_with("self.executor.submit("))
         if !is_bare_create_task && !is_bare_submit { continue }
         if stripped.contains(".add_done_callback(") { continue }
+        // Skip argument lines inside an enclosing multiline call/collection/return (e.g. `wrap_future(\n executor.submit(...), loop=self)`).
+        if stripped.ends_with(",") || count_parens_outside_strings(ln.code) < 0i64 { continue }
+        if idx > 0u64 {
+            let prev = strip_string_literals(slines[idx - 1u64].code).trim()
+            if prev.ends_with("(") || prev.ends_with(",") || prev.ends_with("[") || prev.ends_with("{") || prev.ends_with("=") || prev.ends_with("\\") {
+                continue
+            }
+        }
         let target = if is_bare_create_task { "asyncio.create_task" } else { "executor.submit" }
         out.push(RawFinding {
             kind: .PyUnguardedBgTask,
@@ -595,7 +619,7 @@ priv fn sota_find_top_level_sql_word(s: str, word: str) -> Option<u64> {
             i += 1u64
             continue
         }
-        if depth == 0i64 && i + wlen <= slen && s[i..(i + wlen)] == word {
+        if depth == 0i64 && bytes_match_at(s, i, word) {
             let left_ok = i == 0u64 || !is_ident_byte(s.byte(i - 1u64))
             let right_ok = i + wlen >= slen || !is_ident_byte(s.byte(i + wlen))
             if left_ok && right_ok {

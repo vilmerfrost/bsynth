@@ -1089,3 +1089,167 @@ test "qa_regression_7_runnable_explore_deeper" {
         assert r is .Ok(_)
     }
 }
+
+// ============================================================================
+// Torture 32: Real-Repo UTF-8 Boundary, Vue Cleanup & Interpolated SQL Guard
+// ============================================================================
+
+priv fn t32_1_multibyte_utf8_no_panic() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t32-utf8-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let utf8_blood = "namespace sample\n// café — résumé → 日本語 🔒\npub fn alpha(lock_a: Lock, lock_b: Lock) {\n    let note = \"α → β — café\"\n    lock_a.lock()\n    lock_b.lock()\n    let _ = note\n}\npub fn beta(lock_a: Lock, lock_b: Lock) {\n    let note = \"β → α — résumé\"\n    lock_b.lock()\n    lock_a.lock()\n    let _ = note\n}\n"
+        let utf8_ts = "export async function syncData(lockA: any, lockB: any) {\n  // café — résumé → 日本語\n  const label = 'α → β';\n  const relA = await lockA.acquire();\n  const relB = await lockB.acquire();\n  try {\n    await fetch('/api/é').then(() => label);\n  } finally {\n    relA();\n  }\n}\n"
+        let utf8_sql = "-- café — résumé → 日本語\nDELETE FROM jobs_é;\nUPDATE jobs SET status = 'done' WHERE id = 1 AND (😀abc = 1);\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("utf8_locks.blood", utf8_blood),
+            ("utf8_ts.ts", utf8_ts),
+            ("utf8_sql.sql", utf8_sql),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+        let lock_inv = false
+        let ts_leak = false
+        let sql_del = false
+        let sql_upd = false
+        for f in rep.findings {
+            if f.file == "utf8_locks.blood" && f.hazard == "LOCK_ORDER_INVERSION" { lock_inv = true }
+            if f.file == "utf8_ts.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.evidence.target_path == "lockB" { ts_leak = true }
+            if f.file == "utf8_sql.sql" && f.hazard == "SQL_MISSING_WHERE" { sql_del = true }
+            if f.file == "utf8_sql.sql" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { sql_upd = true }
+        }
+        if !lock_inv || !ts_leak || !sql_del || !sql_upd {
+            return .Err("T32-1 FAIL: UTF-8 multi-byte scan missed hazards (lock_inv=${lock_inv}, ts_leak=${ts_leak}, sql_del=${sql_del}, sql_upd=${sql_upd}):\n${format_scan_text(rep)}")
+        }
+        .Ok("Multi-byte UTF-8 files scanned across Blood/TS/SQL with 0 utf8_boundary traps and all hazards caught")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t32_2_vue_real_cleanup_patterns() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t32-vue-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_watch_oncleanup = "<script setup lang=\"ts\">\nimport { ref, watch } from 'vue';\nconst open = ref(false);\nwatch(open, (shown, _prev, onCleanup) => {\n  if (!shown) return;\n  const timer = setInterval(() => {}, 1000);\n  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => {});\n  window.addEventListener('resize', () => {});\n  onCleanup(() => {\n    clearInterval(timer);\n    observer?.disconnect();\n    window.removeEventListener('resize', () => {});\n  });\n});\n</script>\n"
+        let clean_inline_before_unmount = "<script setup lang=\"ts\">\nimport { onBeforeUnmount, onMounted, ref } from 'vue';\nconst singleLine = ref(false);\nlet timer: ReturnType<typeof setInterval> | undefined;\nlet resize: ResizeObserver | undefined;\nlet mutation: MutationObserver | undefined;\nfunction redraw() {}\nonMounted(() => {\n  if (typeof ResizeObserver !== 'undefined') resize = new ResizeObserver(redraw);\n  if (typeof MutationObserver !== 'undefined') mutation = new MutationObserver(redraw);\n  if (!singleLine.value) timer = setInterval(() => {}, 30_000);\n  window.addEventListener('click', redraw, { once: true });\n});\nonBeforeUnmount(() => {\n  clearInterval(timer);\n  resize?.disconnect();\n  mutation?.disconnect();\n});\n</script>\n"
+        let clean_scope_helper_abort = "<script setup lang=\"ts\">\nimport { onMounted, onScopeDispose } from 'vue';\nlet timer: any;\nconst ac = new AbortController();\nfunction stopAll() {\n  clearInterval(timer);\n  window.removeEventListener('scroll', onScroll);\n  ac.abort();\n}\nfunction onScroll() {}\nonMounted(() => {\n  timer = setInterval(() => {}, 1000);\n  window.addEventListener('scroll', onScroll);\n  window.addEventListener('keydown', onScroll, { signal: ac.signal });\n});\nonScopeDispose(stopAll);\n</script>\n"
+        let clean_watcher_cleanup = "<script setup lang=\"ts\">\nimport { onWatcherCleanup, ref, watchEffect } from 'vue';\nconst active = ref(true);\nwatchEffect(() => {\n  if (!active.value) return;\n  const tick = setInterval(() => {}, 500);\n  onWatcherCleanup(() => clearInterval(tick));\n});\n</script>\n"
+        let bad_vue_leaks = "<script setup lang=\"ts\">\nimport { onMounted, watch } from 'vue';\nwatch(() => true, (_v, _p, onCleanup) => {\n  const okTimer = setInterval(() => {}, 1000);\n  onCleanup(() => clearInterval(okTimer));\n});\nonMounted(() => {\n  window.addEventListener('scroll', () => {});\n  const leakedTimer = setInterval(() => {}, 2000);\n  const leakedObs = new ResizeObserver(() => {});\n  void leakedTimer;\n  void leakedObs;\n});\n</script>\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_watch.vue", clean_watch_oncleanup),
+            ("clean_inline.vue", clean_inline_before_unmount),
+            ("clean_scope.vue", clean_scope_helper_abort),
+            ("clean_watcher_cleanup.vue", clean_watcher_cleanup),
+            ("bad_vue_leaks.vue", bad_vue_leaks),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+        let scroll_hit = false
+        let timer_hit = false
+        let obs_hit = false
+        let ok_timer_fp = false
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T32-2 FP on ${f.file}:${f.line}: ${f.hazard} target=${f.evidence.target_path} -> ${f.detail}")
+            }
+            if f.file == "bad_vue_leaks.vue" && f.hazard == "VUE_UNBOUND_LISTENER" {
+                if f.evidence.target_path == "addEventListener('scroll')" { scroll_hit = true }
+                if f.evidence.target_path == "leakedTimer" { timer_hit = true }
+                if f.evidence.target_path == "leakedObs" { obs_hit = true }
+                if f.evidence.target_path == "okTimer" { ok_timer_fp = true }
+            }
+        }
+        if !scroll_hit || !timer_hit || !obs_hit || ok_timer_fp {
+            return .Err("T32-2 FAIL: Vue leak detection wrong (scroll=${scroll_hit}, timer=${timer_hit}, obs=${obs_hit}, ok_timer_fp=${ok_timer_fp}):\n${format_scan_text(rep)}")
+        }
+        .Ok("All Vue cleanup patterns (onCleanup, onWatcherCleanup, onBeforeUnmount, onScopeDispose, helper, inline if/onMounted, once, AbortController) verified with 0 FPs and genuine leaks caught")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t32_3_interpolated_sql_status_guard_and_precision() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t32-sql-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_py = "_SEND_OR_CHECK = \"\"\"(status = 'pending' OR\n    (status IN ('failed', 'cancelled', 'not_needed') AND unresolved_send_at IS NOT NULL))\n    AND next_try_at <= %s\"\"\"\n\ndef claim_case_set(connection, approval_id, now, retry_seconds):\n    return connection.execute(\n        f\"\"\"UPDATE image_generator_approvals\n           SET tries = tries + CASE WHEN status = 'pending' THEN 1 ELSE 0 END,\n               next_try_at = %s + make_interval(secs => %s)\n           WHERE id = %s AND {_SEND_OR_CHECK}\n           RETURNING sku, run_id, status\"\"\",\n        (now, retry_seconds, approval_id, now)).fetchone()\n\ndef claim_status_set(connection, approval_id, now):\n    return connection.execute(\n        f\"\"\"UPDATE image_generator_approvals\n           SET status = 'running'\n           WHERE id = %s AND {_SEND_OR_CHECK}\n           RETURNING status\"\"\",\n        (approval_id, now)).fetchone()\n\ndef like_wildcard_safe(connection, mm, entry):\n    connection.execute(\"SELECT id FROM logs WHERE msg LIKE '%error%'\", ())\n    connection.execute(f\"INSERT INTO {mm.LEDGER} (filename) VALUES (%s)\", (entry,))\n\ndef wrap_bg_safe(futures, executor, fn):\n    return futures.wrap_future(\n        executor.submit(fn), loop=None)\n\ndef telnet_open_safe(request, tn):\n    host = request.args.get('host')\n    tn.open(host, 23)\n"
+        let bad_py = "_BAD_ESTATE = \"estate = 'NY'\"\n_BAD_SUBQ = \"id IN (SELECT id FROM other WHERE status = 'pending')\"\n\ndef bad_interp_estate(connection, jid):\n    connection.execute(\n        f\"\"\"UPDATE jobs\n           SET status = 'done'\n           WHERE id = %s AND {_BAD_ESTATE}\"\"\",\n        (jid,))\n\ndef bad_interp_subq(connection, jid):\n    connection.execute(\n        f\"\"\"UPDATE jobs\n           SET status = 'done'\n           WHERE id = %s AND {_BAD_SUBQ}\"\"\",\n        (jid,))\n\ndef bad_unguarded(connection, jid):\n    connection.execute(\n        \"UPDATE jobs SET status = 'done' WHERE id = %s\",\n        (jid,))\n"
+        let clean_ts = "export async function readErr(response: Response) {\n  const body: unknown = await response.json().catch(() => null);\n  return body;\n}\n"
+        let clean_blood = "namespace probe\npub fn discover_bpython_bin(args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {\n    let binary = std.sys.Fs.resolve(if args.is_empty() { \"./bpython\" } else { args[0] })?\n    binary\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_sql.py", clean_py),
+            ("bad_sql.py", bad_py),
+            ("clean_err.ts", clean_ts),
+            ("clean_bpython.blood", clean_blood),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+        let bad_hits: u64 = 0u64
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T32-3 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_sql.py" && f.hazard == "NON_TERMINAL_SQL_UPDATE" {
+                bad_hits += 1u64
+            }
+        }
+        if bad_hits != 3u64 {
+            return .Err("T32-3 FAIL: expected 3 NON_TERMINAL_SQL_UPDATE catches (interp estate, interp subquery, unguarded), got ${bad_hits}:\n${format_scan_text(rep)}")
+        }
+        .Ok("Interpolated SQL status guard + CASE WHEN SET + LIKE '%...%' + mm.LEDGER + response.json().catch + bpython resolve verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn torture_32_real_repo_stress_regressions() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    if t32_1_multibyte_utf8_no_panic() is .Err(e) { return .Err(e) }
+    if t32_2_vue_real_cleanup_patterns() is .Err(e) { return .Err(e) }
+    if t32_3_interpolated_sql_status_guard_and_precision() is .Err(e) { return .Err(e) }
+    .Ok("All Torture #32 real-repo stress regressions (UTF-8 boundary safety, Vue real cleanup patterns, interpolated SQL status guards & Blood/Python/TS precision) verified with 0 FPs")
+}
+
+test "torture_32_1_multibyte_utf8_no_panic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t32_1_multibyte_utf8_no_panic()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_32_2_vue_real_cleanup_patterns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t32_2_vue_real_cleanup_patterns()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_32_3_interpolated_sql_status_guard_and_precision" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t32_3_interpolated_sql_status_guard_and_precision()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}

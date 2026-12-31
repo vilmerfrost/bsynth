@@ -294,7 +294,7 @@ priv fn nearer_pr_base(root: str, branch: str, head_oid: str, default_ref: Optio
             if fields.len() != 2 { continue }
             let full = fields[0]
             let oid = fields[1]
-            let start: u64 = if full.starts_with("refs/remotes/") { 13 } else { 11 }
+            let start: u64 = if full.starts_with("refs/remotes/") { 13u64 } else if full.starts_with("refs/heads/") { 11u64 } else { 0u64 }
             let name = full[start..full.len()].clone()
             if name == "origin/HEAD" || name == "origin/$branch" || name == branch ||
                 name == fallback { continue }
@@ -517,7 +517,7 @@ priv fn collect_pr_changed_files(
     let skip_source = false
     for entry in status.stdout.split("\0") {
         if skip_source { skip_source = false; continue }
-        if entry.len() < 4 { continue }
+        if entry.len() < 4 || entry.byte(2u64) != 32u8 || !entry.is_char_boundary(2u64) { continue }
         let xy = entry[0..2]
         skip_source = xy.contains("R") || xy.contains("C")
         if xy != "??" && xy != "!!" && !xy.contains(" ") { partial = true }

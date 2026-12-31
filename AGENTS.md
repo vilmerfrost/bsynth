@@ -24,7 +24,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bsynth`)
-- Run `./bsynth torture-check --all --json` (`31/31` torture checks) after scanner, chaos-engine, shrinker, SARIF, or MCP edits.
+- Run `./bsynth torture-check --all --json` (`32/32` torture checks) after scanner, chaos-engine, shrinker, SARIF, or MCP edits.
 - Preserve deterministic seed replay (`--seed`), SARIF 2.1.0 schema compliance (`--sarif`), sub-millisecond MCP `check_file` latency, `bsynth scan` exiting `1` on any remaining hazard (including `LOW`), and `BSYNTH_OFF=1` scoping (`pr-check`, `nightwatch`, MCP only; does NOT stop `scan`).
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 

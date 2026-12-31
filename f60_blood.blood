@@ -218,7 +218,8 @@ priv fn check_blood_pipe_deadlock(
 // ============================================================================
 
 priv fn f60_has_python_exec_token(ctx_low: str) -> bool {
-    // Reject non-interpreter directory/asset names like `python_examples`, `python_docs`, `python_tests`.
+    // Reject non-interpreter directory/asset names like `python_examples`, `python_docs`, `python_tests`,
+    // and standalone native Blood `bpython` binary names.
     if has_any_marker(ctx_low, [
         "python_examples", "python_docs", "python_tests", "python_fixtures",
         "python_samples", "python_dir", "python_root", "python_repo",
@@ -227,7 +228,8 @@ priv fn f60_has_python_exec_token(ctx_low: str) -> bool {
     ]) {
         return false
     }
-    if has_any_marker(ctx_low, [
+    let cleaned = ctx_low.replace("bpython", "")
+    if has_any_marker(cleaned, [
         "venv", "virtualenv", "venv_bin", "venv_python", "venv_py",
         "bin/python", "bin\\python", "scripts/python", "scripts\\python",
         "bin/py", "bin/pytest", "python3", "python2", "python.exe", "pythonw",
@@ -240,17 +242,19 @@ priv fn f60_has_python_exec_token(ctx_low: str) -> bool {
     }
     // Exact variable or `_python` identifier suffix (e.g. `canonicalize(python)` or `resolve_python`),
     // or `"python"` combined with `bin` / `scripts` / `exe` / `interp`.
-    let n = ctx_low.len()
+    // Reject unrelated prefixes like `bpython` / `cython` / `ipython` (left neighbor must be non-ident or `_`).
+    let n = cleaned.len()
     let pos: u64 = 0u64
     while pos + 6u64 <= n {
-        let .Some(rel) = find_substr(ctx_low[pos..n], "python") else { break }
+        let .Some(rel) = find_substr(cleaned[pos..n], "python") else { break }
         let at = pos + rel
         let after = at + 6u64
-        let right_ok = after >= n || !is_ident_byte(ctx_low.byte(after))
-        if right_ok {
-            let quoted = (at > 0u64 && (ctx_low.byte(at - 1u64) == 34u8 || ctx_low.byte(at - 1u64) == 39u8))
-                && (after < n && (ctx_low.byte(after) == 34u8 || ctx_low.byte(after) == 39u8))
-            if !quoted || has_any_marker(ctx_low, ["bin", "scripts", "exe", "interp", "venv"]) {
+        let left_ok = at == 0u64 || !is_ident_byte(cleaned.byte(at - 1u64)) || cleaned.byte(at - 1u64) == 95u8
+        let right_ok = after >= n || !is_ident_byte(cleaned.byte(after))
+        if left_ok && right_ok {
+            let quoted = (at > 0u64 && (cleaned.byte(at - 1u64) == 34u8 || cleaned.byte(at - 1u64) == 39u8))
+                && (after < n && (cleaned.byte(after) == 34u8 || cleaned.byte(after) == 39u8))
+            if !quoted || has_any_marker(cleaned, ["bin", "scripts", "exe", "interp", "venv"]) {
                 return true
             }
         }
@@ -722,13 +726,14 @@ priv fn analyze_blood_systems_hazards(
     if !f60_blood_might_have_hazard(raw_text) { return }
     // Build file-level code view with ALL comments and string literals stripped so `// TODO killpg()`
     // or `"killpg()"` can never suppress `BLOOD_PGID_CLEANUP`.
-    let file_low = ""
+    let file_buf = std.bytes.Bytes.with_capacity(raw_text.len())
     for blk in blocks {
         for ln in blk.lines {
-            file_low.push(to_ascii_lower(strip_string_literals(ln.code)))
-            file_low.push("\n")
+            file_buf.push_str(to_ascii_lower(strip_string_literals(ln.code)))
+            file_buf.push_byte(10u8)
         }
     }
+    let file_low = std.bytes.Bytes.into_str_lossy(move file_buf)
     for blk in blocks {
         let before = out.len()
         check_blood_pgid_cleanup(rel_file, blk, file_low, mut out)

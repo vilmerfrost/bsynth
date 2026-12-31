@@ -3301,6 +3301,10 @@ priv fn analyze_fn_block(
 
     let has_lock = fn_has_lock_guard(body_lower)
         || (!lock_helpers.is_empty() && calls_any_helper(stripped_body(blk.lines), lock_helpers, blk.name))
+    let block_may_have_lock_race = has_any_marker(body_lower, [
+        "lock", "flock", "o_creat", "o_create", "create(true)", "unlink", "remove", "exists(", "isfile(", "lexists(",
+    ])
+    let uses_flock = if block_may_have_lock_race { block_uses_flock(blk.lines) } else { false }
     // Set by the first line that needs it: the answer is the same for the whole function.
     let lease_context: Option<bool> = .None
     let has_fencing = fn_has_fencing_guard(body_lower)
@@ -3426,18 +3430,23 @@ priv fn analyze_fn_block(
 
         // 4b. T1741 LOCK_FILE_RACE (macOS/POSIX exclusive-create TOCTOU & flock-unlink races)
         let emitted_lock_race_here = false
-        if detect_lock_file_race_line(
-            rel_file,
-            lang,
-            blk,
-            idx,
-            LockRaceCtx { code: code.clone(), fn_lower: fn_lower.clone(), body_lower: body_lower.clone() },
-            has_lock,
-            toctou_checks,
-            emitted_lease_here,
-        ) is .Some(lock_finding) {
-            emitted_lock_race_here = true
-            out.push(lock_finding)
+        if block_may_have_lock_race {
+            if detect_lock_file_race_line(
+                rel_file,
+                lang,
+                blk,
+                idx,
+                code,
+                fn_lower,
+                body_lower,
+                uses_flock,
+                has_lock,
+                toctou_checks,
+                emitted_lease_here,
+            ) is .Some(lock_finding) {
+                emitted_lock_race_here = true
+                out.push(lock_finding)
+            }
         }
 
         // Every hazard line is its own finding: a suppressed first one must not hide a second.

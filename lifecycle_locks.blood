@@ -4,6 +4,16 @@ namespace bsynth
 //   1. RESOURCE_LEAK_UNRELEASED — manual lock/handle acquire without try/finally, defer, or context manager
 //   2. LOCK_ORDER_INVERSION     — cross-function AB/BA lock acquisition cycle (classic deadlock) with full edge trace
 
+/// Compares `needle` against `s` starting at byte offset `at` without UTF-8 slicing.
+priv fn bytes_match_at(s: str, at: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if at + nlen > s.len() { return false }
+    for k in 0..nlen {
+        if s.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
 priv fn lifecycle_might_have_hazard(text: str, lang: SourceLang) -> bool {
     match lang {
         .Python => {
@@ -63,6 +73,14 @@ priv fn lc_extract_lock_acquires(stripped: str, lang: SourceLang) -> Vec<(str, s
     for seg in lc_split_top_level_semis(stripped) {
         let trimmed = seg.trim()
         if lang == .Python {
+            // Skip conditional, assertion, loop, or return-value acquire calls (e.g. semaphore token checks).
+            if trimmed.starts_with("if ") || trimmed.starts_with("if(")
+                || trimmed.starts_with("elif ") || trimmed.starts_with("elif(")
+                || trimmed.starts_with("while ") || trimmed.starts_with("while(")
+                || trimmed.starts_with("assert ") || trimmed.starts_with("return ")
+            {
+                continue
+            }
             let scan_seg = seg.clone()
             if trimmed.starts_with("with ") || trimmed.starts_with("with(") || trimmed.starts_with("async with ") || trimmed.starts_with("async with(") {
                 match lc_top_level_colon_pos(trimmed) {
@@ -88,9 +106,9 @@ priv fn lc_extract_lock_acquires(stripped: str, lang: SourceLang) -> Vec<(str, s
             let i: u64 = 0u64
             while i < seg.len() {
                 let matched_len: u64 = 0u64
-                if i + 9u64 <= seg.len() && seg[i..(i + 9u64)] == ".acquire(" {
+                if bytes_match_at(seg, i, ".acquire(") {
                     matched_len = 9u64
-                } else if i + 6u64 <= seg.len() && seg[i..(i + 6u64)] == ".lock(" {
+                } else if bytes_match_at(seg, i, ".lock(") {
                     matched_len = 6u64
                 }
                 if matched_len > 0u64 {
@@ -350,7 +368,7 @@ priv fn analyze_resource_leak_unreleased(
         if blk.lines.len() < 2u64 { continue }
         // Exclude wrapper helper functions specifically named acquire/lock (caller owns release)
         let fn_low = to_ascii_lower(blk.name)
-        if fn_low.starts_with("acquire") || fn_low.starts_with("lock_") || fn_low == "lock" || fn_low == "__enter__" {
+        if fn_low.starts_with("acquire") || fn_low.starts_with("lock_") || fn_low == "lock" || fn_low == "__enter__" || fn_low == "__aenter__" {
             continue
         }
         let (rel_locks, rel_handles) = lc_collect_protected_releases(blk, lang)
@@ -517,9 +535,8 @@ priv fn lc_scan_lock_methods_in_order(s: str, methods: Vec<str>, mut out: Vec<st
     while i < n {
         let matched_len: u64 = 0u64
         for meth in methods {
-            let mlen = meth.len()
-            if i + mlen <= n && s[i..(i + mlen)] == meth {
-                matched_len = mlen
+            if bytes_match_at(s, i, meth) {
+                matched_len = meth.len()
                 break
             }
         }

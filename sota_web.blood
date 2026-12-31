@@ -191,6 +191,8 @@ priv fn sota_has_vue_cleanup_hook(file_code_low: str) -> bool {
         "onscopedispose(",
         "beforeunmount(",
         "unmounted(",
+        "oncleanup(",
+        "onwatchercleanup(",
     ])
 }
 
@@ -219,7 +221,8 @@ priv fn sota_add_event_has_auto_cleanup(slines: Vec<SourceLine>, idx: u64) -> bo
         }
         if started && depth <= 0i64 { break }
     }
-    has_any_marker(buf, ["once: true", "once:true", "signal:", "{ signal", "{signal", ", signal", ",signal"])
+    let compact = buf.replace(" ", "").replace("\t", "")
+    has_any_marker(compact, ["once:true", "signal:", "{signal}", "{signal,", ",signal}", ",signal,"])
 }
 
 priv fn sota_extract_first_event_arg(code: str, after_paren: u64) -> (str, str) {
@@ -284,7 +287,51 @@ priv fn sota_extract_assigned_js_var(stripped: str, rhs_pos: u64) -> str {
         }
     }
     let .Some(eq) = eq_pos else { return "" }
-    let lhs = prefix[0..eq].trim()
+    // Trim optional compound assignment prefix (`??=`, `||=`, `&&=`).
+    let lhs_end = eq
+    while lhs_end > 0u64 && (prefix.byte(lhs_end - 1u64) == 63u8 || prefix.byte(lhs_end - 1u64) == 124u8 || prefix.byte(lhs_end - 1u64) == 38u8) {
+        lhs_end -= 1u64
+    }
+    // Narrow to the innermost statement fragment after the last `;`, `{`, or `}` before `lhs_end`.
+    let stmt_start: u64 = 0u64
+    for i in 0..lhs_end {
+        let b = prefix.byte(i)
+        if b == 59u8 || b == 123u8 || b == 125u8 {
+            stmt_start = i + 1u64
+        }
+    }
+    let lhs = prefix[stmt_start..lhs_end].trim()
+    // Strip leading control-flow prefixes such as `if (...) `, `else `, `while (...) `.
+    let progress = true
+    while progress {
+        progress = false
+        if lhs.starts_with("else ") {
+            lhs = lhs[5..lhs.len()].trim()
+            progress = true
+            continue
+        }
+        let is_cond = lhs.starts_with("if ") || lhs.starts_with("if(")
+            || lhs.starts_with("while ") || lhs.starts_with("while(")
+        if is_cond {
+            if find_substr(lhs, "(") is .Some(lp) {
+                let depth: i64 = 0i64
+                let k = lp
+                while k < lhs.len() {
+                    let kb = lhs.byte(k)
+                    if kb == 40u8 { depth += 1i64 }
+                    else if kb == 41u8 {
+                        depth -= 1i64
+                        if depth == 0i64 {
+                            lhs = lhs[(k + 1u64)..lhs.len()].trim()
+                            progress = true
+                            break
+                        }
+                    }
+                    k += 1u64
+                }
+            }
+        }
+    }
     for kw in ["const ", "let ", "var "] {
         if lhs.starts_with(kw) {
             lhs = lhs[kw.len()..lhs.len()].trim()
@@ -293,6 +340,9 @@ priv fn sota_extract_assigned_js_var(stripped: str, rhs_pos: u64) -> str {
     }
     if find_substr(lhs, ":") is .Some(cp) {
         lhs = lhs[0..cp].trim()
+    }
+    while lhs.starts_with("(") {
+        lhs = lhs[1..lhs.len()].trim()
     }
     sota_normalize_js_var(lhs)
 }
@@ -787,6 +837,12 @@ priv fn analyze_ts_unhandled_promise(
         // Pattern A: Silent `.catch(() => {})` / `.catch(() => undefined/null/false)`
         let compact = stripped.replace(" ", "").replace("\t", "")
         if sota_is_silent_catch_fragment(compact) {
+            // Allow intentional HTTP body-parse fallbacks like `const body = await response.json().catch(() => null)`.
+            if has_any_marker(compact, [".json().catch(()=>null)", ".json().catch(()=>undefined)", ".text().catch(()=>null)", ".text().catch(()=>undefined)"])
+                && (stripped.contains("=") || stripped.trim().starts_with("return "))
+            {
+                continue
+            }
             let prev_low = if i > 0u64 { to_ascii_lower(web_strip_strings(slines[i - 1u64].code)) } else { "" }
             if sota_is_benign_ui_promise(prev_low) { continue }
             if i > 0u64 && sw_reported_lines.contains(slines[i - 1u64].line_no) { continue }

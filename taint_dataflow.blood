@@ -388,7 +388,24 @@ priv fn analyze_taint_python(
             }
 
             // 4. Sink C: Path traversal (`open(path)` / `send_file(path)` / `Path(path).read_text()` using tainted input without basename/is_relative_to)
-            let is_path_sink = f60_has_call_boundary(stripped_low, "open(")
+            let has_py_open = {
+                let found = false
+                let pos: u64 = 0u64
+                while pos + 5u64 <= stripped_low.len() {
+                    let .Some(rel) = find_substr(stripped_low[pos..stripped_low.len()], "open(") else { break }
+                    let at = pos + rel
+                    let is_bare = at == 0u64 || (!is_ident_byte(stripped_low.byte(at - 1u64)) && stripped_low.byte(at - 1u64) != 46u8)
+                    let is_io_open = (at >= 3u64 && bytes_match_at(stripped_low, at - 3u64, "io.") && (at == 3u64 || !is_ident_byte(stripped_low.byte(at - 4u64))))
+                        || (at >= 3u64 && bytes_match_at(stripped_low, at - 3u64, "os.") && (at == 3u64 || !is_ident_byte(stripped_low.byte(at - 4u64))))
+                    if is_bare || is_io_open {
+                        found = true
+                        break
+                    }
+                    pos = at + 1u64
+                }
+                found
+            }
+            let is_path_sink = has_py_open
                 || has_any_marker(stripped_low, ["send_file(", "fileresponse(", ".read_text(", ".read_bytes(", ".unlink("])
             if is_path_sink && !taint_is_sanitizer_expr(low) {
                 if taint_expr_uses_var(code, vars) is .Some(tv) {

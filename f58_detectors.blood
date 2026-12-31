@@ -983,32 +983,70 @@ priv fn f58_sql_extract_update_table(stmt_low: str) -> str {
     if end > 0u64 { rest[0..end].clone().replace("\"", "").replace("`", "") } else { "" }
 }
 
+priv fn f58_sql_push_status_col(raw_col: str, mut cols: Vec<str>) {
+    let col = raw_col.trim().replace("\"", "").replace("`", "")
+    if col.is_empty() { return }
+    let parts = col.split(".")
+    let leaf = parts[parts.len() - 1u64].trim()
+    if leaf == "status" || leaf == "state" || leaf.ends_with("_status") || leaf.ends_with("_state") {
+        if !cols.contains(leaf) { cols.push(leaf.clone()) }
+    }
+}
+
 priv fn f58_sql_set_status_cols(set_part: str) -> Vec<str> {
-    // Look for word-bounded `status =`, `state =`, `*_status =`, `*_state =` inside the SET clause.
+    // Parse top-level `col = expr` (and tuple `(col1, col2) = expr`) SET assignments so
+    // comparisons inside `CASE WHEN status = 'pending' THEN ... END` are never treated as SET targets.
     let cols = Vec.new<str>()
     let n = set_part.len()
+    let paren_depth: i64 = 0i64
+    let case_depth: i64 = 0i64
+    let expect_lhs = true
+    let lhs_start: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        if set_part.byte(i) == 61u8 {
-            let lhs_end = i
-            while lhs_end > 0u64 && (set_part.byte(lhs_end - 1u64) == 32u8 || set_part.byte(lhs_end - 1u64) == 9u8) {
-                lhs_end -= 1u64
+        let b = set_part.byte(i)
+        if b == 40u8 {
+            paren_depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 {
+            if paren_depth > 0i64 { paren_depth -= 1i64 }
+            i += 1u64
+            continue
+        }
+        if paren_depth == 0i64 {
+            let left_ok = i == 0u64 || !is_ident_byte(set_part.byte(i - 1u64))
+            if left_ok && bytes_match_at(set_part, i, "case") && (i + 4u64 >= n || !is_ident_byte(set_part.byte(i + 4u64))) {
+                case_depth += 1i64
+                i += 4u64
+                continue
             }
-            let lhs_start = lhs_end
-            while lhs_start > 0u64 {
-                let b = set_part.byte(lhs_start - 1u64)
-                if is_ident_byte(b) || b == 46u8 || b == 34u8 || b == 96u8 {
-                    lhs_start -= 1u64
-                } else {
-                    break
+            if left_ok && bytes_match_at(set_part, i, "end") && (i + 3u64 >= n || !is_ident_byte(set_part.byte(i + 3u64))) {
+                if case_depth > 0i64 { case_depth -= 1i64 }
+                i += 3u64
+                continue
+            }
+            if case_depth == 0i64 {
+                if b == 61u8 && expect_lhs {
+                    let lhs = set_part[lhs_start..i].trim()
+                    if lhs.starts_with("(") && lhs.ends_with(")") && lhs.len() >= 2u64 {
+                        let tuple_inner = lhs[1..(lhs.len() - 1u64)].clone()
+                        for item in tuple_inner.split(",") {
+                            f58_sql_push_status_col(item, mut cols)
+                        }
+                    } else {
+                        f58_sql_push_status_col(lhs, mut cols)
+                    }
+                    expect_lhs = false
+                    i += 1u64
+                    continue
                 }
-            }
-            if lhs_end > lhs_start {
-                let col = set_part[lhs_start..lhs_end].clone().replace("\"", "").replace("`", "")
-                let parts = col.split(".")
-                let leaf = parts[parts.len() - 1u64]
-                if leaf == "status" || leaf == "state" || leaf.ends_with("_status") || leaf.ends_with("_state") {
-                    if !cols.contains(leaf) { cols.push(leaf.clone()) }
+                if b == 44u8 {
+                    expect_lhs = true
+                    lhs_start = i + 1u64
+                    i += 1u64
+                    continue
                 }
             }
         }
@@ -1047,7 +1085,7 @@ priv fn f58_is_sql_ident_neighbor(b: u8) -> bool {
 
 priv fn f58_starts_with_sql_kw(s: str, kw: str) -> bool {
     let t = s.trim()
-    if t.len() < kw.len() || t[0..kw.len()] != kw { return false }
+    if !bytes_match_at(t, 0u64, kw) { return false }
     if t.len() == kw.len() { return true }
     !is_ident_byte(t.byte(kw.len()))
 }
@@ -1567,6 +1605,121 @@ priv fn f58_line_continues_sql_expr(trimmed: str) -> bool {
     false
 }
 
+/// Collects same-file string constant/variable assignments (e.g. `_SEND_OR_CHECK = """..."""`)
+/// so f-string / template-literal SQL clauses like `WHERE id = %s AND {_SEND_OR_CHECK}` can be
+/// evaluated against the exact same SQL WHERE guard rules without weakening any boundary checks.
+priv fn f58_collect_sql_string_consts(slines: Vec<SourceLine>, lang: SourceLang) -> Map<str, str> {
+    let consts = Map.new<str, str>()
+    if lang != .Python && lang != .JsTs && lang != .Vue { return consts }
+    let n = slines.len()
+    let i: u64 = 0u64
+    while i < n && consts.len() < 256u64 {
+        let code = slines[i].code
+        let stripped = if lang == .Python { strip_string_literals(code) } else { web_strip_strings(code) }
+        if find_substr(stripped, "=") is .Some(eq) && web_is_single_assign_at(stripped, eq) {
+            let lhs = stripped[0..eq].trim()
+            if lang == .JsTs || lang == .Vue {
+                for kw in ["export const ", "export let ", "const ", "let ", "var "] {
+                    if lhs.starts_with(kw) {
+                        lhs = lhs[kw.len()..lhs.len()].trim()
+                        break
+                    }
+                }
+            }
+            if find_substr(lhs, ":") is .Some(cp) {
+                lhs = lhs[0..cp].trim()
+            }
+            let valid_name = !lhs.is_empty() && lhs.len() <= 64u64 && {
+                for k in 0..lhs.len() {
+                    if !is_ident_byte(lhs.byte(k)) { break false }
+                } else {
+                    true
+                }
+            }
+            if valid_name {
+                let rhs0 = if eq + 1u64 < code.len() { code[(eq + 1u64)..code.len()].trim() } else { "" }
+                let has_quote = rhs0.contains("\"") || rhs0.contains("'") || rhs0.contains("`")
+                if has_quote {
+                    let st = SqlCollectState {}
+                    let buf = rhs0.clone()
+                    f58_sql_feed_line(mut st, rhs0, lang)
+                    let j = i + 1u64
+                    while j < n && j < i + 30u64 {
+                        let next_trim = slines[j].code.trim()
+                        let need_more = st.triple_q != 0u8
+                            || st.in_bt
+                            || st.paren_depth > 0i64
+                            || buf.trim().ends_with("+")
+                            || buf.trim().ends_with("\\")
+                            || f58_line_continues_sql_expr(next_trim)
+                        if !need_more { break }
+                        let cur = slines[j].code
+                        buf.push("\n")
+                        buf.push(cur)
+                        f58_sql_feed_line(mut st, cur, lang)
+                        j += 1u64
+                        if st.triple_q == 0u8 && !st.in_bt && st.paren_depth <= 0i64
+                            && !cur.trim().ends_with("+") && !cur.trim().ends_with("\\")
+                        {
+                            if j >= n || !f58_line_continues_sql_expr(slines[j].code.trim()) { break }
+                        }
+                    }
+                    let extracted = f58_extract_embedded_sql_fragments(buf).trim()
+                    if !extracted.is_empty() && extracted.len() <= 4096u64 {
+                        consts.insert(lhs.clone(), extracted)
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    consts
+}
+
+/// Expands `{IDENT}` (Python) or `${IDENT}` (JS/TS/Vue) SQL string interpolations using
+/// same-file constant definitions (bounded to 2 passes).
+priv fn f58_expand_sql_interpolations(sql: str, consts: Map<str, str>, lang: SourceLang) -> str {
+    if consts.is_empty() || !sql.contains("{") { return sql.clone() }
+    let cur = sql.clone()
+    for _pass in 0..2u64 {
+        let n = cur.len()
+        let out = std.bytes.Bytes.with_capacity(n + 64u64)
+        let changed = false
+        let i: u64 = 0u64
+        while i < n {
+            let is_py_interp = lang == .Python && cur.byte(i) == 123u8
+                && !(i + 1u64 < n && cur.byte(i + 1u64) == 123u8)
+            let is_js_interp = (lang == .JsTs || lang == .Vue)
+                && cur.byte(i) == 36u8 && i + 1u64 < n && cur.byte(i + 1u64) == 123u8
+            if is_py_interp || is_js_interp {
+                let start = if is_js_interp { i + 2u64 } else { i + 1u64 }
+                let j = start
+                while j < n && cur.byte(j) != 125u8 && (j - start) <= 64u64 {
+                    j += 1u64
+                }
+                if j < n && cur.byte(j) == 125u8 && j > start {
+                    let ident = cur[start..j].trim()
+                    if consts.lookup(ident) is .Some(val) {
+                        out.push_byte(32u8)
+                        out.push_str(val)
+                        out.push_byte(32u8)
+                        changed = true
+                        i = j + 1u64
+                        continue
+                    }
+                }
+            }
+            out.push_byte(cur.byte(i))
+            i += 1u64
+        }
+        cur = std.bytes.Bytes.into_str_lossy(move out)
+        if !changed || cur.len() > 16384u64 { break }
+    }
+    cur
+}
+
 priv fn analyze_non_terminal_sql_update(
     rel_file: str,
     lang: SourceLang,
@@ -1581,6 +1734,7 @@ priv fn analyze_non_terminal_sql_update(
     }
     let fn_name = "<module>"
     let n = slines.len()
+    let sql_consts: Option<Map<str, str>> = .None
     let i: u64 = 0u64
 
     while i < n {
@@ -1664,6 +1818,14 @@ priv fn analyze_non_terminal_sql_update(
         }
         if f58_sql_has_exec_context(stripped_ctx) {
             let extracted = f58_extract_embedded_sql_fragments(buf)
+            if extracted.contains("{") && (lang == .Python || lang == .JsTs || lang == .Vue) {
+                if sql_consts.is_none() {
+                    sql_consts = .Some(f58_collect_sql_string_consts(slines, lang))
+                }
+                if sql_consts is .Some(cm) {
+                    extracted = f58_expand_sql_interpolations(extracted, cm, lang)
+                }
+            }
             for stmt in f58_mask_and_split_sql(extracted) {
                 f58_check_sql_statement(rel_file, ln.line_no, fn_name, ln.raw, stmt, mut out)
             }
@@ -1958,21 +2120,23 @@ priv fn f58_is_js_tautological_assert(code: str) -> Option<str> {
     let stripped = web_strip_strings(code).trim()
     let trimmed = code.trim()
     if find_substr(stripped, "expect(") is .Some(pos) {
-        let arg1 = extract_first_arg_expr(trimmed, pos + 6u64).trim()
-        let tail = trimmed[(pos + 7u64)..trimmed.len()]
-        let stail = stripped[(pos + 7u64)..stripped.len()]
-        if arg1 == "true" && stail.contains(").toBeTruthy()") {
-            return .Some("expect(true).toBeTruthy()")
-        }
-        if arg1 == "false" && stail.contains(").toBeFalsy()") {
-            return .Some("expect(false).toBeFalsy()")
-        }
-        for matcher in ["toBe(", "toEqual(", "toStrictEqual("] {
-            if find_substr(stail, matcher) is .Some(_) {
-                if find_substr(tail, matcher) is .Some(mp) {
-                    let arg2 = extract_first_arg_expr(tail, mp + matcher.len() - 1u64).trim()
-                    if f58_is_simple_comparable_expr(arg1) && arg1 == arg2 {
-                        return .Some("expect(${arg1}).${matcher}${arg2})")
+        if find_substr(trimmed, "expect(") is .Some(tpos) {
+            let arg1 = extract_first_arg_expr(trimmed, tpos + 6u64).trim()
+            let tail = trimmed[(tpos + 7u64)..trimmed.len()]
+            let stail = stripped[(pos + 7u64)..stripped.len()]
+            if arg1 == "true" && stail.contains(").toBeTruthy()") {
+                return .Some("expect(true).toBeTruthy()")
+            }
+            if arg1 == "false" && stail.contains(").toBeFalsy()") {
+                return .Some("expect(false).toBeFalsy()")
+            }
+            for matcher in ["toBe(", "toEqual(", "toStrictEqual("] {
+                if find_substr(stail, matcher) is .Some(_) {
+                    if find_substr(tail, matcher) is .Some(mp) {
+                        let arg2 = extract_first_arg_expr(tail, mp + matcher.len() - 1u64).trim()
+                        if f58_is_simple_comparable_expr(arg1) && arg1 == arg2 {
+                            return .Some("expect(${arg1}).${matcher}${arg2})")
+                        }
                     }
                 }
             }
