@@ -650,16 +650,33 @@ priv struct PrBaseIdentity {
     file: str,
     func: str,
     hazard: str,
+    target: str = "",
+    lock_id: str = "",
+    temp_root: str = "",
+    flow_sig: str = "",
     snippet: str = "",
 }
 
-priv fn pr_base_exact_key(id: PrBaseIdentity) -> str {
-    let parts: Vec<str> = [normalize_rel_path(id.file), id.func.clone(), id.hazard.clone(), normalize_code_line(id.snippet)]
-    std.json.encode(parts)
+priv fn pr_base_flow_sig(steps: Vec<TaintStep>) -> str {
+    if steps.is_empty() { return "" }
+    let parts = Vec.with_capacity<str>(steps.len())
+    for st in steps {
+        parts.push("${st.role}:${normalize_code_line(st.symbol)}")
+    }
+    std.text.join(parts, "->")
 }
 
-priv fn pr_base_fn_key(id: PrBaseIdentity) -> str {
-    let parts: Vec<str> = [normalize_rel_path(id.file), id.func.clone(), id.hazard.clone()]
+priv fn pr_base_exact_key(id: PrBaseIdentity) -> str {
+    let parts: Vec<str> = [
+        normalize_rel_path(id.file),
+        id.func.clone(),
+        id.hazard.clone(),
+        normalize_code_line(id.target),
+        normalize_code_line(id.lock_id),
+        normalize_code_line(id.temp_root),
+        id.flow_sig.clone(),
+        normalize_code_line(id.snippet),
+    ]
     std.json.encode(parts)
 }
 
@@ -667,11 +684,10 @@ priv fn pr_scan_base_counts(
     root: str,
     base_oid: str,
     files: Vec<str>,
-) -> (Map<str, u64>, Map<str, u64>)
+) -> Map<str, u64>
     needs { std.sys.Clock, std.sys.Process }
 {
     let exact_counts = Map.new<str, u64>()
-    let fn_counts = Map.new<str, u64>()
     let today = today_utc_date()
     for rel in files {
         let .Some(text) = committed_source(root, base_oid, rel) else { continue }
@@ -685,19 +701,22 @@ priv fn pr_scan_base_counts(
         annotate_pragmas_with_audit(text, lang, today, mut rows, mut discarded)
         for row in rows {
             if pragma_suppresses(row) { continue }
+            let ev = build_finding_evidence(row)
             let id = PrBaseIdentity {
                 file: row.file.clone(),
                 func: row.function.clone(),
                 hazard: row.kind.code(),
+                target: ev.target_path,
+                lock_id: ev.lock_path,
+                temp_root: ev.temp_root,
+                flow_sig: pr_base_flow_sig(row.dataflow),
                 snippet: row.snippet.clone(),
             }
             let ek = pr_base_exact_key(id)
-            let fk = pr_base_fn_key(id)
             exact_counts.insert(ek.clone(), (exact_counts.lookup(ek) ?? 0u64) + 1u64)
-            fn_counts.insert(fk.clone(), (fn_counts.lookup(fk) ?? 0u64) + 1u64)
         }
     }
-    (exact_counts, fn_counts)
+    exact_counts
 }
 
 priv fn pr_resolve_merge_base_oid(root: str, resolved_base: str, head_oid: str) -> Option<str>
@@ -763,8 +782,9 @@ priv fn pr_classify_findings_by_hunk_and_base(
     // are NEVER demoted to non-blocking `pre_existing_context`.
     if !check_base_files.is_empty() {
         if pr_resolve_merge_base_oid(root, resolved_base, head_oid) is .Some(base_oid) {
-            let (base_exact, base_fn) = pr_scan_base_counts(root, base_oid, check_base_files)
-            // First match exact unchanged lines against base.
+            let base_exact = pr_scan_base_counts(root, base_oid, check_base_files)
+            // Match strictly on file + function + hazard + target/evidence/flow identity + normalized snippet
+            // so swapping which lock/resource/variable leaks NEVER gets demoted to pre-existing context.
             for idx in 0..n {
                 if is_hunk[idx] { continue }
                 let f = findings[idx]
@@ -772,26 +792,14 @@ priv fn pr_classify_findings_by_hunk_and_base(
                     file: f.file.clone(),
                     func: f.function.clone(),
                     hazard: f.hazard.clone(),
+                    target: f.evidence.target_path.clone(),
+                    lock_id: f.evidence.lock_path.clone(),
+                    temp_root: f.evidence.temp_root.clone(),
+                    flow_sig: pr_base_flow_sig(f.dataflow),
                     snippet: f.snippet.clone(),
                 }
                 let ek = pr_base_exact_key(id)
-                let fk = pr_base_fn_key(id)
                 if decrement_key(mut base_exact, ek) {
-                    let _ = decrement_key(mut base_fn, fk)
-                    matched_base[idx] = true
-                }
-            }
-            // Next match remaining pre-existing function+hazard occurrences.
-            for idx in 0..n {
-                if is_hunk[idx] || matched_base[idx] { continue }
-                let f = findings[idx]
-                let id = PrBaseIdentity {
-                    file: f.file.clone(),
-                    func: f.function.clone(),
-                    hazard: f.hazard.clone(),
-                }
-                let fk = pr_base_fn_key(id)
-                if decrement_key(mut base_fn, fk) {
                     matched_base[idx] = true
                 }
             }

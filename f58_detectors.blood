@@ -1041,6 +1041,92 @@ priv fn f58_sql_tail_is_state_cmp(tail_raw: str) -> bool {
         || tail.starts_with("is ")
 }
 
+priv fn f58_is_sql_ident_neighbor(b: u8) -> bool {
+    is_ident_byte(b) || b == 36u8 || b == 45u8
+}
+
+priv fn f58_starts_with_sql_kw(s: str, kw: str) -> bool {
+    let t = s.trim()
+    if t.len() < kw.len() || t[0..kw.len()] != kw { return false }
+    if t.len() == kw.len() { return true }
+    !is_ident_byte(t.byte(kw.len()))
+}
+
+/// Strips parenthesized `SELECT ...` / `WITH ...` subqueries from a SQL `WHERE` clause
+/// while preserving outer parenthesized boolean conditions like `(status = 'running' OR status = 'queued')`.
+priv fn f58_strip_sql_select_subqueries(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 40u8 {
+            let depth: i64 = 1i64
+            let j = i + 1u64
+            while j < n && depth > 0i64 {
+                let jb = s.byte(j)
+                if jb == 40u8 { depth += 1i64 }
+                else if jb == 41u8 { depth -= 1i64 }
+                if depth > 0i64 { j += 1u64 }
+            }
+            if depth == 0i64 && j < n {
+                let inner = s[(i + 1u64)..j]
+                if f58_starts_with_sql_kw(inner, "select") || f58_starts_with_sql_kw(inner, "with") {
+                    out.push_str("(__subquery__)")
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Unquotes plain `[A-Za-z0-9_]` SQL identifiers (`"status"`, `` `state` ``) while neutralizing
+/// quoted identifiers containing `-`, `$`, spaces, or punctuation (`"us-state"`, `"my state"`)
+/// so internal substrings can never falsely match `state`/`status`/`version`.
+priv fn f58_sql_normalize_quoted_idents(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 || b == 96u8 {
+            let q = b
+            let j = i + 1u64
+            let plain_ident = true
+            let inner = std.bytes.Bytes.new()
+            while j < n {
+                let jb = s.byte(j)
+                if jb == q {
+                    if j + 1u64 < n && s.byte(j + 1u64) == q {
+                        plain_ident = false
+                        j += 2u64
+                        continue
+                    }
+                    break
+                }
+                if !is_ident_byte(jb) { plain_ident = false }
+                inner.push_byte(jb)
+                j += 1u64
+            }
+            if j < n && s.byte(j) == q {
+                if plain_ident && inner.len() > 0u64 {
+                    out.push_str(std.bytes.Bytes.into_str_lossy(move inner))
+                } else {
+                    out.push_str("__quoted_ident__")
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 priv fn f58_sql_where_has_guard_ident(clean: str, tok: str) -> bool {
     if tok.is_empty() { return false }
     let pos: u64 = 0u64
@@ -1048,9 +1134,9 @@ priv fn f58_sql_where_has_guard_ident(clean: str, tok: str) -> bool {
         let .Some(rel) = find_substr(clean[pos..clean.len()], tok) else { break }
         let at = pos + rel
         let after = at + tok.len()
-        // Strict SQL identifier boundaries: prev and next char must NOT be [A-Za-z0-9_].
-        let left_ok = at == 0u64 || !is_ident_byte(clean.byte(at - 1u64))
-        let right_ok = after >= clean.len() || !is_ident_byte(clean.byte(after))
+        // Strict SQL identifier boundaries: prev and next char must NOT be [A-Za-z0-9_$-].
+        let left_ok = at == 0u64 || !f58_is_sql_ident_neighbor(clean.byte(at - 1u64))
+        let right_ok = after >= clean.len() || !f58_is_sql_ident_neighbor(clean.byte(after))
         if left_ok && right_ok {
             let tail = clean[after..clean.len()]
             if f58_sql_tail_is_state_cmp(tail) {
@@ -1072,8 +1158,10 @@ priv fn f58_sql_where_guards_state(where_raw: str, set_cols: Vec<str>) -> bool {
         }
     }
     if where_part.is_empty() { return false }
-    // Normalize SQL identifier quotes (`"status"`, `` `status` ``) while preserving single quotes (`'running'`).
-    let clean = where_part.replace("\"", "").replace("`", "")
+    // Ignore SELECT/WITH subqueries inside WHERE so an inner table's `status`/`version` never suppresses outer UPDATEs.
+    let no_subq = f58_strip_sql_select_subqueries(where_part)
+    // Normalize SQL identifier quotes (`"status"`, `` `status` ``) without letting `"us-state"` match `state`.
+    let clean = f58_sql_normalize_quoted_idents(no_subq)
     // Optimistic concurrency / fencing guard on strict SQL identifier boundaries.
     for tok in [
         "version", "row_version", "lock_version",

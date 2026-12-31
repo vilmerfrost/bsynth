@@ -1881,6 +1881,11 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let r = torture_30_sota_qa_regressions()
         tt_record(mut suites, 30u64, "torture_30_sota_qa_regressions", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
+    if tt_should_run(cfg.only, "torture_31_sota_qa_recheck_1") {
+        let t = std.time.Timer.start()
+        let r = torture_31_sota_qa_recheck_1()
+        tt_record(mut suites, 31u64, "torture_31_sota_qa_recheck_1", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
 
     let passed: u64 = 0u64
     let failed: u64 = 0u64

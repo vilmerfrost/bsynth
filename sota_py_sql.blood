@@ -607,6 +607,34 @@ priv fn sota_find_top_level_sql_word(s: str, word: str) -> Option<u64> {
     .None
 }
 
+priv fn sota_slice_delete_scope(norm: str, after_del_start: u64) -> str {
+    let depth: i64 = 0i64
+    let n = norm.len()
+    let i = after_del_start
+    while i < n {
+        let b = norm.byte(i)
+        if b == 40u8 {
+            depth += 1i64
+        } else if b == 41u8 {
+            if depth == 0i64 {
+                return norm[after_del_start..i].trim()
+            }
+            depth -= 1i64
+        } else if b == 59u8 && depth == 0i64 {
+            return norm[after_del_start..i].trim()
+        }
+        i += 1u64
+    }
+    norm[after_del_start..n].trim()
+}
+
+priv fn sota_ends_with_sql_word(prefix: str, word: str) -> bool {
+    let t = prefix.trim()
+    if t.len() < word.len() || !t.ends_with(word) { return false }
+    if t.len() == word.len() { return true }
+    !is_ident_byte(t.byte(t.len() - word.len() - 1u64))
+}
+
 priv fn sota_check_sql_missing_where_stmt(
     rel_file: str,
     line_no: u64,
@@ -616,38 +644,49 @@ priv fn sota_check_sql_missing_where_stmt(
     mut out: Vec<RawFinding>,
 ) {
     let norm = f58_collapse_ws(to_ascii_lower(masked_stmt))
-    let .Some(del_pos) = sota_find_top_level_sql_word(norm, "delete") else { return }
-    // Never flag DDL `ON DELETE CASCADE` / `ON DELETE SET NULL` / `ON DELETE RESTRICT`
-    if del_pos >= 3u64 && norm[0..del_pos].trim().ends_with("on") { return }
-    let after_del = norm[(del_pos + 6u64)..norm.len()].trim()
-    if !after_del.starts_with("from ") { return }
-    // Strip top-level `RETURNING ...` and require a top-level `WHERE` at paren depth 0 before it.
-    let before_ret = match sota_find_top_level_sql_word(after_del, "returning") {
-        .Some(rp) => after_del[0..rp].trim(),
-        .None => after_del.clone(),
+    let n = norm.len()
+    let pos: u64 = 0u64
+    while pos + 6u64 <= n {
+        let .Some(rel) = find_substr(norm[pos..n], "delete") else { break }
+        let del_pos = pos + rel
+        let after_pos = del_pos + 6u64
+        pos = after_pos
+        let left_ok = del_pos == 0u64 || !is_ident_byte(norm.byte(del_pos - 1u64))
+        let right_ok = after_pos >= n || !is_ident_byte(norm.byte(after_pos))
+        if !left_ok || !right_ok { continue }
+        // Never flag DDL `ON DELETE CASCADE` / `ON DELETE SET NULL` / `ON DELETE RESTRICT`
+        if sota_ends_with_sql_word(norm[0..del_pos], "on") { continue }
+        // Slice ONLY this DELETE's own scope (stopping at its closing `)` in a writable CTE or `;`).
+        let after_del = sota_slice_delete_scope(norm, after_pos)
+        if !after_del.starts_with("from ") { continue }
+        // Strip top-level `RETURNING ...` inside this DELETE scope and require its own top-level `WHERE`.
+        let before_ret = match sota_find_top_level_sql_word(after_del, "returning") {
+            .Some(rp) => after_del[0..rp].trim(),
+            .None => after_del.clone(),
+        }
+        if sota_find_top_level_sql_word(before_ret, "where").is_some() { continue }
+        let tbl_rest = before_ret[5..before_ret.len()].trim()
+        if tbl_rest.starts_with("only ") { tbl_rest = tbl_rest[5..tbl_rest.len()].trim() }
+        let end: u64 = 0u64
+        while end < tbl_rest.len() {
+            let b = tbl_rest.byte(end)
+            if b == 32u8 || b == 59u8 || b == 40u8 || b == 41u8 { break }
+            end += 1u64
+        }
+        let tbl = if end > 0u64 { tbl_rest[0..end].clone().replace("\"", "").replace("`", "") } else { "table" }
+        out.push(RawFinding {
+            kind: .SqlMissingWhere,
+            severity: "CRITICAL",
+            confidence: "high",
+            file: rel_file.clone(),
+            line: line_no,
+            function: fn_name.clone(),
+            detail: "SQL `DELETE FROM ${tbl}` has no `WHERE` clause — wipes every row in `${tbl}`",
+            snippet: redact_secret_snippet(raw_snippet),
+            evidence_target: tbl,
+            evidence_exception: "unbounded DELETE FROM without WHERE predicate deletes entire table",
+        })
     }
-    if sota_find_top_level_sql_word(before_ret, "where").is_some() { return }
-    let tbl_rest = before_ret[5..before_ret.len()].trim()
-    if tbl_rest.starts_with("only ") { tbl_rest = tbl_rest[5..tbl_rest.len()].trim() }
-    let end: u64 = 0u64
-    while end < tbl_rest.len() {
-        let b = tbl_rest.byte(end)
-        if b == 32u8 || b == 59u8 || b == 40u8 { break }
-        end += 1u64
-    }
-    let tbl = if end > 0u64 { tbl_rest[0..end].clone().replace("\"", "").replace("`", "") } else { "table" }
-    out.push(RawFinding {
-        kind: .SqlMissingWhere,
-        severity: "CRITICAL",
-        confidence: "high",
-        file: rel_file.clone(),
-        line: line_no,
-        function: fn_name.clone(),
-        detail: "SQL `DELETE FROM ${tbl}` has no `WHERE` clause — wipes every row in `${tbl}`",
-        snippet: redact_secret_snippet(raw_snippet),
-        evidence_target: tbl,
-        evidence_exception: "unbounded DELETE FROM without WHERE predicate deletes entire table",
-    })
 }
 
 priv fn analyze_sql_missing_where(

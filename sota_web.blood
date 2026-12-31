@@ -196,11 +196,28 @@ priv fn sota_has_vue_cleanup_hook(file_code_low: str) -> bool {
 
 priv fn sota_add_event_has_auto_cleanup(slines: Vec<SourceLine>, idx: u64) -> bool {
     let buf = ""
-    let end = if idx + 4u64 < slines.len() { idx + 4u64 } else { slines.len() }
+    let end = if idx + 8u64 < slines.len() { idx + 8u64 } else { slines.len() }
+    let depth: i64 = 0i64
+    let started = false
     for k in idx..end {
-        buf.push(to_ascii_lower(web_strip_strings(slines[k].code)))
+        let stripped = web_strip_strings(slines[k].code)
+        let scan_from: u64 = 0u64
+        if k == idx {
+            if find_substr(stripped, "addEventListener(") is .Some(ap) {
+                scan_from = ap + 16u64
+            }
+        }
+        buf.push(to_ascii_lower(stripped[scan_from..stripped.len()].clone()))
         buf.push(" ")
-        if slines[k].code.contains(")") && k > idx { break }
+        for p in scan_from..stripped.len() {
+            let b = stripped.byte(p)
+            if b == 40u8 { depth += 1i64; started = true }
+            else if b == 41u8 {
+                depth -= 1i64
+                if started && depth <= 0i64 { break }
+            }
+        }
+        if started && depth <= 0i64 { break }
     }
     has_any_marker(buf, ["once: true", "once:true", "signal:", "{ signal", "{signal", ", signal", ",signal"])
 }
@@ -225,6 +242,27 @@ priv fn sota_extract_first_event_arg(code: str, after_paren: u64) -> (str, str) 
     let j = i
     while j < n && (is_ident_byte(code.byte(j)) || code.byte(j) == 46u8) { j += 1u64 }
     if j > i { return ("", code[i..j].clone()) }
+    ("", "")
+}
+
+priv fn sota_extract_first_event_arg_multiline(slines: Vec<SourceLine>, line_idx: u64, after_paren: u64) -> (str, str) {
+    let first = slines[line_idx].code
+    let (lit0, var0) = sota_extract_first_event_arg(first, after_paren)
+    if !lit0.is_empty() || !var0.is_empty() {
+        return (lit0, var0)
+    }
+    // Only look onto following lines when the call parens remain open after `(` on this line.
+    if after_paren < first.len() && !first[after_paren..first.len()].trim().is_empty() {
+        return ("", "")
+    }
+    let end = if line_idx + 6u64 < slines.len() { line_idx + 6u64 } else { slines.len() }
+    for k in (line_idx + 1u64)..end {
+        let code = slines[k].code
+        let trimmed = code.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with(")") { return ("", "") }
+        return sota_extract_first_event_arg(code, 0u64)
+    }
     ("", "")
 }
 
@@ -305,18 +343,19 @@ priv fn analyze_vue_unbound_listener(
     let disconnected_observers = Vec.new<str>()
     let cleared_timers = Vec.new<str>()
 
-    for ln in slines {
+    for li in 0..slines.len() {
+        let ln = slines[li]
         let stripped = web_strip_strings(ln.code)
         let low = to_ascii_lower(stripped)
         file_low.push(low)
         file_low.push("\n")
 
-        // Collect removed event names from `removeEventListener('<evt>', ...)`
+        // Collect removed event names from `removeEventListener('<evt>', ...)` (including multiline calls)
         let rpos: u64 = 0u64
         while rpos + 20u64 <= ln.code.len() {
             let .Some(rel) = find_substr(ln.code[rpos..ln.code.len()], "removeEventListener(") else { break }
             let at = rpos + rel
-            let (lit_evt, var_evt) = sota_extract_first_event_arg(ln.code, at + 20u64)
+            let (lit_evt, var_evt) = sota_extract_first_event_arg_multiline(slines, li, at + 20u64)
             if !lit_evt.is_empty() && !removed_events.contains(lit_evt) {
                 removed_events.push(lit_evt)
             }
@@ -372,7 +411,7 @@ priv fn analyze_vue_unbound_listener(
             let evt_label = ""
             if !cleaned {
                 if find_substr(ln.code, "addEventListener(") is .Some(ap) {
-                    let (lit_evt, var_evt) = sota_extract_first_event_arg(ln.code, ap + 17u64)
+                    let (lit_evt, var_evt) = sota_extract_first_event_arg_multiline(slines, i, ap + 17u64)
                     if !lit_evt.is_empty() {
                         evt_label = lit_evt.clone()
                         if has_cleanup_hook && removed_events.contains(lit_evt) {
