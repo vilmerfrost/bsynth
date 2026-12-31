@@ -75,7 +75,13 @@ priv fn sota_catch_block_is_silent(slines: Vec<SourceLine>, start_idx: u64) -> b
         return true
     }
     if !stripped.contains("catch") { return false }
-    let (d0, saw_open) = count_braces_outside_strings(ln.code)
+    // Count braces strictly starting at `catch` so a leading `}` closing the `try` block
+    // (`} catch (err) {`) does not cancel out the catch block's opening `{`!
+    let catch_tail = match find_substr(ln.code, "catch") {
+        .Some(cp) => ln.code[cp..ln.code.len()].clone(),
+        .None => ln.code.clone(),
+    }
+    let (d0, saw_open) = count_braces_outside_strings(catch_tail)
     if !saw_open { return false }
     let depth = d0
     let body_stmts: u64 = 0u64
@@ -92,6 +98,24 @@ priv fn sota_catch_block_is_silent(slines: Vec<SourceLine>, start_idx: u64) -> b
         j += 1u64
     }
     depth <= 0i64 && body_stmts == 0u64
+}
+
+priv fn sota_is_post_put_rollback_delete(slines: Vec<SourceLine>, idx: u64, stripped: str, fn_low: str) -> bool {
+    // Only single-entry `cache.delete(key)` (never whole-cache `caches.delete` / `cacheStorage.delete`).
+    if !stripped.contains("cache.delete(") || stripped.contains("caches.delete(") || stripped.contains("cacheStorage.delete(") {
+        return false
+    }
+    if has_any_marker(fn_low, ["logout", "signout", "sign_out", "log_out", "clearauth", "resetauth", "clearsession", "clearcache", "purgecache", "switchaccount", "switchtenant"]) {
+        return false
+    }
+    let start = if idx > 8u64 { idx - 8u64 } else { 0u64 }
+    for k in start..idx {
+        let prev = web_strip_strings(slines[k].code)
+        if prev.contains("cache.put(") {
+            return true
+        }
+    }
+    false
 }
 
 priv fn analyze_sw_cache_leak(
@@ -112,6 +136,12 @@ priv fn analyze_sw_cache_leak(
         }
         let stripped = web_strip_strings(ln.code)
         if !sota_is_cache_delete_call(stripped) { continue }
+        let fn_low = to_ascii_lower(fn_name)
+        if sota_is_post_put_rollback_delete(slines, i, stripped, fn_low) {
+            // Suppress both SW_CACHE_LEAK and duplicate TS_UNHANDLED_PROMISE on best-effort post-put rollback.
+            sw_reported_lines.push(ln.line_no)
+            continue
+        }
 
         // Gather up to 4 lines for chained `.catch(...)` or surrounding `try { ... } catch {}`.
         let chain = stripped.clone()
@@ -142,7 +172,6 @@ priv fn analyze_sw_cache_leak(
         }
 
         let trimmed = stripped.trim()
-        let fn_low = to_ascii_lower(fn_name)
         let is_auth_reset = has_any_marker(fn_low, ["logout", "signout", "sign_out", "log_out", "clearauth", "resetauth", "clearsession", "clearcache", "purgecache", "switchaccount", "switchtenant"])
             || has_any_marker(to_ascii_lower(rel_file), ["logout", "auth", "session", "sw.", "service-worker", "serviceworker"])
         let is_floating = is_auth_reset

@@ -1253,3 +1253,251 @@ test "torture_32_3_interpolated_sql_status_guard_and_precision" {
         assert r is .Ok(_)
     }
 }
+
+// ============================================================================
+// Torture 33: Stress Test #2 Precision & PR-Check Base Threading Regressions
+//   1. `pr-check --base <ref>` (and `--changed-lines-only`) threaded into follow_ups/next_steps
+//   2. Python dict `.get(...)` vs genuine HTTP calls (`requests`/`httpx`/`session`)
+//   3. Vue 3 async staleness guards (`cleanup(() => { current = false })`, `onCleanup`, `++turn`)
+//   4. Upstream `SELECT ... FOR UPDATE` row locks, `ON CONFLICT DO UPDATE`, parameterized SQL 2nd args,
+//      SW post-put rollback & Blood multiline strings
+// ============================================================================
+
+priv fn t33_1_pr_check_threads_base_and_changed_lines_only() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    try {
+        let s1 = build_finding_next_steps_for_base("PY_HTTP_NO_TIMEOUT", "src/client.py", 12u64, "HEAD~10", false)
+        if s1.len() < 3u64 || s1[2] != "bsynth pr-check --base HEAD~10" {
+            return .Err("T33-1 FAIL: expected '--base HEAD~10', got '${s1}'")
+        }
+        let s2 = build_finding_next_steps_for_base("PY_HTTP_NO_TIMEOUT", "src/client.py", 12u64, "HEAD~10", true)
+        if s2.len() < 3u64 || s2[2] != "bsynth pr-check --base HEAD~10 --changed-lines-only" {
+            return .Err("T33-1 FAIL: expected '--base HEAD~10 --changed-lines-only', got '${s2}'")
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t33-pr-base-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+        std.sys.write_text(dir.join("fetcher.py")?, "import requests\n\ndef fetch_ok(url):\n    return requests.get(url, timeout=5)\n")?
+        let _ = tt_commit_all(repo, "commit 1 clean")?
+        std.sys.write_text(dir.join("notes.txt")?, "step 2\n")?
+        let _ = tt_commit_all(repo, "commit 2 notes")?
+        std.sys.write_text(dir.join("fetcher.py")?, "import requests\n\ndef fetch_ok(url):\n    return requests.get(url, timeout=5)\n\ndef fetch_bad(url):\n    return requests.get(url)\n")?
+        let _ = tt_commit_all(repo, "commit 3 unguarded http")?
+
+        let rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "HEAD~2",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        if !rep.should_fail || rep.findings.is_empty() {
+            return .Err("T33-1 FAIL: expected pr-check --base HEAD~2 to flag fetch_bad:\n${format_pr_check_json(rep)}")
+        }
+        for f in rep.findings {
+            let has_exact = false
+            for step in f.follow_ups {
+                if step.contains("--base main") {
+                    return .Err("T33-1 FAIL: follow_ups leaked hardcoded '--base main': ${step}")
+                }
+                if step == "bsynth pr-check --base HEAD~2" { has_exact = true }
+            }
+            if !has_exact {
+                return .Err("T33-1 FAIL: follow_ups missing 'bsynth pr-check --base HEAD~2': ${f.follow_ups}")
+            }
+        }
+
+        let rep_clo = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "HEAD~2",
+            head_ref: "HEAD",
+            include_dirty: false,
+            changed_lines_only: true,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+        if rep_clo.findings.is_empty() {
+            return .Err("T33-1 FAIL: expected --changed-lines-only finding:\n${format_pr_check_json(rep_clo)}")
+        }
+        for f in rep_clo.findings {
+            let has_clo = false
+            for step in f.next_steps {
+                if step.contains("--base main") {
+                    return .Err("T33-1 FAIL: next_steps leaked hardcoded '--base main': ${step}")
+                }
+                if step == "bsynth pr-check --base HEAD~2 --changed-lines-only" { has_clo = true }
+            }
+            if !has_clo {
+                return .Err("T33-1 FAIL: next_steps missing '--base HEAD~2 --changed-lines-only': ${f.next_steps}")
+            }
+        }
+        .Ok("pr-check threads actual --base and --changed-lines-only into follow_ups/next_steps")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t33_2_dict_get_vs_http_no_timeout() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t33-http-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_py = "def attach_items(repo, snapshots, region):\n    requests = repo.requests_for(snapshots, region)\n    cfg = {'mode': 'fast'}\n    http = repo.cache_map()\n    out = []\n    for sku, items in snapshots.items():\n        for item in items:\n            found = requests.get((sku, item['key'], item['rev']), [])\n            mode = cfg.get('mode', 'default')\n            cached = http.get('https://cache.local/k') or {}\n            out.append((found, mode, cached))\n    return out\n\ndef read_session_dict(session, db_session, user_id):\n    uid = session.get('user_id')\n    row = db_session.get(Account, user_id)\n    return uid, row\n\ndef safe_http_calls(url):\n    import requests, httpx\n    r1 = requests.get(url, timeout=(5, 15))\n    client = httpx.Client(timeout=10.0)\n    r2 = client.get(url)\n    return r1, r2\n"
+        let bad_py = "import requests, httpx\n\ndef unguarded_http_calls(url):\n    a = requests.get(url)\n    b = httpx.get(url)\n    session = requests.Session()\n    c = session.get(url)\n    return a, b, c\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_dict_lookup.py", clean_py),
+            ("bad_http_calls.py", bad_py),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+        let bad_hits: u64 = 0u64
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T33-2 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_http_calls.py" && f.hazard == "PY_HTTP_NO_TIMEOUT" {
+                bad_hits += 1u64
+            }
+        }
+        if bad_hits != 3u64 {
+            return .Err("T33-2 FAIL: expected 3 PY_HTTP_NO_TIMEOUT catches (requests/httpx/session), got ${bad_hits}:\n${format_scan_text(rep)}")
+        }
+        .Ok("Dict .get(...) lookups produce 0 HTTP FPs while requests/httpx/session without timeout stay 100% caught")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t33_3_vue_async_staleness_guards() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t33-vue-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch, onUnmounted } from 'vue'\nconst props = defineProps<{ itemId: string }>()\nconst summary = ref<any>(null)\nconst metrics = ref<any>(null)\nconst rows = ref<any[]>([])\nconst open = ref(false)\nlet turn = 0\n\nwatch([() => props.itemId], ([id], _, cleanup) => {\n  let current = true\n  cleanup(() => { current = false })\n  apiCache.load(id, () => fetchSummary(id)).then(ans => {\n    if (current) { summary.value = ans }\n  })\n})\n\nwatch(open, async (shown, _prev, onCleanup) => {\n  if (!shown) return\n  let current = true\n  onCleanup(() => { current = false })\n  const ans = await fetchMetrics(props.itemId)\n  if (!current) return\n  metrics.value = ans\n})\n\nasync function reloadRows() {\n  const mine = ++turn\n  const ans = await fetchRows(props.itemId)\n  if (mine !== turn) return\n  rows.value = ans\n}\n\nonUnmounted(() => { turn++ })\n</script>\n"
+        let bad_vue = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, watch } from 'vue'\nconst props = defineProps<{ itemId: string; tab: string }>()\nconst summary = ref<any>(null)\nconst rows = ref<any[]>([])\n\nwatch(() => props.itemId, async (id) => {\n  const current = await fetchSummary(id)\n  if (current) { summary.value = current }\n})\n\nwatch(() => props.tab, (tab) => {\n  apiClient.get('/api/rows/' + tab).then(res => {\n    rows.value = res\n  })\n})\n</script>\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_guarded_card.vue", clean_vue),
+            ("bad_unguarded_card.vue", bad_vue),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+        let bad_hits: u64 = 0u64
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T33-3 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_unguarded_card.vue" && (f.hazard == "VUE_ASYNC_RACE" || f.hazard == "STALE_ASYNC_RESPONSE") {
+                bad_hits += 1u64
+            }
+        }
+        if bad_hits < 2u64 {
+            return .Err("T33-3 FAIL: expected >= 2 unguarded Vue async catches, got ${bad_hits}:\n${format_scan_text(rep)}")
+        }
+        .Ok("Guarded Vue watch cleanup/current/++turn patterns produce 0 FPs while unguarded watches stay 100% caught")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t33_4_upstream_for_update_and_precision_controls() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t33-sql-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean_py = "import sys\n_COLS = 'id, state'\n_COND = 'id = %(id)s'\n\ndef approve_inline(conn, order_id):\n    row = conn.execute(\"SELECT state FROM orders WHERE id = %s FOR UPDATE\", (order_id,)).fetchone()\n    if not row or row[0] != 'open':\n        return\n    conn.execute(\"UPDATE orders SET state = 'approved' WHERE id = %s\", (order_id,))\n\ndef _ticket_rows(conn, where_clause, **values):\n    with conn.cursor() as cur:\n        return cur.execute(f\"SELECT {_COLS} FROM tickets WHERE {where_clause}\", values).fetchall()\n\ndef lock_ticket(conn, ticket_id):\n    return _ticket_rows(conn, \"id = %(id)s FOR UPDATE\", id=ticket_id)\n\ndef approve_ticket(conn, ticket):\n    conn.execute(\"UPDATE tickets SET state = 'approved' WHERE id = %s\", (ticket.id,))\n\ndef upsert_state(conn, key, val):\n    conn.execute(\n        \"INSERT INTO job_state (k, status) VALUES (%s, %s) ON CONFLICT (k) DO UPDATE SET status = EXCLUDED.status\",\n        (key, val),\n    )\n    conn.execute(\"SELECT pg_advisory_xact_lock(hashtext(%s))\", (f\"job:{key}:{val}\",))\n    conn.execute(f\"SELECT {_COLS} FROM tickets WHERE {_COND}\", {\"id\": key})\n\ndef non_db_exec(runner):\n    op = sys.argv[1]\n    runner.execute(op, dry_run=True)\n\ndef intentional_noqa():\n    try:\n        probe()\n    except Exception:  # noqa: BLE001\n        pass\n"
+        let clean_sql = "BEGIN;\nSELECT state FROM invoices WHERE id = $1 FOR UPDATE;\nUPDATE invoices SET state = 'paid' WHERE id = $1;\nCOMMIT;\n"
+        let clean_sw = "export async function storeEntry(key: string, res: Response, epoch: number) {\n  const cache = await caches.open('media-v1')\n  await cache.put(key, res)\n  if (epoch !== currentEpoch) {\n    await cache.delete(key).catch(() => undefined)\n  }\n}\nexport async function purgeCaches(cacheStorage: CacheStorage, names: string[], reportError: any) {\n  try {\n    await Promise.all(names.map(n => cacheStorage.delete(n)))\n  } catch (err) {\n    reportError('purge', err)\n  }\n}\n"
+        let clean_blood = "namespace help_doc\nconst HELP_TEXT: str = \"\"\"\n  embed  Uses os.fork() pool and os.path.realpath(python_exe)\n  c.execute('DELETE FROM scratch_items')\n\"\"\"\npub fn show() -> str { HELP_TEXT.clone() }\n"
+        let bad_py = "def unlocked_cancel(conn, order_id):\n    conn.execute(\"UPDATE orders SET state = 'cancelled' WHERE id = %s\", (order_id,))\n\ndef wrong_table_lock(conn, order_id):\n    conn.execute(\"SELECT id FROM customers WHERE id = %s FOR UPDATE\", (order_id,))\n    conn.execute(\"UPDATE orders SET state = 'failed' WHERE id = %s\", (order_id,))\n\ndef lock_after_update(conn, order_id):\n    conn.execute(\"UPDATE orders SET state = 'done' WHERE id = %s\", (order_id,))\n    conn.execute(\"SELECT id FROM orders WHERE id = %s FOR UPDATE\", (order_id,))\n\ndef unsafe_sqli(cursor, user_email):\n    cursor.execute(f\"SELECT id FROM accounts WHERE email = '{user_email}'\")\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("clean_for_update.py", clean_py),
+            ("clean_for_update.sql", clean_sql),
+            ("clean_sw_rollback.ts", clean_sw),
+            ("clean_blood_multiline.blood", clean_blood),
+            ("bad_unlocked_updates.py", bad_py),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+        let bad_sql_upd: u64 = 0u64
+        let bad_sqli: u64 = 0u64
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T33-4 FP on ${f.file}:${f.line}: ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_unlocked_updates.py" && f.hazard == "NON_TERMINAL_SQL_UPDATE" { bad_sql_upd += 1u64 }
+            if f.file == "bad_unlocked_updates.py" && f.hazard == "PY_SQL_FSTRING_INJECT" { bad_sqli += 1u64 }
+        }
+        if bad_sql_upd != 3u64 || bad_sqli != 1u64 {
+            return .Err("T33-4 FAIL: expected 3 NON_TERMINAL_SQL_UPDATE + 1 PY_SQL_FSTRING_INJECT, got upd=${bad_sql_upd} sqli=${bad_sqli}:\n${format_scan_text(rep)}")
+        }
+        .Ok("Upstream FOR UPDATE, ON CONFLICT DO UPDATE, parameterized 2nd-arg f-strings, SW rollback & Blood multiline strings verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn torture_33_stress2_precision_and_pr_base() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    if t33_1_pr_check_threads_base_and_changed_lines_only() is .Err(e) { return .Err(e) }
+    if t33_2_dict_get_vs_http_no_timeout() is .Err(e) { return .Err(e) }
+    if t33_3_vue_async_staleness_guards() is .Err(e) { return .Err(e) }
+    if t33_4_upstream_for_update_and_precision_controls() is .Err(e) { return .Err(e) }
+    .Ok("All Torture #33 Stress Test #2 regressions (pr-check --base threading, dict .get vs HTTP, Vue cleanup/current/++turn guards, upstream FOR UPDATE & precision controls) verified with 0 FPs")
+}
+
+test "torture_33_1_pr_check_threads_base_and_changed_lines_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t33_1_pr_check_threads_base_and_changed_lines_only()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_33_2_dict_get_vs_http_no_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t33_2_dict_get_vs_http_no_timeout()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_33_3_vue_async_staleness_guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t33_3_vue_async_staleness_guards()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "torture_33_4_upstream_for_update_and_precision_controls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t33_4_upstream_for_update_and_precision_controls()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}

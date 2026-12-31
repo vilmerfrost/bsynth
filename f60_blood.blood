@@ -40,6 +40,8 @@ priv fn f60_blood_might_have_hazard(text: str) -> bool {
 
 priv fn f60_is_test_block(rel_file: str, blk: FnBlock, body_low: str) -> bool {
     if is_fixture_path(rel_file) { return true }
+    let base = to_ascii_lower(path_basename(rel_file))
+    if base == "torture.blood" || base.starts_with("torture_") { return true }
     let nm = to_ascii_lower(blk.name)
     if nm == "test" || nm.starts_with("test ") || nm.starts_with("test_") || nm.starts_with("torture_") {
         return true

@@ -607,6 +607,10 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
         "onwatchercleanup(",
         "oninvalidate(",
         "onscopedispose(",
+        "registercleanup(",
+        "cleanup(() =>",
+        "cleanup(()=>",
+        "cleanup(function",
         "singleflight",
         "switchmap",
         "takelatest",
@@ -620,6 +624,14 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
     ]) {
         return true
     }
+
+    // Track whether a local boolean staleness flag `current` / `isCurrent` is explicitly flipped to `false`
+    // (e.g. `let current = true; cleanup(() => { current = false })`) so we never confuse a fetched
+    // object named `current` (`const current = await fetchItem(); if (current) ...`) with a cancel guard.
+    let has_current_flag_flip = has_any_marker(full_no_str, [
+        "current = false", "current=false",
+        "iscurrent = false", "iscurrent=false",
+    ])
 
     // 2. Post-await / `.then` boolean cancellation flag OR sequence/request-ID comparison.
     let seen_async = false
@@ -649,6 +661,12 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
         ]) {
             return true
         }
+        if has_current_flag_flip && has_any_marker(low, [
+            "!current", "if (current)", "if(current)", "if (current ", "if(current ", "current &&",
+            "!iscurrent", "if (iscurrent)", "if(iscurrent)", "if (iscurrent ", "if(iscurrent ", "iscurrent &&",
+        ]) {
+            return true
+        }
         // Comparison guard (`!==`, `!=`, `===`, `==`, `<`, `>`) after await.
         let has_cmp = has_any_marker(low, ["!==", "!=", "===", "==", " < ", " > "])
         if has_cmp && !web_line_is_status_or_null_check(low) {
@@ -658,6 +676,7 @@ priv fn web_block_has_stale_guard(lines: Vec<SourceLine>) -> bool {
             if has_any_marker(low, [
                 "seq", "reqid", "requestid", "fetchid", "loadid", "callid", "runid",
                 "generation", "epoch", "nonce", "latest", "current", "active", "version",
+                "revision", "turn",
                 "reqtoken", "fetchtoken", "requesttoken",
                 "token !=", "token!=", "token ==", "token==",
                 "!= token", "!=token", "== token", "==token",

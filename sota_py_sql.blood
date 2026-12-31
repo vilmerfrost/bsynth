@@ -15,7 +15,14 @@ priv fn sota_py_sql_might_have_hazard(text: str, lang: SourceLang) -> bool {
             text.contains("except")
                 || text.contains("requests.")
                 || text.contains("httpx.")
+                || text.contains("aiohttp")
                 || text.contains("urlopen(")
+                || text.contains("http_client.")
+                || text.contains("api_client.")
+                || text.contains("async_client.")
+                || text.contains("session.")
+                || text.contains("http.")
+                || text.contains("client.")
                 || text.contains("create_task(")
                 || text.contains(".submit(")
                 || text.contains("execute(")
@@ -183,6 +190,7 @@ priv fn sota_py_has_intentional_comment(raw_line: str) -> bool {
         "intentional", "cleanup", "best-effort", "best effort", "ignore", "ignored",
         "optional", "expected", "harmless", "benign", "suppress", "no-op", "noop",
         "bsynth-ok", "fallback", "shutdown", "close",
+        "noqa: ble001", "noqa: e722", "noqa:ble001", "noqa:e722",
     ])
 }
 
@@ -270,22 +278,163 @@ priv fn analyze_py_silent_except(
 }
 
 // ============================================================================
-// 3. PY_HTTP_NO_TIMEOUT (requests / httpx / urllib.request.urlopen without timeout=)
+// 3. PY_HTTP_NO_TIMEOUT (requests / httpx / urllib.request.urlopen / HTTP clients without timeout=)
 // ============================================================================
 
-priv fn sota_find_py_http_call(stripped: str) -> Option<(str, u64)> {
-    for call in [
-        "requests.get(", "requests.post(", "requests.put(", "requests.patch(",
-        "requests.delete(", "requests.head(", "requests.options(", "requests.request(",
-        "httpx.get(", "httpx.post(", "httpx.put(", "httpx.patch(",
-        "httpx.delete(", "httpx.head(", "httpx.request(",
-        "urllib.request.urlopen(", "urlopen(",
-    ] {
+priv fn sota_split_top_level_args(args_paren: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if args_paren.len() < 2u64 || args_paren.byte(0u64) != 40u8 { return out }
+    let end_idx = if args_paren.byte(args_paren.len() - 1u64) == 41u8 { args_paren.len() - 1u64 } else { args_paren.len() }
+    let inner = args_paren[1..end_idx]
+    let n = inner.len()
+    let depth: i64 = 0i64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let start: u64 = 0u64
+    for i in 0..n {
+        let b = inner.byte(i)
+        if esc { esc = false; continue }
+        if (in_sq || in_dq) && b == 92u8 { esc = true; continue }
+        if b == 39u8 && !in_dq { in_sq = !in_sq; continue }
+        if b == 34u8 && !in_sq { in_dq = !in_dq; continue }
+        if !in_sq && !in_dq {
+            if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
+            else if b == 41u8 || b == 93u8 || b == 125u8 { depth -= 1i64 }
+            else if b == 44u8 && depth == 0i64 {
+                let part = inner[start..i].trim()
+                if !part.is_empty() { out.push(part) }
+                start = i + 1u64
+            }
+        }
+    }
+    if start < n {
+        let tail = inner[start..n].trim()
+        if !tail.is_empty() { out.push(tail) }
+    }
+    out
+}
+
+priv fn sota_py_arg_is_kwarg(arg: str) -> bool {
+    let stripped = strip_string_literals(arg)
+    let depth: i64 = 0i64
+    for i in 0..stripped.len() {
+        let b = stripped.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0i64 { depth -= 1i64 } }
+        else if b == 61u8 && depth == 0i64 && web_is_single_assign_at(stripped, i) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sota_py_arg_is_explicit_url(arg: str) -> bool {
+    let low = to_ascii_lower(arg.trim())
+    has_any_marker(low, [
+        "http://", "https://", "url=", "url =",
+    ])
+}
+
+priv fn sota_py_arg_looks_like_url_or_endpoint(arg: str) -> bool {
+    let t = arg.trim()
+    if t.is_empty() { return false }
+    if sota_py_arg_is_explicit_url(t) { return true }
+    let low = to_ascii_lower(t)
+    if low.starts_with("\"/") || low.starts_with("'/") || low.starts_with("f\"/") || low.starts_with("f'/") {
+        return true
+    }
+    let stripped_low = to_ascii_lower(strip_string_literals(t))
+    has_any_marker(stripped_low, [
+        "url", "endpoint", "uri", "href", "target_url", "api_url", "base_url", "request_url",
+    ])
+}
+
+priv fn sota_py_get_is_dict_lookup(pos_args: Vec<str>, explicit_url: bool) -> bool {
+    if explicit_url { return false }
+    if pos_args.is_empty() { return true }
+    let a0 = pos_args[0].trim()
+    // Tuple/list/dict/numeric/boolean keys are NEVER HTTP URLs.
+    if a0.starts_with("(") || a0.starts_with("[") || a0.starts_with("{") {
+        return true
+    }
+    if a0 == "None" || a0 == "True" || a0 == "False" { return true }
+    if !a0.is_empty() && a0.byte(0u64) >= 48u8 && a0.byte(0u64) <= 57u8 { return true }
+    if pos_args.len() >= 2u64 {
+        let a1 = pos_args[1].trim()
+        if a1 == "[]" || a1 == "()" || a1 == "{}" || a1 == "\"\"" || a1 == "''"
+            || a1 == "0" || a1 == "False" || a1 == "True" || a1 == "None" || a1 == "set()"
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sota_is_named_http_client_recv(recv_low: str) -> bool {
+    recv_low == "session" || recv_low == "http_client" || recv_low == "api_client"
+        || recv_low == "async_client" || recv_low == "http" || recv_low == "client"
+}
+
+priv fn sota_is_http_client_ctor(rhs_low: str) -> bool {
+    has_any_marker(rhs_low, [
+        "requests.session(", "httpx.client(", "httpx.asyncclient(",
+        "aiohttp.clientsession(", "urllib3.poolmanager(",
+    ])
+}
+
+priv fn sota_collect_py_def_params(def_code: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(lp) = find_substr(def_code, "(") else { return out }
+    let end = match find_substr(def_code[lp..def_code.len()], ")") {
+        .Some(rp) => lp + rp,
+        .None => def_code.len(),
+    }
+    let inner = def_code[(lp + 1u64)..end].clone()
+    for part in inner.split(",") {
+        let p = part.trim()
+        while p.starts_with("*") { p = p[1..p.len()].trim() }
+        if find_substr(p, ":") is .Some(cp) { p = p[0..cp].trim() }
+        if find_substr(p, "=") is .Some(ep) { p = p[0..ep].trim() }
+        if !p.is_empty() && !p.contains(" ") { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn sota_find_py_http_call(
+    stripped: str,
+    http_client_vars: Vec<str>,
+) -> Option<(str, str, str)> {
+    // 1. Direct urllib urlopen calls
+    for call in ["urllib.request.urlopen(", "urlopen("] {
         if find_substr(stripped, call) is .Some(pos) {
             let left_ok = pos == 0u64 || (!is_ident_byte(stripped.byte(pos - 1u64)) && stripped.byte(pos - 1u64) != 46u8)
             if left_ok {
-                return .Some((call[0..(call.len() - 1u64)].clone(), pos + call.len() - 1u64))
+                let cname = call[0..(call.len() - 1u64)].clone()
+                return .Some(("urllib", "urlopen", cname))
             }
+        }
+    }
+    // 2. `<recv>.<verb>(` calls
+    let slen = stripped.len()
+    for verb in ["get", "post", "put", "patch", "delete", "head", "options", "request"] {
+        let needle = ".${verb}("
+        let nlen = needle.len()
+        let pos: u64 = 0u64
+        while pos + nlen <= slen {
+            let .Some(rel) = find_substr(stripped[pos..slen], needle) else { break }
+            let dot_pos = pos + rel
+            let recv_full = extract_receiver_before(stripped, dot_pos)
+            let parts = recv_full.split(".")
+            let leaf = if parts.is_empty() { recv_full.clone() } else { parts[parts.len() - 1u64].clone() }
+            let leaf_low = to_ascii_lower(leaf)
+            let is_direct = recv_full == "requests" || recv_full == "httpx"
+            let is_tracked = http_client_vars.contains(recv_full) || http_client_vars.contains(leaf)
+            let is_named = sota_is_named_http_client_recv(leaf_low)
+            if is_direct || is_tracked || is_named {
+                return .Some((recv_full.clone(), verb.clone(), "${recv_full}.${verb}"))
+            }
+            pos = dot_pos + nlen
         }
     }
     .None
@@ -328,28 +477,7 @@ priv fn sota_collect_py_call_args(slines: Vec<SourceLine>, start_idx: u64, open_
 }
 
 priv fn sota_count_top_level_args(args_paren: str) -> u64 {
-    if args_paren.len() < 2u64 || args_paren.byte(0u64) != 40u8 { return 0u64 }
-    let end_idx = if args_paren.byte(args_paren.len() - 1u64) == 41u8 { args_paren.len() - 1u64 } else { args_paren.len() }
-    let inner = args_paren[1..end_idx].trim()
-    if inner.is_empty() { return 0u64 }
-    let count: u64 = 1u64
-    let depth: i64 = 0i64
-    let in_sq = false
-    let in_dq = false
-    let esc = false
-    for i in 0..inner.len() {
-        let b = inner.byte(i)
-        if esc { esc = false; continue }
-        if (in_sq || in_dq) && b == 92u8 { esc = true; continue }
-        if b == 39u8 && !in_dq { in_sq = !in_sq; continue }
-        if b == 34u8 && !in_sq { in_dq = !in_dq; continue }
-        if !in_sq && !in_dq {
-            if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
-            else if b == 41u8 || b == 93u8 || b == 125u8 { depth -= 1i64 }
-            else if b == 44u8 && depth == 0i64 { count += 1u64 }
-        }
-    }
-    count
+    sota_split_top_level_args(args_paren).len()
 }
 
 priv fn analyze_py_http_no_timeout(
@@ -357,28 +485,141 @@ priv fn analyze_py_http_no_timeout(
     raw_text: str,
     mut out: Vec<RawFinding>,
 ) {
-    if !raw_text.contains("requests.") && !raw_text.contains("httpx.") && !raw_text.contains("urlopen(") {
+    if !raw_text.contains("requests.") && !raw_text.contains("httpx.") && !raw_text.contains("urlopen(")
+        && !raw_text.contains("aiohttp") && !raw_text.contains("http_client.")
+        && !raw_text.contains("api_client.") && !raw_text.contains("async_client.")
+        && !raw_text.contains("session.") && !raw_text.contains("http.") && !raw_text.contains("client.")
+    {
         return
     }
+    let file_has_http_import = raw_text.contains("import requests") || raw_text.contains("from requests")
+        || raw_text.contains("import httpx") || raw_text.contains("from httpx")
+        || raw_text.contains("import aiohttp") || raw_text.contains("from aiohttp")
+        || raw_text.contains("import urllib") || raw_text.contains("from urllib")
+
     let slines = f58_clean_lines(raw_text, .Python)
     let fn_name = "<module>"
+    let http_client_vars = Vec.new<str>()
+    let http_client_with_timeout = Vec.new<str>()
+    let shadowed_non_http = Vec.new<str>()
+
     for i in 0..slines.len() {
         let ln = slines[i]
         if detect_fn_header(ln.code, .Python) is .Some(nm) {
             fn_name = nm
+            http_client_vars = Vec.new<str>()
+            http_client_with_timeout = Vec.new<str>()
+            shadowed_non_http = Vec.new<str>()
+            // Parameters named `requests` / `httpx` shadow the library module unless imported & untyped.
+            for p in sota_collect_py_def_params(ln.code) {
+                if (p == "requests" || p == "httpx") && !shadowed_non_http.contains(p) {
+                    shadowed_non_http.push(p.clone())
+                }
+            }
         }
         let stripped = strip_string_literals(ln.code)
-        let .Some((call_name, _)) = sota_find_py_http_call(stripped) else { continue }
-        // Locate exact open paren in unstripped code
+        let trimmed_s = stripped.trim()
+        // Track `with requests.Session() as s:` / `async with httpx.AsyncClient() as client:`
+        let low_s = to_ascii_lower(trimmed_s)
+        if (low_s.starts_with("with ") || low_s.starts_with("async with ")) && sota_is_http_client_ctor(low_s) {
+            if find_substr(trimmed_s, " as ") is .Some(ap) {
+                let v = extract_ident_after(trimmed_s, ap + 4u64)
+                if !v.is_empty() {
+                    if low_s.contains("timeout=") || low_s.contains("timeout =") {
+                        if !http_client_with_timeout.contains(v) { http_client_with_timeout.push(v) }
+                    } else if !http_client_vars.contains(v) {
+                        http_client_vars.push(v)
+                    }
+                }
+            }
+        }
+        // Track assignments (`requests = image_reviews.requests_for(...)` vs `session = requests.Session()`).
+        if !trimmed_s.starts_with("if ") && !trimmed_s.starts_with("elif ") && !trimmed_s.starts_with("return ")
+            && !trimmed_s.starts_with("def ") && !trimmed_s.starts_with("async def ")
+            && find_substr(trimmed_s, "=") is .Some(eq) && web_is_single_assign_at(trimmed_s, eq)
+        {
+            let lhs_raw = trimmed_s[0..eq].trim()
+            if find_substr(lhs_raw, ":") is .Some(cp) { lhs_raw = lhs_raw[0..cp].trim() }
+            if !lhs_raw.is_empty() && !lhs_raw.contains("(") && !lhs_raw.contains("[") && !lhs_raw.contains(",") && !lhs_raw.contains(" ") {
+                let rhs_low = to_ascii_lower(trimmed_s[(eq + 1u64)..trimmed_s.len()].trim())
+                if sota_is_http_client_ctor(rhs_low) {
+                    if rhs_low.contains("timeout=") || rhs_low.contains("timeout =") {
+                        if !http_client_with_timeout.contains(lhs_raw) { http_client_with_timeout.push(lhs_raw.clone()) }
+                    } else if !http_client_vars.contains(lhs_raw) {
+                        http_client_vars.push(lhs_raw.clone())
+                    }
+                } else {
+                    let llow = to_ascii_lower(lhs_raw)
+                    if (llow == "requests" || llow == "httpx" || sota_is_named_http_client_recv(llow))
+                        && !shadowed_non_http.contains(lhs_raw)
+                    {
+                        shadowed_non_http.push(lhs_raw.clone())
+                    }
+                }
+            }
+        }
+        if trimmed_s.starts_with("for ") {
+            let fv = extract_ident_after(trimmed_s, 4u64)
+            if (fv == "requests" || fv == "httpx") && !shadowed_non_http.contains(fv) {
+                shadowed_non_http.push(fv)
+            }
+        }
+
+        let .Some((recv, verb, call_name)) = sota_find_py_http_call(stripped, http_client_vars) else { continue }
         let .Some(rpos) = find_substr(ln.code, "${call_name}(") else { continue }
         let args_raw = sota_collect_py_call_args(slines, i, rpos + call_name.len())
         let args_stripped = to_ascii_lower(strip_string_literals(args_raw))
         if args_stripped.contains("timeout=") || args_stripped.contains("timeout =") || args_stripped.contains("**") {
             continue
         }
+        let all_args = sota_split_top_level_args(args_raw)
+        let pos_args = Vec.new<str>()
+        let explicit_url = false
+        for a in all_args {
+            if sota_py_arg_is_explicit_url(a) { explicit_url = true }
+            if !sota_py_arg_is_kwarg(a) { pos_args.push(a.clone()) }
+        }
         // `urlopen(url, data, timeout)` accepts a 3rd positional timeout argument.
-        if (call_name == "urlopen" || call_name == "urllib.request.urlopen") && sota_count_top_level_args(args_raw) >= 3u64 {
+        if (call_name == "urlopen" || call_name == "urllib.request.urlopen") && all_args.len() >= 3u64 {
             continue
+        }
+        let recv_parts = recv.split(".")
+        let recv_leaf = if recv_parts.is_empty() { recv.clone() } else { recv_parts[recv_parts.len() - 1u64].clone() }
+        // Skip clients constructed with a default `timeout=` (e.g. `httpx.Client(timeout=10)`).
+        if http_client_with_timeout.contains(recv) || http_client_with_timeout.contains(recv_leaf) {
+            continue
+        }
+        // Skip locally shadowed non-HTTP variables (e.g. `requests = load_map(); requests.get(k, [])`
+        // or `http = cache_map(); http.get('https://...')`).
+        if shadowed_non_http.contains(recv) || shadowed_non_http.contains(recv_leaf) {
+            continue
+        }
+        // Reject dictionary `.get(key, default)` lookups (tuple key, non-mapping default, or `.get(k) or {}` idiom).
+        if verb == "get" {
+            if sota_py_get_is_dict_lookup(pos_args, explicit_url) {
+                continue
+            }
+            let tail_after_call = ln.code[rpos..ln.code.len()]
+            if has_any_marker(tail_after_call, [") or {}", ") or []", ") or \"\"", ") or ''", ") or ()"]) {
+                continue
+            }
+        }
+        // For generic client names (`session`, `client`, `http`, `http_client`, `api_client`, `async_client`)
+        // that were NOT explicitly created from `requests.Session()`/`httpx.Client()`, require an unmistakable
+        // URL/endpoint signal (never flag Flask `session.get("user_id")`, SQLAlchemy `session.get(Model, pk)`,
+        // or dict caches like `http.get(url) or {}`).
+        let is_direct_lib = recv == "requests" || recv == "httpx" || recv == "urllib"
+        let is_tracked = http_client_vars.contains(recv) || http_client_vars.contains(recv_leaf)
+        if !is_direct_lib && !is_tracked {
+            let first_arg = if pos_args.is_empty() { "" } else { pos_args[0].clone() }
+            let looks_url = explicit_url || sota_py_arg_looks_like_url_or_endpoint(first_arg)
+            if !looks_url {
+                continue
+            }
+            let leaf_low = to_ascii_lower(recv_leaf)
+            if (leaf_low == "http" || leaf_low == "client") && !explicit_url && !file_has_http_import {
+                continue
+            }
         }
         out.push(RawFinding {
             kind: .PyHttpNoTimeout,
@@ -425,21 +666,44 @@ priv fn sota_is_all_caps_const(expr: str) -> bool {
     has_alpha
 }
 
+priv fn sota_is_pure_int_literal(t: str) -> bool {
+    if t.is_empty() { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !(b >= 48u8 && b <= 57u8) && b != 95u8 { return false }
+    }
+    true
+}
+
 priv fn sota_is_safe_sql_interp_expr(expr: str, fn_ctx_low: str) -> bool {
     let t = expr.trim()
     if t.is_empty() { return true }
     if sota_is_all_caps_const(t) { return true }
+    if sota_is_pure_int_literal(t) { return true }
     let low = to_ascii_lower(t)
     if has_any_marker(low, [
         "sql.identifier(", "quote_ident(", "sql_ident(", "safe_ident(", "validate_ident(",
         "placeholders", "placeholder", "in_clause", "where_clause", "where_sql",
         "set_clause", "order_clause", "order_by_sql", "columns_sql", "select_cols",
         "table_name", "schema_name", "col_name", "column_name",
+        "limit_sql", "marks_sql",
     ]) {
         return true
     }
-    if low == "table" || low == "schema" || low == "cols" || low == "columns" || low == "fields" {
+    if low == "table" || low == "schema" || low == "cols" || low == "columns" || low == "fields"
+        || low == "marks" || low == "slots"
+    {
         return true
+    }
+    // Safe placeholder/constant column joins: `", ".join(_PIN_COLUMNS)` or `", ".join("?" for ...)`
+    if low.contains(".join(") {
+        if has_any_marker(t, ["\"?\"", "'?'", "\"%s\"", "'%s'", " = %s", " = ?"]) {
+            return true
+        }
+        if find_substr(t, ".join(") is .Some(jp) {
+            let arg = extract_first_arg_expr(t, jp + 5u64)
+            if sota_is_all_caps_const(arg) { return true }
+        }
     }
     // Check if the interpolated variable is explicitly checked against an allowlist in the same function
     if has_any_marker(fn_ctx_low, ["allowed_", "valid_", "whitelist", "allowlist"])
@@ -450,8 +714,79 @@ priv fn sota_is_safe_sql_interp_expr(expr: str, fn_ctx_low: str) -> bool {
     false
 }
 
+/// Scans ONLY actual Python f-string literals inside `sql_arg` for unsafe `{expr}` interpolations.
+priv fn sota_find_unsafe_fstring_expr_in_sql(sql_arg: str, fn_ctx_low: str) -> Option<str> {
+    let n = sql_arg.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = sql_arg.byte(i)
+        // Detect string literal opening (`"`, `'`, `"""`, `'''`) and whether it has an `f`/`F` prefix.
+        if b == 34u8 || b == 39u8 {
+            let is_fstr = false
+            let p = i
+            while p > 0u64 && p + 3u64 > i {
+                let pb = sql_arg.byte(p - 1u64)
+                if pb == 102u8 || pb == 70u8 { is_fstr = true; p -= 1u64; continue }
+                if pb == 114u8 || pb == 82u8 || pb == 117u8 || pb == 85u8 || pb == 98u8 || pb == 66u8 { p -= 1u64; continue }
+                break
+            }
+            if is_fstr && p > 0u64 && is_ident_byte(sql_arg.byte(p - 1u64)) {
+                is_fstr = false
+            }
+            let is_triple = i + 2u64 < n && sql_arg.byte(i + 1u64) == b && sql_arg.byte(i + 2u64) == b
+            let j = if is_triple { i + 3u64 } else { i + 1u64 }
+            let esc = false
+            while j < n {
+                let cb = sql_arg.byte(j)
+                if esc { esc = false; j += 1u64; continue }
+                if cb == 92u8 { esc = true; j += 1u64; continue }
+                if is_triple {
+                    if cb == b && j + 2u64 < n && sql_arg.byte(j + 1u64) == b && sql_arg.byte(j + 2u64) == b {
+                        j += 3u64
+                        break
+                    }
+                } else if cb == b {
+                    j += 1u64
+                    break
+                }
+                if is_fstr && cb == 123u8 {
+                    if j + 1u64 < n && sql_arg.byte(j + 1u64) == 123u8 { j += 2u64; continue }
+                    let depth: i64 = 1i64
+                    let k = j + 1u64
+                    while k < n && depth > 0i64 {
+                        let kb = sql_arg.byte(k)
+                        if kb == 123u8 { depth += 1i64 }
+                        else if kb == 125u8 { depth -= 1i64 }
+                        if depth > 0i64 { k += 1u64 }
+                    }
+                    if depth == 0i64 && k > j + 1u64 {
+                        let expr = sql_arg[(j + 1u64)..k].trim()
+                        let quoted_val = (j > 0u64 && (sql_arg.byte(j - 1u64) == 39u8 || sql_arg.byte(j - 1u64) == 37u8))
+                            || (k + 1u64 < n && (sql_arg.byte(k + 1u64) == 39u8 || sql_arg.byte(k + 1u64) == 37u8))
+                        if quoted_val || !sota_is_safe_sql_interp_expr(expr, fn_ctx_low) {
+                            return .Some("{${redact_secret_snippet(expr)}}")
+                        }
+                        j = k + 1u64
+                        continue
+                    }
+                }
+                j += 1u64
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn sota_has_unsafe_fstring_sql(buf: str, fn_ctx_low: str) -> Option<str> {
-    let low = to_ascii_lower(buf)
+    // Inspect ONLY the 1st argument (the SQL query expression) of `.execute(sql, params)` so
+    // f-strings or dict literals inside the 2nd parameter tuple/dict NEVER false-positive!
+    let top_args = sota_split_top_level_args(buf)
+    let sql_arg = if top_args.is_empty() { buf.clone() } else { top_args[0].clone() }
+
+    let low = to_ascii_lower(sql_arg)
     // Must contain a real SQL verb
     let has_sql_verb = f58_find_sql_word(low, "select").is_some()
         || f58_find_sql_word(low, "insert").is_some()
@@ -459,35 +794,14 @@ priv fn sota_has_unsafe_fstring_sql(buf: str, fn_ctx_low: str) -> Option<str> {
         || f58_find_sql_word(low, "delete").is_some()
     if !has_sql_verb { return .None }
 
-    // 1. Python f-string `f"` / `f'` / `f"""` / `f'''` with `{...}` interpolation
-    let is_fstr = buf.contains("f\"") || buf.contains("f'") || buf.contains("F\"") || buf.contains("F'")
-        || buf.contains("rf\"") || buf.contains("fr\"") || buf.contains("rf'") || buf.contains("fr'")
-    if is_fstr && buf.contains("{") {
-        let n = buf.len()
-        let i: u64 = 0u64
-        while i < n {
-            if buf.byte(i) == 123u8 {
-                // Skip escaped `{{`
-                if i + 1u64 < n && buf.byte(i + 1u64) == 123u8 { i += 2u64; continue }
-                let j = i + 1u64
-                while j < n && buf.byte(j) != 125u8 { j += 1u64 }
-                if j < n && j > i + 1u64 {
-                    let expr = buf[(i + 1u64)..j].trim()
-                    // Quoted interpolation `'{expr}'` or `%{expr}%` is ALWAYS unsafe even for short names!
-                    let quoted_val = (i > 0u64 && (buf.byte(i - 1u64) == 39u8 || buf.byte(i - 1u64) == 37u8))
-                        || (j + 1u64 < n && (buf.byte(j + 1u64) == 39u8 || buf.byte(j + 1u64) == 37u8))
-                    if quoted_val || !sota_is_safe_sql_interp_expr(expr, fn_ctx_low) {
-                        return .Some("{${redact_secret_snippet(expr)}}")
-                    }
-                    i = j + 1u64
-                    continue
-                }
-            }
-            i += 1u64
+    // 1. Python f-string `f"` / `f'` / `f"""` / `f'''` with `{...}` interpolation inside the SQL query itself
+    if sql_arg.contains("{") {
+        if sota_find_unsafe_fstring_expr_in_sql(sql_arg, fn_ctx_low) is .Some(bad) {
+            return .Some(bad)
         }
     }
 
-    let stripped_buf = strip_string_literals(buf)
+    let stripped_buf = strip_string_literals(sql_arg)
     // 2. `.format(...)` on SQL string inside execute(...) (outside string literals)
     if stripped_buf.contains(".format(") {
         return .Some(".format(...)")
@@ -766,15 +1080,24 @@ priv fn analyze_sql_missing_where(
             continue
         }
         let back_start = i
-        let k = i
-        while k > 0u64 && i - k < 12u64 {
-            k -= 1u64
-            let pc = slines[k].code
-            let plow = to_ascii_lower(pc)
-            if plow.starts_with("def ") || plow.starts_with("async def ") || plow.starts_with("function ") || plow.starts_with("fn ") { break }
-            if pc.contains("\"\"\"") || pc.contains("'''") || pc.contains("`") || pc.contains("(") || f58_sql_has_exec_context(plow) {
-                back_start = k
-                if f58_sql_has_exec_context(plow) { break }
+        let cur_trim = ln.code.trim()
+        let cur_starts_decl = cur_trim.starts_with("let ") || cur_trim.starts_with("const ") || cur_trim.starts_with("var ")
+        let cur_stripped_low = to_ascii_lower(if lang == .JsTs || lang == .Vue { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) })
+        if !cur_starts_decl && !f58_sql_has_exec_context(cur_stripped_low) {
+            let k = i
+            while k > 0u64 && i - k < 12u64 {
+                k -= 1u64
+                let pc = slines[k].code
+                let plow = to_ascii_lower(pc)
+                if plow.starts_with("def ") || plow.starts_with("async def ") || plow.starts_with("function ") || plow.starts_with("fn ")
+                    || plow == "return" || plow.starts_with("return ")
+                {
+                    break
+                }
+                if pc.contains("\"\"\"") || pc.contains("'''") || pc.contains("`") || pc.contains("(") || f58_sql_has_exec_context(plow) {
+                    back_start = k
+                    if f58_sql_has_exec_context(plow) { break }
+                }
             }
         }
         let prev_ctx = if back_start > 0u64 { to_ascii_lower(slines[back_start - 1u64].code) } else { "" }

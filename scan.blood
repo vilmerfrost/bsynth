@@ -1408,6 +1408,99 @@ priv fn strip_block_comments_line(line: str, mut in_block: bool) -> str {
     }
 }
 
+/// Masks interior bytes of Blood multiline triple-quoted (`"""..."""`) and raw (`r#"..."#`)
+/// string literals with spaces so embedded help text or Python/SQL snippets inside Blood
+/// string constants never masquerade as executable Blood calls.
+priv fn mask_blood_multiline_strings_line(line: str, mut in_triple: bool, mut raw_hashes: u64) -> str {
+    if !in_triple && raw_hashes == 0u64 && !line.contains("\"\"\"") && !line.contains("r#") {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let n = line.len()
+    let i: u64 = 0u64
+    let in_dq = false
+    let esc = false
+    while i < n {
+        let b = line.byte(i)
+        if in_triple {
+            if b == 34u8 && i + 2u64 < n && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+                in_triple = false
+                out.push_byte(34u8)
+                i += 3u64
+            } else {
+                out.push_byte(32u8)
+                i += 1u64
+            }
+            continue
+        }
+        if raw_hashes > 0u64 {
+            if b == 34u8 && i + raw_hashes < n {
+                let matched = for h in 1..(raw_hashes + 1u64) {
+                    if line.byte(i + h) != 35u8 { break false }
+                } else {
+                    true
+                }
+                if matched {
+                    out.push_byte(34u8)
+                    i += 1u64 + raw_hashes
+                    raw_hashes = 0u64
+                    continue
+                }
+            }
+            out.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+        if esc {
+            esc = false
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if b == 92u8 { esc = true }
+            else if b == 34u8 { in_dq = false }
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        // Line comment outside strings: preserve rest of line unchanged for strip_line_comment.
+        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+            out.push_str(line[i..n])
+            break
+        }
+        // Triple-quoted Blood string `"""..."""`
+        if b == 34u8 && i + 2u64 < n && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+            in_triple = true
+            out.push_byte(34u8)
+            i += 3u64
+            continue
+        }
+        // Raw Blood string `r#"..."#` / `r##"..."##`
+        if b == 114u8 && (i == 0u64 || !is_ident_byte(line.byte(i - 1u64))) && i + 2u64 < n && line.byte(i + 1u64) == 35u8 {
+            let h: u64 = 0u64
+            let k = i + 1u64
+            while k < n && line.byte(k) == 35u8 { h += 1u64; k += 1u64 }
+            if h > 0u64 && k < n && line.byte(k) == 34u8 {
+                raw_hashes = h
+                out.push_byte(34u8)
+                i = k + 1u64
+                continue
+            }
+        }
+        if b == 34u8 {
+            in_dq = true
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => line.clone(),
+    }
+}
+
 priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
     let blocks = Vec.new<FnBlock>()
     let cur_name = "<module>"
@@ -1420,6 +1513,8 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
     let fn_entry_depth: i64 = 0i64
     let py_triple = 0u8
     let in_block_comment = false
+    let blood_triple = false
+    let blood_raw_hashes: u64 = 0u64
 
     let line_no: u64 = 0u64
     for raw_ln in raw_text.lines() {
@@ -1428,7 +1523,11 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
 
         let no_block = match lang {
             .Rust => strip_block_comments_line(mask_rust_lifetimes(raw_ln), mut in_block_comment),
-            .JsTs | .Blood | .Go | .Vue | .Bicep | .Sql => strip_block_comments_line(raw_ln, mut in_block_comment),
+            .Blood => {
+                let masked = mask_blood_multiline_strings_line(raw_ln, mut blood_triple, mut blood_raw_hashes)
+                strip_block_comments_line(masked, mut in_block_comment)
+            },
+            .JsTs | .Go | .Vue | .Bicep | .Sql => strip_block_comments_line(raw_ln, mut in_block_comment),
             .Python => python_code_line(raw_ln, mut py_triple),
             .GhWorkflow | .Shell => raw_ln.clone(),
         }

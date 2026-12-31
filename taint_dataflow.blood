@@ -359,13 +359,23 @@ priv fn analyze_taint_python(
                     else if stripped_low.contains(".executemany(") { ".executemany(" }
                     else { ".executescript(" }
                 if find_substr(code, exec_tok) is .Some(ep) {
+                    let recv_low = to_ascii_lower(extract_receiver_before(code, ep))
+                    let is_db_recv = has_any_marker(recv_low, [
+                        "cursor", "cur", "conn", "connection", "db", "session", "tx",
+                        "engine", "pool", "sql", "sqlite", "psycopg", "asyncpg", "stmt",
+                        "con", "pg",
+                    ])
                     let first_arg = extract_first_arg_expr(code, ep + exec_tok.len() - 1u64)
-                    if !first_arg.is_empty() && taint_expr_uses_var(first_arg, vars) is .Some(tv) {
+                    let arg_low = to_ascii_lower(first_arg)
+                    let arg_looks_sql = has_any_marker(arg_low, [
+                        "select ", "insert ", "update ", "delete ", "sql", "query", "stmt",
+                    ])
+                    if (is_db_recv || arg_looks_sql) && !first_arg.is_empty() && taint_expr_uses_var(first_arg, vars) is .Some(tv) {
                         // Only flag if first_arg IS the tainted query variable or an f-string/concat using it (NOT a safe parameterized query string!)
                         let arg_is_dynamic = first_arg.trim() == tv.name
                             || first_arg.contains("f\"") || first_arg.contains("f'")
                             || first_arg.contains("+") || first_arg.contains(".format(") || first_arg.contains(" % ")
-                        if arg_is_dynamic && !taint_is_sanitizer_expr(to_ascii_lower(first_arg)) {
+                        if arg_is_dynamic && !taint_is_sanitizer_expr(arg_low) {
                             let full_chain = taint_push_step(tv.chain, "sink", ln.line_no, "cursor.execute", "tainted SQL expression `${redact_secret_snippet(first_arg)}` executed directly")
                             let flow_str = taint_format_chain_summary(full_chain)
                             out.push(RawFinding {

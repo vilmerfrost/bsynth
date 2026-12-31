@@ -408,12 +408,14 @@ fn suggest_fix(f: RawFinding) -> str {
     }
 }
 
-/// POSIX single-quote escapes a CLI path argument when it contains spaces or shell metacharacters.
+/// POSIX single-quote escapes a CLI path or ref argument when it contains spaces or shell metacharacters.
 priv fn shell_quote_arg(s: str) -> str {
     if s.is_empty() { return "''" }
     let safe = for i in 0..s.len() {
         let b = s.byte(i)
+        // Non-leading `~` (e.g. `HEAD~10`) is safe unquoted in POSIX/zsh; leading `~` stays quoted.
         let ok = is_ident_byte(b) || b == 46u8 || b == 47u8 || b == 45u8 || b == 58u8 || b == 64u8 || b == 43u8
+            || (b == 126u8 && i > 0u64)
         if !ok { break false }
     } else {
         true
@@ -423,17 +425,36 @@ priv fn shell_quote_arg(s: str) -> str {
     "'${escaped}'"
 }
 
-/// Builds progressive drill-down `next_steps` commands for any finding.
-priv fn build_finding_next_steps(rule_id: str, file: str, line: u64) -> Vec<str> {
+/// Builds progressive drill-down `next_steps` commands for any finding, threading the
+/// effective `pr-check` base ref and `--changed-lines-only` mode when known.
+priv fn build_finding_next_steps_for_base(
+    rule_id: str,
+    file: str,
+    line: u64,
+    base_ref: str,
+    changed_lines_only: bool,
+) -> Vec<str> {
     let start_ln = if line > 5u64 { line - 5u64 } else { 1u64 }
     let end_ln = line + 15u64
     let safe_file = redact_secret_snippet(file)
     let quoted_file = shell_quote_arg(safe_file)
+    let eff_base = if base_ref.trim().is_empty() { "main" } else { base_ref.trim() }
+    let quoted_base = shell_quote_arg(eff_base)
+    let pr_cmd = if changed_lines_only {
+        "bsynth pr-check --base ${quoted_base} --changed-lines-only"
+    } else {
+        "bsynth pr-check --base ${quoted_base}"
+    }
     [
         "bsynth explain ${rule_id}",
         "bcode read ${quoted_file} --lines ${start_ln}..${end_ln}",
-        "bsynth pr-check --base main",
+        pr_cmd,
     ]
+}
+
+/// Builds progressive drill-down `next_steps` commands for any finding (default `--base main`).
+priv fn build_finding_next_steps(rule_id: str, file: str, line: u64) -> Vec<str> {
+    build_finding_next_steps_for_base(rule_id, file, line, "main", false)
 }
 
 /// The findings of a report as text, the same for `scan` and `pr-check`.

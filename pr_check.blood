@@ -972,6 +972,19 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
     if cfg.max_findings > 0u64 && ordered_findings.len() > cfg.max_findings {
         ordered_findings.truncate(cfg.max_findings)
     }
+    // Thread the resolved `--base` ref (and `--changed-lines-only` when active) into every finding's
+    // drill-down follow-up commands so reruns reproduce the exact same comparison instead of `main`.
+    for fi in 0..ordered_findings.len() {
+        let steps = build_finding_next_steps_for_base(
+            ordered_findings[fi].hazard,
+            ordered_findings[fi].file,
+            ordered_findings[fi].line,
+            resolved_base,
+            cfg.changed_lines_only,
+        )
+        ordered_findings[fi].follow_ups = steps.clone()
+        ordered_findings[fi].next_steps = steps
+    }
     scan_rep.shown_findings = ordered_findings.len()
     scan_rep.findings = ordered_findings
 
