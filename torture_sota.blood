@@ -2557,6 +2557,180 @@ priv fn t34_9_stress5_fencing_lifecycle_alias_redis_cli() -> Result<str, str>
     }
 }
 
+priv fn t34_10_qa6_exact_repro_regressions() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-qa6-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Exact 6-function QA repro file (lines 1..32):
+        //   line 3  (adjacent):    LEASE_WITHOUT_FENCING
+        //   line 7  (nested):      LEASE_WITHOUT_FENCING
+        //   line 12 (consecutive): LEASE_WITHOUT_FENCING
+        //   line 15 (before):      RESOURCE_LEAK_UNRELEASED
+        //   line 20 (after):       RESOURCE_LEAK_UNRELEASED
+        //   line 28 (alias):       0 findings (SAFE!)
+        let repro_py = ""
+        repro_py.push("def adjacent():\n")
+        repro_py.push("    tok = acquire_lease(key, ttl=30)\n")
+        repro_py.push("    metrics.record(version=api_version); store.write(key, data)\n")
+        repro_py.push("\n")
+        repro_py.push("def nested():\n")
+        repro_py.push("    tok = acquire_lease(key, ttl=30)\n")
+        repro_py.push("    store.write(key, encode(data, version=api_version))\n")
+        repro_py.push("\n")
+        repro_py.push("def consecutive():\n")
+        repro_py.push("    tok = acquire_lease(key, ttl=30)\n")
+        repro_py.push("    store.write(key, data, fencing_token=tok)\n")
+        repro_py.push("    store.write(key, data)\n")
+        repro_py.push("\n")
+        repro_py.push("def before(lock, data):\n")
+        repro_py.push("    if not lock.acquire() or not data: return\n")
+        repro_py.push("    try: work()\n")
+        repro_py.push("    finally: lock.release()\n")
+        repro_py.push("\n")
+        repro_py.push("def after(lock, data):\n")
+        repro_py.push("    lock.acquire()\n")
+        repro_py.push("    try: work()\n")
+        repro_py.push("    finally:\n")
+        repro_py.push("        if data: return\n")
+        repro_py.push("        lock.release()\n")
+        repro_py.push("\n")
+        repro_py.push("def alias(lock, other):\n")
+        repro_py.push("    guard = lock\n")
+        repro_py.push("    lock.acquire()\n")
+        repro_py.push("    try: work()\n")
+        repro_py.push("    finally:\n")
+        repro_py.push("        lock = other\n")
+        repro_py.push("        guard.release()\n")
+
+        // Additional edge-case controls (clean_* must produce 0 findings; bad_* must fire):
+        let clean_controls = ""
+        clean_controls.push("def ok_top_level_fenced():\n")
+        clean_controls.push("    tok = acquire_lease(key, ttl=30)\n")
+        clean_controls.push("    metrics.record(x=1); store.write(key, data, version=get_ver(tok))\n\n")
+        clean_controls.push("def ok_both_consecutive_fenced():\n")
+        clean_controls.push("    tok = acquire_lease(key, ttl=30)\n")
+        clean_controls.push("    store.write(key, data, fencing_token=tok)\n")
+        clean_controls.push("    store.write(key, data2, fencing_token=tok)\n\n")
+        clean_controls.push("def ok_pure_neg_if_return(lock):\n")
+        clean_controls.push("    if not lock.acquire(): return\n")
+        clean_controls.push("    try: work()\n")
+        clean_controls.push("    finally: lock.release()\n\n")
+        clean_controls.push("def ok_pure_neg_if_raise(lock):\n")
+        clean_controls.push("    if not lock.acquire(blocking=False): raise BusyError()\n")
+        clean_controls.push("    try: work()\n")
+        clean_controls.push("    finally: lock.release()\n\n")
+        clean_controls.push("def ok_finally_release_before_return(lock, data):\n")
+        clean_controls.push("    lock.acquire()\n")
+        clean_controls.push("    try: work()\n")
+        clean_controls.push("    finally:\n")
+        clean_controls.push("        if data:\n")
+        clean_controls.push("            lock.release()\n")
+        clean_controls.push("            return\n")
+        clean_controls.push("        lock.release()\n\n")
+        clean_controls.push("def ok_finally_release_before_early_return_inline(lock, data):\n")
+        clean_controls.push("    lock.acquire()\n")
+        clean_controls.push("    try: work()\n")
+        clean_controls.push("    finally:\n")
+        clean_controls.push("        if data: lock.release(); return\n")
+        clean_controls.push("        lock.release()\n\n")
+        clean_controls.push("def ok_finally_release_then_return(lock, data):\n")
+        clean_controls.push("    lock.acquire()\n")
+        clean_controls.push("    try: work()\n")
+        clean_controls.push("    finally:\n")
+        clean_controls.push("        lock.release()\n")
+        clean_controls.push("        if data: return\n")
+
+        let bad_edge_cases = ""
+        bad_edge_cases.push("def bad_nested_fencing_token():\n")
+        bad_edge_cases.push("    tok = acquire_lease(key, ttl=30)\n")
+        bad_edge_cases.push("    store.write(key, encode(data, fencing_token=tok))\n\n")
+        bad_edge_cases.push("def bad_multiline_consecutive():\n")
+        bad_edge_cases.push("    tok = acquire_lease(key, ttl=30)\n")
+        bad_edge_cases.push("    store.write(\n")
+        bad_edge_cases.push("        key,\n")
+        bad_edge_cases.push("        data,\n")
+        bad_edge_cases.push("        fencing_token=tok,\n")
+        bad_edge_cases.push("    )\n")
+        bad_edge_cases.push("    store.write(key, data)\n\n")
+        bad_edge_cases.push("def bad_finally_raise(lock, data):\n")
+        bad_edge_cases.push("    lock.acquire()\n")
+        bad_edge_cases.push("    try: work()\n")
+        bad_edge_cases.push("    finally:\n")
+        bad_edge_cases.push("        if data: raise RuntimeError()\n")
+        bad_edge_cases.push("        lock.release()\n\n")
+        bad_edge_cases.push("def bad_rebind_then_release_new(lock, other):\n")
+        bad_edge_cases.push("    lock.acquire()\n")
+        bad_edge_cases.push("    try: work()\n")
+        bad_edge_cases.push("    finally:\n")
+        bad_edge_cases.push("        lock = other\n")
+        bad_edge_cases.push("        lock.release()\n")
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("repro.py", repro_py),
+            ("clean_controls.py", clean_controls),
+            ("bad_edge_cases.py", bad_edge_cases),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_l3 = false
+        let saw_l7 = false
+        let saw_l12 = false
+        let saw_l15 = false
+        let saw_l20 = false
+        let repro_count: u64 = 0u64
+        let saw_bad_nested_ft = false
+        let saw_bad_multi_consec = false
+        let saw_bad_fin_raise = false
+        let saw_bad_rebind_rel = false
+
+        for f in rep.findings {
+            if f.file == "clean_controls.py" {
+                return .Err("T34-10 FP on clean_controls.py:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "repro.py" {
+                repro_count += 1u64
+                if f.line == 3u64 && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" {
+                    saw_l3 = true
+                } else if f.line == 7u64 && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" {
+                    saw_l7 = true
+                } else if f.line == 12u64 && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" {
+                    saw_l12 = true
+                } else if f.line == 15u64 && f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                    saw_l15 = true
+                } else if f.line == 20u64 && f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                    saw_l20 = true
+                } else {
+                    return .Err("T34-10 unexpected finding on repro.py:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+                }
+            }
+            if f.file == "bad_edge_cases.py" {
+                if f.function == "bad_nested_fencing_token" && f.hazard == "LEASE_WITHOUT_FENCING" { saw_bad_nested_ft = true }
+                if f.function == "bad_multiline_consecutive" && f.hazard == "LEASE_WITHOUT_FENCING" { saw_bad_multi_consec = true }
+                if f.function == "bad_finally_raise" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_bad_fin_raise = true }
+                if f.function == "bad_rebind_then_release_new" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_bad_rebind_rel = true }
+            }
+        }
+        if repro_count != 5u64 || !(saw_l3 && saw_l7 && saw_l12 && saw_l15 && saw_l20) {
+            return .Err("T34-10 repro.py mismatch (count=${repro_count}, l3=${saw_l3}, l7=${saw_l7}, l12=${saw_l12}, l15=${saw_l15}, l20=${saw_l20}):\n${format_scan_text(rep)}")
+        }
+        if !(saw_bad_nested_ft && saw_bad_multi_consec && saw_bad_fin_raise && saw_bad_rebind_rel) {
+            return .Err("T34-10 missed edge cases (nested_ft=${saw_bad_nested_ft}, multi_consec=${saw_bad_multi_consec}, fin_raise=${saw_bad_fin_raise}, rebind_rel=${saw_bad_rebind_rel}):\n${format_scan_text(rep)}")
+        }
+        .Ok("All 6 QA repros (adjacent/nested/consecutive fencing, compound-or if-acquire, finally early-return/raise, sequential lock alias rebinding) verified with exact lines & 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
 {
@@ -2569,7 +2743,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_7_stress4_lexical_masking_and_recall() is .Err(e) { return .Err(e) }
     if t34_8_astra_qa_audit_8_repros() is .Err(e) { return .Err(e) }
     if t34_9_stress5_fencing_lifecycle_alias_redis_cli() is .Err(e) { return .Err(e) }
+    if t34_10_qa6_exact_repro_regressions() is .Err(e) { return .Err(e) }
     .Ok("All Cold Astra Stress Test #2, #3, #4, #5 & QA Audit regressions verified with 0 FPs")
+}
+
+test "torture_34_10_qa6_exact_repro_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_10_qa6_exact_repro_regressions()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_9_stress5_fencing_lifecycle_alias_redis_cli" {

@@ -2694,10 +2694,11 @@ priv fn is_unrelated_kwarg_only_call(line_low: str) -> bool {
     let prefix = t[0..lp].trim()
     // Top-level assignment (e.g. `next_fence = ...`) is not an unrelated call.
     if prefix.contains("=") { return false }
+    // Note: earlier write/save/update/persist/commit/upsert/open calls with fencing kwargs
+    // only fence THAT earlier call — never subsequent write calls.
     if has_any_marker(prefix, [
         "verify", "check", "valid", "assert", "fence", "cas", "compare_and_swap",
-        "lock", "lease", "open", "write", "save", "update", "persist", "commit",
-        "upsert", "atomic",
+        "lock", "lease",
     ]) {
         return false
     }
@@ -2705,16 +2706,129 @@ priv fn is_unrelated_kwarg_only_call(line_low: str) -> bool {
     args.contains("=")
 }
 
-priv fn line_has_before_write_fencing(line_low: str) -> bool {
-    if has_fencing_word_use_mode(line_low, "version", false)
-        || has_fencing_word_use_mode(line_low, "token", false)
-        || has_fencing_word_use_mode(line_low, "fence", false)
-        || has_fencing_word_use_mode(line_low, "epoch", false)
-    {
-        return true
+priv fn is_write_callee_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    name == "write"
+        || name.starts_with("write_")
+        || name.starts_with("writefile")
+        || name == "writeatomic"
+        || name == "writestring"
+        || name == "save"
+        || name.starts_with("save_")
+        || name == "saveatomic"
+        || name.starts_with("atomic_")
+        || name == "atomicwrite"
+        || name.ends_with("_atomic")
+        || name == "update"
+        || name.starts_with("update_")
+        || name == "commit"
+        || name == "upsert"
+        || name == "persist"
+        || name == "set_state"
+        || name == "put"
+        || name == "store"
+        || name == "execute"
+        || name == "replace"
+        || name == "replace_atomic"
+        || name == "rename"
+        || name == "renamesync"
+        || name == "unlink"
+        || name == "unlinksync"
+        || name == "remove"
+        || name == "remove_file"
+        || name == "dump"
+        || name == "open"
+}
+
+/// Finds the opening `(` of the top-level write/mutation call inside a single statement segment.
+priv fn find_write_call_open_paren(seg_low: str) -> Option<u64> {
+    let n = seg_low.len()
+    let depth: i64 = 0i64
+    for i in 0..n {
+        let b = seg_low.byte(i)
+        if b == 40u8 {
+            if depth == 0i64 {
+                let id_end = i
+                while id_end > 0u64 && (seg_low.byte(id_end - 1u64) == 32u8 || seg_low.byte(id_end - 1u64) == 9u8) {
+                    id_end -= 1u64
+                }
+                let id_start = id_end
+                while id_start > 0u64 && is_ident_byte(seg_low.byte(id_start - 1u64)) {
+                    id_start -= 1u64
+                }
+                if id_end > id_start && is_write_callee_name(seg_low[id_start..id_end]) {
+                    return .Some(i)
+                }
+            }
+            depth += 1i64
+        } else if b == 91u8 || b == 123u8 {
+            depth += 1i64
+        } else if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth > 0i64 { depth -= 1i64 }
+        }
     }
-    if has_strong_fencing_marker(line_low) && !is_unrelated_kwarg_only_call(line_low) {
-        return true
+    .None
+}
+
+/// Extracts ONLY the top-level argument text (paren depth == 1) of the call starting at `open_paren`,
+/// stripping all nested `(...)` call interiors at paren depth >= 2 and stopping at the matching `)`.
+priv fn extract_call_top_level_args(seg_low: str, open_paren: u64) -> str {
+    let n = seg_low.len()
+    if open_paren >= n || seg_low.byte(open_paren) != 40u8 { return "" }
+    let out = ""
+    let pdepth: i64 = 0i64
+    let run_start = open_paren
+    for j in open_paren..n {
+        let b = seg_low.byte(j)
+        if b == 40u8 {
+            pdepth += 1i64
+            if pdepth == 1i64 {
+                run_start = j
+            } else if pdepth == 2i64 {
+                if j > run_start { out.push(seg_low[run_start..j]) }
+                out.push(" ")
+            }
+        } else if b == 41u8 {
+            if pdepth == 1i64 {
+                if j + 1u64 > run_start { out.push(seg_low[run_start..(j + 1u64)]) }
+                pdepth = 0i64
+                break
+            } else if pdepth == 2i64 {
+                pdepth = 1i64
+                run_start = j + 1u64
+            } else if pdepth > 2i64 {
+                pdepth -= 1i64
+            }
+        }
+    }
+    if pdepth == 1i64 && run_start < n {
+        out.push(seg_low[run_start..n])
+    }
+    out
+}
+
+priv fn line_has_before_write_fencing(line_low: str) -> bool {
+    for seg in lc_split_top_level_semis(line_low) {
+        let st = seg.trim()
+        if st.is_empty() { continue }
+        // A fencing kwarg on an earlier write call ONLY protects that earlier write call, never subsequent writes.
+        let is_ctrl = st.starts_with("if ") || st.starts_with("if(")
+            || st.starts_with("elif ") || st.starts_with("elif(")
+            || st.starts_with("while ") || st.starts_with("while(")
+            || st.starts_with("assert ")
+        if !is_ctrl && find_write_call_open_paren(st).is_some() {
+            continue
+        }
+        if has_fencing_word_use_mode(st, "version", false)
+            || has_fencing_word_use_mode(st, "token", false)
+            || has_fencing_word_use_mode(st, "fence", false)
+            || has_fencing_word_use_mode(st, "epoch", false)
+        {
+            return true
+        }
+        if has_strong_fencing_marker(st) && !is_unrelated_kwarg_only_call(st) {
+            return true
+        }
     }
     false
 }
@@ -2743,24 +2857,24 @@ priv fn py_call_window_lower(lines: Vec<SourceLine>, idx: u64) -> str {
 }
 
 priv fn write_text_has_fencing_arg(call_low: str) -> bool {
-    // Only inspect up to the first top-level `;` so a trailing unrelated call like
-    // `store.write(k, v); metrics.record(version=api_version)` cannot hide an unfenced write.
-    let seg = call_low.clone()
-    let depth: i64 = 0i64
-    for i in 0..call_low.len() {
-        let b = call_low.byte(i)
-        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
-        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0i64 { depth -= 1i64 } }
-        else if b == 59u8 && depth == 0i64 {
-            seg = call_low[0..i].clone()
-            break
+    // Inspect ONLY the top-level arguments (paren depth 1) of each write call segment itself,
+    // ignoring earlier/trailing semicolon-separated calls (e.g. `metrics.record(version=v); store.write(k, d)`)
+    // and nested inner calls at paren depth >= 2 (e.g. `store.write(k, encode(d, version=v))`).
+    let saw_write = false
+    for seg in lc_split_top_level_semis(call_low) {
+        let .Some(lp) = find_write_call_open_paren(seg) else { continue }
+        saw_write = true
+        let top_args = extract_call_top_level_args(seg, lp)
+        let seg_fenced = has_fencing_word_use_mode(top_args, "version", true)
+            || has_fencing_word_use_mode(top_args, "token", true)
+            || has_fencing_word_use_mode(top_args, "epoch", true)
+            || has_fencing_word_use_mode(top_args, "fence", true)
+            || has_strong_fencing_marker(top_args)
+        if !seg_fenced {
+            return false
         }
     }
-    has_fencing_word_use_mode(seg, "version", true)
-        || has_fencing_word_use_mode(seg, "token", true)
-        || has_fencing_word_use_mode(seg, "epoch", true)
-        || has_fencing_word_use_mode(seg, "fence", true)
-        || has_strong_fencing_marker(seg)
+    saw_write
 }
 
 priv fn write_call_has_fencing_arg(lines: Vec<SourceLine>, write_idx: u64) -> bool {
@@ -2768,12 +2882,27 @@ priv fn write_call_has_fencing_arg(lines: Vec<SourceLine>, write_idx: u64) -> bo
     write_text_has_fencing_arg(win)
 }
 
-priv fn write_is_fenced(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_idx: u64) -> bool {
+priv fn write_is_fenced(blk: FnBlock, lang: SourceLang, lows: Vec<str>, start_idx: u64, write_idx: u64) -> bool {
     if write_call_has_fencing_arg(blk.lines, write_idx) {
         return true
     }
     let j = start_idx
     while j < write_idx && j < lows.len() {
+        let lj = lows[j].trim()
+        let is_ctrl = lj.starts_with("if ") || lj.starts_with("if(")
+            || lj.starts_with("elif ") || lj.starts_with("elif(")
+            || lj.starts_with("while ") || lj.starts_with("while(")
+            || lj.starts_with("assert ")
+        // Earlier write calls (including multi-line calls with `fencing_token=...`) only protect
+        // themselves, NEVER subsequent write calls.
+        let is_earlier_write = !is_ctrl
+            && ((lang == .Python && is_py_lease_protected_mutation(blk.lines[j].code, lows[j], blk.lines[j].raw))
+                || is_takeover_mutation(blk.lines[j].code, lang))
+        if is_earlier_write {
+            let (_, end_j) = py_call_window_with_end(blk.lines, j)
+            j = end_j + 1u64
+            continue
+        }
         if line_has_before_write_fencing(lows[j]) {
             return true
         }
@@ -4214,7 +4343,7 @@ priv fn check_lease_without_fencing_line(
             && is_takeover_mutation(code, lang)
             && lease_context_once(mut lease_context, blk.lines, fn_lower)
             && !is_guarded_or_cleanup_unlink(code, low, body_lower, has_lock)
-            && !write_is_fenced(blk, lows, 1u64, idx)
+            && !write_is_fenced(blk, lang, lows, 1u64, idx)
         {
             let lock_expr = extract_line_target_expr(code, lang)
             out.push(RawFinding {
@@ -4235,7 +4364,7 @@ priv fn check_lease_without_fencing_line(
                 && idx > first_py_lease_end_idx
                 && (ln.line_no - lline) <= 45u64
                 && is_py_lease_protected_mutation(code, low, ln.raw)
-                && !write_is_fenced(blk, lows, first_py_lease_end_idx + 1u64, idx)
+                && !write_is_fenced(blk, lang, lows, first_py_lease_end_idx + 1u64, idx)
             {
                 first_py_lease_line = .None
                 let lock_expr = extract_line_target_expr(code, lang)

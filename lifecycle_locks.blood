@@ -912,22 +912,35 @@ priv struct PyTryFinallySpan {
     uncond_releases: Vec<str>,
 }
 
+@derive(Copy, Eq)
+priv enum PyAcquireGuardKind {
+    Normal,
+    PureNegIf,
+    PurePosIf,
+    UnsafeIf,
+}
+
+/// Resolves a Python variable path to its bound immutable object ID (non-transitive).
+/// Unbound variables map to `"init:<name>"` so later rebinding of `lock = other` never
+/// retroactively changes an earlier alias `guard = lock` that captured `"init:lock"`.
 priv fn lc_py_alias_resolve(aliases: Vec<(str, str)>, name: str) -> str {
-    let cur = name.clone()
-    let step: u64 = 0u64
-    while step < 8u64 {
-        let .Some(nxt) = lc_lookup_str_pair(aliases, cur) else { break }
-        if nxt == cur { break }
-        cur = nxt
-        step += 1u64
+    match lc_lookup_str_pair(aliases, name) {
+        .Some(obj_id) => obj_id,
+        .None => "init:${name}",
     }
-    cur
+}
+
+priv fn lc_py_is_py_keyword(s: str) -> bool {
+    s == "if" || s == "elif" || s == "else" || s == "try" || s == "except" || s == "finally"
+        || s == "with" || s == "for" || s == "while" || s == "def" || s == "class"
+        || s == "return" || s == "yield" || s == "raise" || s == "assert"
 }
 
 priv fn lc_py_is_alias_ident_path(raw: str) -> bool {
     let t = lc_strip_matching_outer_parens(raw)
     if t.is_empty() || t.len() > 64u64 { return false }
     if t == "None" || t == "True" || t == "False" { return false }
+    if lc_py_is_py_keyword(t) { return false }
     if !is_ident_byte(t.byte(0u64)) { return false }
     for i in 0..t.len() {
         let b = t.byte(i)
@@ -936,7 +949,12 @@ priv fn lc_py_is_alias_ident_path(raw: str) -> bool {
     true
 }
 
-priv fn lc_py_apply_alias_assign(seg: str, mut aliases: Vec<(str, str)>) {
+priv fn lc_py_apply_alias_assign(
+    seg: str,
+    line_idx: u64,
+    mut local_seq: u64,
+    mut aliases: Vec<(str, str)>,
+) {
     let lhs_groups = Vec.new<str>()
     let rest = seg.trim().clone()
     while lc_find_top_level_assign_eq(rest) is .Some(eq) {
@@ -947,13 +965,15 @@ priv fn lc_py_apply_alias_assign(seg: str, mut aliases: Vec<(str, str)>) {
 
     let snap = aliases.clone()
     let rhs_parts = lc_split_top_level_commas(lc_strip_outer_grouping(rest))
-    let rhs_canons = Vec.new<str>()
+    let rhs_ids = Vec.new<str>()
     for rp in rhs_parts {
         let rc = lc_strip_matching_outer_parens(rp)
         if lc_py_is_alias_ident_path(rc) {
-            rhs_canons.push(lc_py_alias_resolve(snap, rc))
+            rhs_ids.push(lc_py_alias_resolve(snap, rc))
         } else {
-            rhs_canons.push("")
+            let fresh = "@fresh_${line_idx}_${local_seq}"
+            local_seq += 1u64
+            rhs_ids.push(fresh)
         }
     }
 
@@ -962,20 +982,19 @@ priv fn lc_py_apply_alias_assign(seg: str, mut aliases: Vec<(str, str)>) {
         for idx in 0..lhs_parts.len() {
             let lraw = lc_strip_matching_outer_parens(lhs_parts[idx])
             if lc_top_level_colon_pos(lraw) is .Some(cp) {
-                lraw = lraw[0..cp].trim()
+                let before_colon = lraw[0..cp].trim()
+                if lc_py_is_py_keyword(before_colon) { continue }
+                lraw = before_colon
             }
             if !lc_py_is_alias_ident_path(lraw) { continue }
-            let target = if rhs_parts.len() == 1u64 {
-                rhs_canons[0]
+            if lhs_parts.len() == 1u64 && rhs_parts.len() == 1u64 {
+                lc_set_str_pair(mut aliases, lraw, rhs_ids[0])
             } else if lhs_parts.len() == rhs_parts.len() {
-                rhs_canons[idx]
+                lc_set_str_pair(mut aliases, lraw, rhs_ids[idx])
             } else {
-                ""
-            }
-            if !target.is_empty() && target != lraw {
-                lc_set_str_pair(mut aliases, lraw, target)
-            } else {
-                aliases = lc_remove_str_pair(aliases, lraw)
+                let fresh = "@fresh_${line_idx}_${local_seq}"
+                local_seq += 1u64
+                lc_set_str_pair(mut aliases, lraw, fresh)
             }
         }
     }
@@ -990,12 +1009,12 @@ priv fn lc_py_build_line_aliases(blk: FnBlock, scopes: PyLockScopes) -> (Vec<Vec
     let cur = Vec.new<(str, str)>()
     for (al, target) in scopes.module_aliases {
         if !param_names.contains(al) && !param_names.contains(target) {
-            lc_set_str_pair(mut cur, al, target)
+            lc_set_str_pair(mut cur, al, "init:${target}")
         }
     }
     for (al, target) in class_attr_aliases {
-        lc_set_str_pair(mut cur, "self.${al}", "self.${target}")
-        lc_set_str_pair(mut cur, "cls.${al}", "cls.${target}")
+        lc_set_str_pair(mut cur, "self.${al}", "init:self.${target}")
+        lc_set_str_pair(mut cur, "cls.${al}", "init:cls.${target}")
     }
 
     let before_lines = Vec.with_capacity<Vec<(str, str)>>(blk.lines.len())
@@ -1003,8 +1022,9 @@ priv fn lc_py_build_line_aliases(blk: FnBlock, scopes: PyLockScopes) -> (Vec<Vec
         before_lines.push(cur.clone())
         if li >= body_start {
             let stripped = strip_string_literals(blk.lines[li].code)
+            let local_seq: u64 = 0u64
             for seg in lc_split_top_level_semis(stripped) {
-                lc_py_apply_alias_assign(seg, mut cur)
+                lc_py_apply_alias_assign(seg, li, mut local_seq, mut cur)
             }
         }
     }
@@ -1025,160 +1045,246 @@ priv fn lc_py_seg_is_conditional_release(seg_trim: str) -> bool {
     seg_trim.contains(" if ") || seg_trim.contains(" and ") || seg_trim.contains(" or ")
 }
 
-priv fn lc_py_extract_uncond_releases_on_text(
+priv fn lc_py_seg_is_early_exit(seg_trim: str, inside_loop: bool) -> bool {
+    if seg_trim == "return" || seg_trim.starts_with("return ") || seg_trim.starts_with("return(")
+        || seg_trim == "raise" || seg_trim.starts_with("raise ") || seg_trim.starts_with("raise(")
+    {
+        return true
+    }
+    if !inside_loop && (seg_trim == "break" || seg_trim == "continue") {
+        return true
+    }
+    false
+}
+
+priv fn lc_py_scan_text_releases_and_exits(
     text: str,
+    line_idx: u64,
+    inside_loop: bool,
+    mut local_seq: u64,
     mut cur_aliases: Vec<(str, str)>,
-    mut out: Vec<str>,
-) {
-    for seg in lc_split_top_level_semis(text) {
+    mut released: Vec<str>,
+    mut exit_sets: Vec<Vec<str>>,
+) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return false }
+    // Handle inline compound `if cond: stmt1; stmt2` before splitting on `;` so every
+    // semicolon-separated statement after `:` stays inside the `if` branch.
+    if (trimmed.starts_with("if ") || trimmed.starts_with("if(")) && lc_top_level_colon_pos(trimmed) is .Some(cp) {
+        let body = trimmed[(cp + 1u64)..trimmed.len()].trim()
+        if !body.is_empty() {
+            let b_rel = released.clone()
+            let b_al = cur_aliases.clone()
+            let b_seq = local_seq
+            let _ = lc_py_scan_text_releases_and_exits(
+                body,
+                line_idx,
+                inside_loop,
+                mut b_seq,
+                mut b_al,
+                mut b_rel,
+                mut exit_sets,
+            )
+        }
+        return false
+    }
+    for seg in lc_split_top_level_semis(trimmed) {
         let st = seg.trim()
-        lc_py_apply_alias_assign(st, mut cur_aliases)
-        if st.is_empty() || lc_py_seg_is_conditional_release(st) { continue }
+        if st.is_empty() { continue }
+        lc_py_apply_alias_assign(st, line_idx, mut local_seq, mut cur_aliases)
+        if lc_py_seg_is_early_exit(st, inside_loop) {
+            exit_sets.push(released.clone())
+            return true
+        }
+        if lc_py_seg_is_conditional_release(st) { continue }
         let found = Vec.new<str>()
         lc_collect_method_releases_on_line(st, [".release("], mut found)
         for nm in found {
             let canon = lc_py_alias_resolve(cur_aliases, nm)
-            lc_vec_push_unique(mut out, canon)
+            lc_vec_push_unique(mut released, canon)
         }
     }
+    false
 }
 
-priv fn lc_py_collect_try_body_releases(
-    blk: FnBlock,
-    try_idx: u64,
-    limit_idx: u64,
-    line_aliases: Vec<Vec<(str, str)>>,
-    mut out: Vec<str>,
-) {
-    let try_ind = blk.lines[try_idx].indent
-    let hdr_strip = strip_string_literals(blk.lines[try_idx].code).trim()
-    if lc_top_level_colon_pos(hdr_strip) is .Some(cp) {
-        let tail = hdr_strip[(cp + 1u64)..hdr_strip.len()].trim()
-        if !tail.is_empty() {
-            let al = line_aliases[try_idx].clone()
-            lc_py_extract_uncond_releases_on_text(tail, mut al, mut out)
+priv fn lc_py_intersect_sets(sets: Vec<Vec<str>>) -> Vec<str> {
+    let out = Vec.new<str>()
+    if sets.is_empty() { return out }
+    for cand in sets[0] {
+        let in_all = for bi in 1..sets.len() {
+            if !sets[bi].contains(cand) { break false }
+        } else {
+            true
         }
+        if in_all { lc_vec_push_unique(mut out, cand) }
     }
-    if try_idx + 1u64 >= limit_idx { return }
-    let inner_ind = blk.lines[try_idx + 1u64].indent
-    if inner_ind <= try_ind { return }
-    let m = try_idx + 1u64
-    let in_try_or_fin = true
-    while m < limit_idx {
-        let mln = blk.lines[m]
-        if mln.indent < try_ind { break }
-        if mln.indent == try_ind {
-            let mt = strip_string_literals(mln.code).trim()
-            if mt.starts_with("finally:") {
-                in_try_or_fin = true
-                let tail = mt[8..mt.len()].trim()
-                if !tail.is_empty() {
-                    let al = line_aliases[m].clone()
-                    lc_py_extract_uncond_releases_on_text(tail, mut al, mut out)
-                }
-                if m + 1u64 < limit_idx && blk.lines[m + 1u64].indent > try_ind {
-                    inner_ind = blk.lines[m + 1u64].indent
-                }
-                m += 1u64
-                continue
-            } else if mt.starts_with("except:") || mt.starts_with("except ")
-                || mt.starts_with("except*:") || mt.starts_with("except* ")
-                || mt.starts_with("else:")
-            {
-                in_try_or_fin = false
-                m += 1u64
-                continue
-            } else {
-                break
-            }
-        }
-        if in_try_or_fin && mln.indent == inner_ind {
-            let ms = strip_string_literals(mln.code)
-            let al = line_aliases[m].clone()
-            lc_py_extract_uncond_releases_on_text(ms, mut al, mut out)
-        }
-        m += 1u64
-    }
+    out
 }
 
-priv fn lc_py_collect_branch_uncond_releases(
+priv fn lc_py_analyze_branch_suite(
     blk: FnBlock,
     hdr_idx: u64,
     branch_end: u64,
+    hdr_indent: u64,
     line_aliases: Vec<Vec<(str, str)>>,
-) -> Vec<str> {
-    let out = Vec.new<str>()
+    inside_loop: bool,
+    mut b_rel: Vec<str>,
+    mut exit_sets: Vec<Vec<str>>,
+) -> bool {
     let hdr_strip = strip_string_literals(blk.lines[hdr_idx].code).trim()
     if lc_top_level_colon_pos(hdr_strip) is .Some(cp) {
         let tail = hdr_strip[(cp + 1u64)..hdr_strip.len()].trim()
         if !tail.is_empty() {
             let al = line_aliases[hdr_idx].clone()
-            lc_py_extract_uncond_releases_on_text(tail, mut al, mut out)
-            return out
+            let seq: u64 = 0u64
+            return lc_py_scan_text_releases_and_exits(
+                tail,
+                hdr_idx,
+                inside_loop,
+                mut seq,
+                mut al,
+                mut b_rel,
+                mut exit_sets,
+            )
         }
     }
-    if hdr_idx + 1u64 >= branch_end { return out }
-    let hdr_ind = blk.lines[hdr_idx].indent
+    if hdr_idx + 1u64 >= branch_end { return false }
     let b_ind = blk.lines[hdr_idx + 1u64].indent
-    if b_ind <= hdr_ind { return out }
-    for m in (hdr_idx + 1u64)..branch_end {
-        let mln = blk.lines[m]
-        if mln.indent != b_ind { continue }
-        let ms = strip_string_literals(mln.code)
-        let mt = ms.trim()
-        if mt.starts_with("try:") {
-            lc_py_collect_try_body_releases(blk, m, branch_end, line_aliases, mut out)
-        } else {
-            let al = line_aliases[m].clone()
-            lc_py_extract_uncond_releases_on_text(ms, mut al, mut out)
-        }
-    }
-    out
+    if b_ind <= hdr_indent { return false }
+    lc_py_analyze_suite(
+        blk,
+        hdr_idx + 1u64,
+        branch_end,
+        b_ind,
+        line_aliases,
+        inside_loop,
+        mut b_rel,
+        mut exit_sets,
+    )
 }
 
-priv fn lc_py_collect_finally_uncond_releases(
+priv fn lc_py_analyze_nested_try(
     blk: FnBlock,
-    finally_idx: u64,
-    finally_end_idx: u64,
+    try_idx: u64,
+    limit_idx: u64,
+    try_indent: u64,
     line_aliases: Vec<Vec<(str, str)>>,
-) -> Vec<str> {
-    let out = Vec.new<str>()
-    let fin_strip = strip_string_literals(blk.lines[finally_idx].code).trim()
-    if fin_strip.starts_with("finally:") {
-        let tail = fin_strip[8..fin_strip.len()].trim()
-        if !tail.is_empty() {
-            let al = line_aliases[finally_idx].clone()
-            lc_py_extract_uncond_releases_on_text(tail, mut al, mut out)
+    inside_loop: bool,
+    mut released: Vec<str>,
+    mut exit_sets: Vec<Vec<str>>,
+) -> (u64, bool) {
+    // Collect clause ranges `(hdr_idx, end_idx, is_finally)` belonging to this `try:` statement.
+    let try_end = try_idx + 1u64
+    while try_end < limit_idx && blk.lines[try_end].indent > try_indent {
+        try_end += 1u64
+    }
+    let except_clauses = Vec.new<(u64, u64)>()
+    let fin_clause: Option<(u64, u64)> = .None
+    let cur = try_end
+    while cur < limit_idx && blk.lines[cur].indent == try_indent {
+        let ct = strip_string_literals(blk.lines[cur].code).trim()
+        let c_end = cur + 1u64
+        while c_end < limit_idx && blk.lines[c_end].indent > try_indent {
+            c_end += 1u64
+        }
+        if ct.starts_with("finally:") {
+            fin_clause = .Some((cur, c_end))
+            cur = c_end
+            break
+        } else if ct.starts_with("except:") || ct.starts_with("except ")
+            || ct.starts_with("except*:") || ct.starts_with("except* ")
+            || ct.starts_with("else:")
+        {
+            except_clauses.push((cur, c_end))
+            cur = c_end
+        } else {
+            break
         }
     }
-    if finally_idx + 1u64 >= finally_end_idx { return out }
-    let body_indent = blk.lines[finally_idx + 1u64].indent
-    if body_indent <= blk.lines[finally_idx].indent { return out }
 
-    let k = finally_idx + 1u64
-    while k < finally_end_idx {
+    // If an inner `finally:` exists, compute what it unconditionally releases first.
+    let inner_fin_uncond = Vec.new<str>()
+    let inner_fin_exits = Vec.new<Vec<str>>()
+    let inner_fin_term = false
+    if fin_clause is .Some((f_idx, f_end)) {
+        let f_rel = released.clone()
+        inner_fin_term = lc_py_analyze_branch_suite(
+            blk, f_idx, f_end, try_indent, line_aliases, inside_loop, mut f_rel, mut inner_fin_exits,
+        )
+        let f_sets = inner_fin_exits.clone()
+        if !inner_fin_term { f_sets.push(f_rel) }
+        inner_fin_uncond = lc_py_intersect_sets(f_sets)
+    }
+
+    // Analyze `try:` body and any `except:`/`else:` clauses to record any early exits.
+    let raw_body_exits = Vec.new<Vec<str>>()
+    let try_rel = released.clone()
+    let try_term = lc_py_analyze_branch_suite(
+        blk, try_idx, try_end, try_indent, line_aliases, inside_loop, mut try_rel, mut raw_body_exits,
+    )
+    for (ec_idx, ec_end) in except_clauses {
+        let ec_rel = released.clone()
+        let _ = lc_py_analyze_branch_suite(
+            blk, ec_idx, ec_end, try_indent, line_aliases, inside_loop, mut ec_rel, mut raw_body_exits,
+        )
+    }
+    for ex in raw_body_exits {
+        let merged = ex.clone()
+        for r in inner_fin_uncond { lc_vec_push_unique(mut merged, r) }
+        exit_sets.push(merged)
+    }
+    for fex in inner_fin_exits {
+        exit_sets.push(fex.clone())
+    }
+
+    if !try_term {
+        for r in try_rel { lc_vec_push_unique(mut released, r) }
+    }
+    for r in inner_fin_uncond { lc_vec_push_unique(mut released, r) }
+    (cur, inner_fin_term)
+}
+
+priv fn lc_py_analyze_suite(
+    blk: FnBlock,
+    start_idx: u64,
+    end_idx: u64,
+    suite_indent: u64,
+    line_aliases: Vec<Vec<(str, str)>>,
+    inside_loop: bool,
+    mut released: Vec<str>,
+    mut exit_sets: Vec<Vec<str>>,
+) -> bool {
+    let k = start_idx
+    while k < end_idx {
         let kln = blk.lines[k]
-        if kln.indent != body_indent {
+        if kln.indent != suite_indent {
             k += 1u64
             continue
         }
         let kstrip = strip_string_literals(kln.code)
         let ktrim = kstrip.trim()
+        if ktrim.is_empty() {
+            k += 1u64
+            continue
+        }
 
-        // Exhaustive `if ... [elif ...] else:` chain at `finally:` top level:
-        // only unconditional if `else:` is present and EVERY branch releases the lock.
+        // `if ... [elif ...] [else:]` chain at this suite's indent level.
         if ktrim.starts_with("if ") || ktrim.starts_with("if(") {
-            let branch_sets = Vec.new<Vec<str>>()
+            let fallthrough_sets = Vec.new<Vec<str>>()
             let saw_else = false
             let cur_hdr = k
-            while cur_hdr < finally_end_idx {
-                // Find end of this branch (next line at `<= body_indent`)
+            while cur_hdr < end_idx {
                 let next_same = cur_hdr + 1u64
-                while next_same < finally_end_idx && blk.lines[next_same].indent > body_indent {
+                while next_same < end_idx && blk.lines[next_same].indent > suite_indent {
                     next_same += 1u64
                 }
-                branch_sets.push(lc_py_collect_branch_uncond_releases(blk, cur_hdr, next_same, line_aliases))
-                if next_same >= finally_end_idx || blk.lines[next_same].indent != body_indent {
+                let b_rel = released.clone()
+                let b_term = lc_py_analyze_branch_suite(
+                    blk, cur_hdr, next_same, suite_indent, line_aliases, inside_loop, mut b_rel, mut exit_sets,
+                )
+                if !b_term { fallthrough_sets.push(b_rel) }
+
+                if next_same >= end_idx || blk.lines[next_same].indent != suite_indent {
                     cur_hdr = next_same
                     break
                 }
@@ -1189,10 +1295,14 @@ priv fn lc_py_collect_finally_uncond_releases(
                 } else if nt.starts_with("else:") {
                     saw_else = true
                     let else_end = next_same + 1u64
-                    while else_end < finally_end_idx && blk.lines[else_end].indent > body_indent {
+                    while else_end < end_idx && blk.lines[else_end].indent > suite_indent {
                         else_end += 1u64
                     }
-                    branch_sets.push(lc_py_collect_branch_uncond_releases(blk, next_same, else_end, line_aliases))
+                    let e_rel = released.clone()
+                    let e_term = lc_py_analyze_branch_suite(
+                        blk, next_same, else_end, suite_indent, line_aliases, inside_loop, mut e_rel, mut exit_sets,
+                    )
+                    if !e_term { fallthrough_sets.push(e_rel) }
                     cur_hdr = else_end
                     break
                 } else {
@@ -1200,14 +1310,12 @@ priv fn lc_py_collect_finally_uncond_releases(
                     break
                 }
             }
-            if saw_else && !branch_sets.is_empty() {
-                for cand in branch_sets[0] {
-                    let in_all = for bi in 1..branch_sets.len() {
-                        if !branch_sets[bi].contains(cand) { break false }
-                    } else {
-                        true
-                    }
-                    if in_all { lc_vec_push_unique(mut out, cand) }
+            if saw_else {
+                if fallthrough_sets.is_empty() {
+                    return true
+                }
+                for r in lc_py_intersect_sets(fallthrough_sets) {
+                    lc_vec_push_unique(mut released, r)
                 }
             }
             k = cur_hdr
@@ -1215,16 +1323,110 @@ priv fn lc_py_collect_finally_uncond_releases(
         }
 
         if ktrim.starts_with("try:") {
-            lc_py_collect_try_body_releases(blk, k, finally_end_idx, line_aliases, mut out)
-            k += 1u64
+            let (next_k, term) = lc_py_analyze_nested_try(
+                blk, k, end_idx, suite_indent, line_aliases, inside_loop, mut released, mut exit_sets,
+            )
+            if term { return true }
+            k = next_k
+            continue
+        }
+
+        if ktrim.starts_with("for ") || ktrim.starts_with("for(")
+            || ktrim.starts_with("while ") || ktrim.starts_with("while(")
+            || ktrim.starts_with("async for ")
+        {
+            let loop_end = k + 1u64
+            while loop_end < end_idx && blk.lines[loop_end].indent > suite_indent {
+                loop_end += 1u64
+            }
+            let l_rel = released.clone()
+            let _ = lc_py_analyze_branch_suite(
+                blk, k, loop_end, suite_indent, line_aliases, true, mut l_rel, mut exit_sets,
+            )
+            k = loop_end
+            continue
+        }
+
+        if ktrim.starts_with("with ") || ktrim.starts_with("with(") || ktrim.starts_with("async with ") {
+            let with_end = k + 1u64
+            while with_end < end_idx && blk.lines[with_end].indent > suite_indent {
+                with_end += 1u64
+            }
+            let w_rel = released.clone()
+            let _ = lc_py_analyze_branch_suite(
+                blk, k, with_end, suite_indent, line_aliases, inside_loop, mut w_rel, mut exit_sets,
+            )
+            k = with_end
             continue
         }
 
         let al = line_aliases[k].clone()
-        lc_py_extract_uncond_releases_on_text(kstrip, mut al, mut out)
+        let seq: u64 = 0u64
+        if lc_py_scan_text_releases_and_exits(
+            kstrip,
+            k,
+            inside_loop,
+            mut seq,
+            mut al,
+            mut released,
+            mut exit_sets,
+        ) {
+            return true
+        }
         k += 1u64
     }
-    out
+    false
+}
+
+priv fn lc_py_collect_finally_uncond_releases(
+    blk: FnBlock,
+    finally_idx: u64,
+    finally_end_idx: u64,
+    line_aliases: Vec<Vec<(str, str)>>,
+) -> Vec<str> {
+    let released = Vec.new<str>()
+    let exit_sets = Vec.new<Vec<str>>()
+    let terminated = false
+    let fin_strip = strip_string_literals(blk.lines[finally_idx].code).trim()
+    if fin_strip.starts_with("finally:") {
+        let tail = fin_strip[8..fin_strip.len()].trim()
+        if !tail.is_empty() {
+            let al = line_aliases[finally_idx].clone()
+            let seq: u64 = 0u64
+            terminated = lc_py_scan_text_releases_and_exits(
+                tail,
+                finally_idx,
+                false,
+                mut seq,
+                mut al,
+                mut released,
+                mut exit_sets,
+            )
+        }
+    }
+    if !terminated && finally_idx + 1u64 < finally_end_idx {
+        let body_indent = blk.lines[finally_idx + 1u64].indent
+        if body_indent > blk.lines[finally_idx].indent {
+            terminated = lc_py_analyze_suite(
+                blk,
+                finally_idx + 1u64,
+                finally_end_idx,
+                body_indent,
+                line_aliases,
+                false,
+                mut released,
+                mut exit_sets,
+            )
+        }
+    }
+
+    // A lock is unconditionally released by `finally:` iff EVERY path (normal fall-through
+    // if reachable, AND every early `return`/`raise`/`break`/`continue` exit) releases it first.
+    let all_paths = exit_sets.clone()
+    if !terminated {
+        all_paths.push(released)
+    }
+    lc_py_intersect_sets(all_paths)
 }
 
 priv fn lc_py_collect_try_finally_spans(
@@ -1324,12 +1526,78 @@ priv fn lc_py_line_is_acquire_var_pos_guard(line_trim: str, acq_var: str) -> boo
     cond == acq_var || cond == "${acq_var} is True" || cond == "${acq_var} == True"
 }
 
+/// If `expr` starts directly with `<recv>.acquire(<balanced args>)`, returns `(recv, trailing_after_close_paren)`.
+priv fn lc_py_extract_single_acquire_call(expr: str) -> Option<(str, str)> {
+    let t = lc_strip_matching_outer_parens(expr.trim())
+    let .Some(at) = find_substr(t, ".acquire(") else { return .None }
+    let recv = t[0..at].trim()
+    if !lc_py_is_alias_ident_path(recv) { return .None }
+    let open_p = at + 8u64
+    let depth: i64 = 0i64
+    let close_p: Option<u64> = .None
+    for i in open_p..t.len() {
+        let b = t.byte(i)
+        if b == 40u8 { depth += 1i64 }
+        else if b == 41u8 {
+            depth -= 1i64
+            if depth == 0i64 {
+                close_p = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(cp) = close_p else { return .None }
+    let trailing = t[(cp + 1u64)..t.len()].trim()
+    .Some((recv, trailing))
+}
+
+/// Classifies an `if <cond>:` header containing `.acquire(`.
+/// Only a pure negated guard (`not lock.acquire(...)` / `lock.acquire(...) is False` / `== False`)
+/// or pure positive guard (`lock.acquire(...)` / `is True` / `== True`) is safe; any extra `or`/`and`
+/// condition (like `if not lock.acquire() or not data: return`) returns `.UnsafeIf`.
+priv fn lc_py_classify_if_acquire(cond_raw: str) -> (Vec<str>, PyAcquireGuardKind) {
+    let cond = lc_strip_matching_outer_parens(cond_raw.trim())
+    if cond.starts_with("not ") || cond.starts_with("not(") {
+        let inner = lc_strip_matching_outer_parens(cond[3..cond.len()].trim())
+        if lc_py_extract_single_acquire_call(inner) is .Some((recv, trailing)) {
+            if trailing.is_empty() {
+                return ([recv], .PureNegIf)
+            }
+        }
+    }
+    if lc_py_extract_single_acquire_call(cond) is .Some((recv, trailing)) {
+        if trailing == "is False" || trailing == "== False" {
+            return ([recv], .PureNegIf)
+        }
+        if trailing.is_empty() || trailing == "is True" || trailing == "== True" {
+            return ([recv], .PurePosIf)
+        }
+    }
+    let recvs = Vec.new<str>()
+    let pos: u64 = 0u64
+    while pos + 9u64 <= cond.len() {
+        let .Some(rel) = find_substr(cond[pos..cond.len()], ".acquire(") else { break }
+        let at = pos + rel
+        let recv = extract_receiver_before(cond, at)
+        if !recv.is_empty() {
+            lc_vec_push_unique(mut recvs, recv)
+        }
+        pos = at + 9u64
+    }
+    if recvs.is_empty() {
+        return (recvs, .Normal)
+    }
+    (recvs, .UnsafeIf)
+}
+
 priv fn lc_py_acquire_is_protected(
     blk: FnBlock,
     acq_li: u64,
     rem_same_line_unsafe: bool,
     canon_lock: str,
     acq_var: str,
+    guard_kind: PyAcquireGuardKind,
+    if_inline_body: bool,
     spans: Vec<PyTryFinallySpan>,
 ) -> bool {
     let acq_indent = blk.lines[acq_li].indent
@@ -1345,6 +1613,8 @@ priv fn lc_py_acquire_is_protected(
         }
     }
 
+    // Compound `if not lock.acquire() or not data: return` can exit early while holding the lock.
+    if guard_kind == .UnsafeIf { return false }
     if rem_same_line_unsafe { return false }
 
     // Advance past multiline `lock.acquire(\n ...)` arguments.
@@ -1355,14 +1625,50 @@ priv fn lc_py_acquire_is_protected(
         pdepth = pdepth + count_parens_outside_strings(blk.lines[acq_end_li].code)
     }
 
+    // Pure positive `if lock.acquire(...):` guard: matching `try: ... finally:` must start inside the `if` body.
+    if guard_kind == .PurePosIf {
+        if if_inline_body { return false }
+        for sp in spans {
+            if !sp.uncond_releases.contains(canon_lock) { continue }
+            if sp.try_idx <= acq_end_li || sp.try_indent <= acq_indent { continue }
+            let gap_ok = true
+            for g in (acq_end_li + 1u64)..sp.try_idx {
+                let gln = blk.lines[g]
+                if gln.indent <= acq_indent {
+                    gap_ok = false
+                    break
+                }
+                let gstrip = strip_string_literals(gln.code)
+                for seg in lc_split_top_level_semis(gstrip) {
+                    if lc_py_seg_is_unsafe_pre_try_gap(seg.trim()) {
+                        gap_ok = false
+                        break
+                    }
+                }
+                if !gap_ok { break }
+            }
+            if gap_ok { return true }
+        }
+        return false
+    }
+
+    // Pure negated `if not lock.acquire(...): return` guard: skip the `if` body (runs only when acquire failed),
+    // then require an immediate matching `try: ... finally:` at `acq_indent` with zero unsafe gap statements.
+    let gap_start = acq_end_li + 1u64
+    if guard_kind == .PureNegIf && !if_inline_body {
+        while gap_start < blk.lines.len() && blk.lines[gap_start].indent > acq_indent {
+            gap_start += 1u64
+        }
+    }
+
     // Position 2: immediately precedes a matching `try: ... finally:` with zero unsafe gap statements.
     for sp in spans {
         if !sp.uncond_releases.contains(canon_lock) { continue }
-        if sp.try_idx <= acq_end_li { continue }
+        if sp.try_idx < gap_start { continue }
 
         if sp.try_indent == acq_indent {
             let gap_ok = true
-            let g = acq_end_li + 1u64
+            let g = gap_start
             while g < sp.try_idx {
                 let gln = blk.lines[g]
                 if gln.indent < acq_indent {
@@ -1389,7 +1695,7 @@ priv fn lc_py_acquire_is_protected(
                 g += 1u64
             }
             if gap_ok { return true }
-        } else if !acq_var.is_empty() && sp.try_indent > acq_indent && sp.try_idx == acq_end_li + 2u64 {
+        } else if guard_kind == .Normal && !acq_var.is_empty() && sp.try_indent > acq_indent && sp.try_idx == acq_end_li + 2u64 {
             let gln = blk.lines[acq_end_li + 1u64]
             if gln.indent == acq_indent {
                 let gtrim = strip_string_literals(gln.code).trim()
@@ -1421,16 +1727,110 @@ priv fn analyze_py_resource_leak_unreleased(
         for li in body_start..blk.lines.len() {
             let ln = blk.lines[li]
             let stripped = strip_string_literals(ln.code)
-            let segs = lc_split_top_level_semis(stripped)
+            let trimmed_line = stripped.trim()
             let cur_aliases = line_aliases[li].clone()
             let line_low = to_ascii_lower(stripped)
             let same_line_has_release = line_low.contains(".release(") || line_low.contains(".unlock(") || line_low.contains("release()")
             let same_line_has_multi_stmt = stripped.contains(";")
 
+            // Handle `if ... .acquire(...):` / `elif ... .acquire(...):` compound headers before `;` splitting.
+            if (trimmed_line.starts_with("if ") || trimmed_line.starts_with("if(")
+                || trimmed_line.starts_with("elif ") || trimmed_line.starts_with("elif("))
+                && stripped.contains(".acquire(")
+            {
+                let hdr_text = trimmed_line.clone()
+                let pdepth = count_parens_outside_strings(ln.code)
+                let end_hdr = li
+                while pdepth > 0i64 && end_hdr + 1u64 < blk.lines.len() && end_hdr < li + 8u64 {
+                    end_hdr += 1u64
+                    hdr_text.push(" ")
+                    hdr_text.push(strip_string_literals(blk.lines[end_hdr].code).trim())
+                    pdepth = pdepth + count_parens_outside_strings(blk.lines[end_hdr].code)
+                }
+                let kw_len = if hdr_text.starts_with("elif") { 4u64 } else { 2u64 }
+                if lc_top_level_colon_pos(hdr_text) is .Some(cp) {
+                    let cond = hdr_text[kw_len..cp].trim()
+                    let inline_tail = hdr_text[(cp + 1u64)..hdr_text.len()].trim()
+                    let (if_recvs, guard_kind) = lc_py_classify_if_acquire(cond)
+                    for lock_name in if_recvs {
+                        let canon = lc_py_alias_resolve(cur_aliases, lock_name)
+                        if reported_canons.contains(canon) { continue }
+                        if lc_py_acquire_is_protected(blk, li, false, canon, "", guard_kind, !inline_tail.is_empty(), spans) {
+                            continue
+                        }
+                        let has_unprotected_release = same_line_has_release
+                        let has_early_exit_or_call = !inline_tail.is_empty()
+                        for k in (li + 1u64)..blk.lines.len() {
+                            let klow = to_ascii_lower(strip_string_literals(blk.lines[k].code))
+                            if klow.contains(".release(") || klow.contains(".unlock(") || klow.contains("release()") {
+                                has_unprotected_release = true
+                                break
+                            }
+                            if klow.contains("(") || klow.contains("return") || klow.contains("raise ") || klow.contains("throw ") {
+                                has_early_exit_or_call = true
+                            }
+                        }
+                        if has_unprotected_release || has_early_exit_or_call {
+                            let why = "Acquires lock `${lock_name}` in `${blk.name}` without matching unconditional `try ... finally` (or `with` context manager) release for `${lock_name}` — any exception, early return before `try:`, or conditional `finally:` branch permanently leaks the lock and deadlocks callers"
+                            reported_canons.push(canon.clone())
+                            out.push(RawFinding {
+                                kind: .ResourceLeakUnreleased,
+                                severity: "HIGH",
+                                confidence: "high",
+                                file: rel_file.clone(),
+                                line: ln.line_no,
+                                function: blk.name.clone(),
+                                detail: why,
+                                snippet: redact_secret_snippet(ln.raw),
+                                evidence_target: lock_name.clone(),
+                                evidence_exception: "manual lock acquire without unconditional try/finally or with cleanup leaks lock on exception, pre-try exit, or skipped finally branch",
+                            })
+                        }
+                    }
+                    // Also check for acquires inside an inline `if cond: lock.acquire()` body.
+                    if inline_tail.contains(".acquire(") {
+                        let tail_segs = lc_split_top_level_semis(inline_tail)
+                        let local_seq: u64 = 0u64
+                        for si in 0..tail_segs.len() {
+                            let seg = tail_segs[si]
+                            let st = seg.trim()
+                            lc_py_apply_alias_assign(st, li, mut local_seq, mut cur_aliases)
+                            let acquires = lc_extract_lock_acquires(seg, .Python)
+                            if acquires.is_empty() { continue }
+                            let acq_var = lc_py_extract_acquire_assigned_var(st)
+                            for (lock_name, _) in acquires {
+                                let canon = lc_py_alias_resolve(cur_aliases, lock_name)
+                                if reported_canons.contains(canon) { continue }
+                                if lc_py_acquire_is_protected(blk, li, true, canon, acq_var, .Normal, false, spans) {
+                                    continue
+                                }
+                                let why = "Acquires lock `${lock_name}` in `${blk.name}` without matching unconditional `try ... finally` (or `with` context manager) release for `${lock_name}` — any exception, early return before `try:`, or conditional `finally:` branch permanently leaks the lock and deadlocks callers"
+                                reported_canons.push(canon.clone())
+                                out.push(RawFinding {
+                                    kind: .ResourceLeakUnreleased,
+                                    severity: "HIGH",
+                                    confidence: "high",
+                                    file: rel_file.clone(),
+                                    line: ln.line_no,
+                                    function: blk.name.clone(),
+                                    detail: why,
+                                    snippet: redact_secret_snippet(ln.raw),
+                                    evidence_target: lock_name.clone(),
+                                    evidence_exception: "manual lock acquire without unconditional try/finally or with cleanup leaks lock on exception, pre-try exit, or skipped finally branch",
+                                })
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+
+            let segs = lc_split_top_level_semis(stripped)
+            let local_seq: u64 = 0u64
             for si in 0..segs.len() {
                 let seg = segs[si]
                 let st = seg.trim()
-                lc_py_apply_alias_assign(st, mut cur_aliases)
+                lc_py_apply_alias_assign(st, li, mut local_seq, mut cur_aliases)
                 let acquires = lc_extract_lock_acquires(seg, .Python)
                 if acquires.is_empty() { continue }
                 let acq_var = lc_py_extract_acquire_assigned_var(st)
@@ -1447,7 +1847,7 @@ priv fn analyze_py_resource_leak_unreleased(
                 for (lock_name, _) in acquires {
                     let canon = lc_py_alias_resolve(cur_aliases, lock_name)
                     if reported_canons.contains(canon) { continue }
-                    if lc_py_acquire_is_protected(blk, li, rem_unsafe, canon, acq_var, spans) {
+                    if lc_py_acquire_is_protected(blk, li, rem_unsafe, canon, acq_var, .Normal, false, spans) {
                         continue
                     }
 
