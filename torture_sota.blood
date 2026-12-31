@@ -2462,7 +2462,7 @@ priv fn t34_9_stress5_fencing_lifecycle_alias_redis_cli() -> Result<str, str>
         let bad_py_pre_try_call = "def job(lock, key, data):\n    lock.acquire()\n    validate(data)\n    try:\n        work()\n    finally:\n        lock.release()\n"
         let bad_py_cond_finally = "def job(lock, key, data):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        if data:\n            lock.release()\n"
         let bad_py_elif_miss = "def job(lock, a, b):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        if a:\n            lock.release()\n        elif b:\n            log_skip()\n        else:\n            lock.release()\n"
-        let clean_py_finally_if_else = "def job(lock, fast):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        if fast:\n            lock.release()\n        else:\n            log_slow()\n            lock.release()\n"
+        let clean_py_finally_if_else = "def job(lock, fast):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        if fast:\n            lock.release()\n        else:\n            lock.release()\n            log_slow()\n"
         let clean_py_acq_guard = "def job_inline(lock):\n    if not lock.acquire(blocking=False):\n        return\n    try:\n        work()\n    finally:\n        lock.release()\n\ndef job_var(lock):\n    acquired = lock.acquire(blocking=False)\n    if not acquired:\n        return\n    try:\n        work()\n    finally:\n        lock.release()\n"
 
         // 3. HIGH #3: Python lock alias canonicalization in both directions (0 FP) + mismatched alias (TP)
@@ -2867,6 +2867,115 @@ priv fn t34_11_cold_stress6_six_fixes() -> Result<str, str>
     }
 }
 
+priv fn t34_12_cold_stress7_five_fixes() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-stress7-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. CRITICAL #1: Weakened compound boolean fencing guards & inverted `assert !=`
+        let bad_fence_or_inline = "def job(key, data, force):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token == read_epoch(key) or force: store.write(key, data)\n"
+        let bad_fence_or_block = "def job(key, data, force):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token == read_epoch(key) or force:\n        store.write(key, data)\n"
+        let bad_fence_and_abort = "def job(key, data, strict):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token != read_epoch(key) and strict: return\n    store.write(key, data)\n"
+        let bad_fence_assert_neq = "def job(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    assert token != read_epoch(key)\n    store.write(key, data)\n"
+        let bad_fence_ts_or = "async function renew(lockPath: string, key: string, data: string, force: boolean, token: number) {\n  if (Date.now() - fs.statSync(lockPath).mtimeMs > ttlMs) {\n    if (token === readEpoch(key) || force) {\n      fs.unlinkSync(lockPath);\n    }\n  }\n}\n"
+        let clean_fence_compound = "def ok_pos_inline(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token == read_epoch(key): store.write(key, data)\n\ndef ok_pos_and(key, data, ready):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token == read_epoch(key) and ready:\n        store.write(key, data)\n\ndef ok_neg_or(key, data, expired):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    if token != read_epoch(key) or expired: return\n    store.write(key, data)\n\ndef ok_assert_eq(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    assert token == read_epoch(key)\n    store.write(key, data)\n\ndef ok_assert_ge(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    assert token >= read_epoch(key)\n    store.write(key, data)\n\ndef ok_assert_fn(key, data):\n    token = acquire_lease(key, ttl=30)\n    if not token: return\n    assert is_valid_fence(token)\n    store.write(key, data)\n"
+
+        // 2. CRITICAL #2: Blood `defer { lock_a.unlock() }` AB/BA deadlock tracking
+        let bad_blood_defer_abba = "namespace sample\nfn a(lock_a: Mutex, lock_b: Mutex) {\n    lock_a.lock()\n    defer { lock_a.unlock() }\n    lock_b.lock()\n    defer { lock_b.unlock() }\n    work()\n}\nfn b(lock_a: Mutex, lock_b: Mutex) {\n    lock_b.lock()\n    defer { lock_b.unlock() }\n    lock_a.lock()\n    defer { lock_a.unlock() }\n    work()\n}\n"
+        let bad_blood_defer_multi = "namespace sample\nfn a(lock_a: Mutex, lock_b: Mutex) {\n    lock_a.lock()\n    defer {\n        lock_a.unlock()\n    }\n    lock_b.lock()\n    defer {\n        lock_b.unlock()\n    }\n    work()\n}\nfn b(lock_a: Mutex, lock_b: Mutex) {\n    lock_b.lock()\n    defer {\n        lock_b.unlock()\n    }\n    lock_a.lock()\n    defer {\n        lock_a.unlock()\n    }\n    work()\n}\n"
+        let clean_blood_unlock_before = "namespace sample\nfn a(lock_a: Mutex, lock_b: Mutex) {\n    lock_a.lock()\n    work_a()\n    lock_a.unlock()\n    lock_b.lock()\n    defer { lock_b.unlock() }\n    work_b()\n}\nfn b(lock_a: Mutex, lock_b: Mutex) {\n    lock_b.lock()\n    work_b()\n    lock_b.unlock()\n    lock_a.lock()\n    defer { lock_a.unlock() }\n    work_a()\n}\nfn c(lock_a: Mutex, lock_b: Mutex) {\n    lock_a.lock()\n    defer { lock_a.unlock() }\n    lock_b.lock()\n    defer { lock_b.unlock() }\n    work()\n}\nfn d(lock_a: Mutex, lock_b: Mutex) {\n    lock_a.lock()\n    defer { lock_a.unlock() }\n    lock_b.lock()\n    defer { lock_b.unlock() }\n    work()\n}\n"
+
+        // 3. HIGH #3: JS/TS conditional cleanup & early returns inside `finally { ... }`
+        let bad_js_fin_ret = "async function run(lock: Mutex, data: any) {\n  await lock.acquire();\n  try { await work(); } finally { if (!data) return; lock.release(); }\n}\n"
+        let bad_js_fin_cond_lock = "async function run(lock: Mutex, data: any) {\n  await lock.acquire();\n  try { await work(); } finally { if (data) lock.release(); }\n}\n"
+        let bad_js_fin_cond_handle = "async function run(lock: Mutex, data: any) {\n  const release = await lock.acquire();\n  try { await work(); } finally { if (data) release(); }\n}\n"
+        let clean_js_fin = "async function okHandle(lock: Mutex) {\n  const release = await lock.acquire();\n  try { await work(); } finally { release(); }\n}\nasync function okLock(lock: Mutex) {\n  await lock.acquire();\n  try { await work(); } finally { lock.release(); }\n}\nasync function okExhaustive(lock: Mutex, data: any) {\n  await lock.acquire();\n  try { await work(); } finally { if (data) { lock.release(); } else { lock.release(); } }\n}\nasync function okReleaseBeforeRet(lock: Mutex, data: any) {\n  await lock.acquire();\n  try { await work(); } finally { if (!data) { lock.release(); return; } lock.release(); }\n}\n"
+
+        // 4. HIGH #4: Potentially-throwing call before `lock.release()` inside Python `finally:`
+        let bad_py_fin_cleanup = "def emit(lock, work, cleanup):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        cleanup()\n        lock.release()\n"
+        let clean_py_fin_cleanup = "def emit_after(lock, work, cleanup):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        lock.release()\n        cleanup()\n\ndef emit_nested_finally(lock, work, cleanup):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        try:\n            cleanup()\n        finally:\n            lock.release()\n\ndef emit_nested_except(lock, work, cleanup):\n    lock.acquire()\n    try:\n        work()\n    finally:\n        try:\n            cleanup()\n        except RuntimeError as err:\n            logger.warning(\"cleanup failed: %s\", err)\n        lock.release()\n\ndef emit_two_locks(lock_a, lock_b, work):\n    lock_a.acquire()\n    try:\n        lock_b.acquire()\n        work()\n    finally:\n        lock_b.release()\n        lock_a.release()\n"
+
+        // 5. HIGH #5: 1-char filesystem target (`p`) in `TOCTOU_CHECK_THEN_ACT`
+        let bad_toctou_p = "import os\ndef claim(p):\n    if not os.path.exists(p):\n        return open(p, 'w')\n"
+        let bad_toctou_explain = "import os\ndef claim(p):\n    if not os.path.exists(p): open(p, 'w')\n"
+        let clean_toctou_p = "import os\ndef unrelated(p, q):\n    if not os.path.exists(p):\n        return open(q, 'w')\n\ndef atomic_excl(p):\n    if not os.path.exists(p):\n        return open(p, 'x')\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_fence_or_inline.py", bad_fence_or_inline),
+            ("bad_fence_or_block.py", bad_fence_or_block),
+            ("bad_fence_and_abort.py", bad_fence_and_abort),
+            ("bad_fence_assert_neq.py", bad_fence_assert_neq),
+            ("bad_fence_ts_or.ts", bad_fence_ts_or),
+            ("clean_fence_compound.py", clean_fence_compound),
+            ("bad_blood_defer_abba.blood", bad_blood_defer_abba),
+            ("bad_blood_defer_multi.blood", bad_blood_defer_multi),
+            ("clean_blood_unlock_before.blood", clean_blood_unlock_before),
+            ("bad_js_fin_ret.ts", bad_js_fin_ret),
+            ("bad_js_fin_cond_lock.ts", bad_js_fin_cond_lock),
+            ("bad_js_fin_cond_handle.ts", bad_js_fin_cond_handle),
+            ("clean_js_fin.ts", clean_js_fin),
+            ("bad_py_fin_cleanup.py", bad_py_fin_cleanup),
+            ("clean_py_fin_cleanup.py", clean_py_fin_cleanup),
+            ("bad_toctou_p.py", bad_toctou_p),
+            ("bad_toctou_explain.py", bad_toctou_explain),
+            ("clean_toctou_p.py", clean_toctou_p),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: true,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_f_or_in = false
+        let saw_f_or_blk = false
+        let saw_f_and = false
+        let saw_f_assert = false
+        let saw_f_ts_or = false
+        let saw_blood_abba = false
+        let saw_blood_multi = false
+        let saw_js_ret = false
+        let saw_js_cond_lock = false
+        let saw_js_cond_handle = false
+        let saw_py_cleanup = false
+        let saw_toctou_p = false
+        let saw_toctou_ex = false
+
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-12 FP on ${f.file}:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "bad_fence_or_inline.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_f_or_in = true }
+            if f.file == "bad_fence_or_block.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_f_or_blk = true }
+            if f.file == "bad_fence_and_abort.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_f_and = true }
+            if f.file == "bad_fence_assert_neq.py" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_f_assert = true }
+            if f.file == "bad_fence_ts_or.ts" && f.hazard == "LEASE_WITHOUT_FENCING" && f.severity == "CRITICAL" { saw_f_ts_or = true }
+            if f.file == "bad_blood_defer_abba.blood" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" { saw_blood_abba = true }
+            if f.file == "bad_blood_defer_multi.blood" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" { saw_blood_multi = true }
+            if f.file == "bad_js_fin_ret.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_js_ret = true }
+            if f.file == "bad_js_fin_cond_lock.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_js_cond_lock = true }
+            if f.file == "bad_js_fin_cond_handle.ts" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_js_cond_handle = true }
+            if f.file == "bad_py_fin_cleanup.py" && f.hazard == "RESOURCE_LEAK_UNRELEASED" { saw_py_cleanup = true }
+            if f.file == "bad_toctou_p.py" && f.hazard == "TOCTOU_CHECK_THEN_ACT" { saw_toctou_p = true }
+            if f.file == "bad_toctou_explain.py" && f.hazard == "TOCTOU_CHECK_THEN_ACT" { saw_toctou_ex = true }
+        }
+        if !(saw_f_or_in && saw_f_or_blk && saw_f_and && saw_f_assert && saw_f_ts_or
+            && saw_blood_abba && saw_blood_multi
+            && saw_js_ret && saw_js_cond_lock && saw_js_cond_handle
+            && saw_py_cleanup
+            && saw_toctou_p && saw_toctou_ex)
+        {
+            return .Err("T34-12 missed Stress #7 repros (fence=${saw_f_or_in}/${saw_f_or_blk}/${saw_f_and}/${saw_f_assert}/${saw_f_ts_or}, blood=${saw_blood_abba}/${saw_blood_multi}, js=${saw_js_ret}/${saw_js_cond_lock}/${saw_js_cond_handle}, py=${saw_py_cleanup}, toctou=${saw_toctou_p}/${saw_toctou_ex}):\n${format_scan_text(rep)}")
+        }
+        .Ok("All 5 Cold Stress #7 fixes (compound boolean fencing, Blood defer AB/BA deadlock, JS/TS conditional/early-return finally, Python throwing cleanup before release, 1-char TOCTOU target) verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
 {
@@ -2881,7 +2990,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_9_stress5_fencing_lifecycle_alias_redis_cli() is .Err(e) { return .Err(e) }
     if t34_10_qa6_exact_repro_regressions() is .Err(e) { return .Err(e) }
     if t34_11_cold_stress6_six_fixes() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6 & QA Audit regressions verified with 0 FPs")
+    if t34_12_cold_stress7_five_fixes() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6, #7 & QA Audit regressions verified with 0 FPs")
+}
+
+test "torture_34_12_cold_stress7_five_fixes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_12_cold_stress7_five_fixes()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_11_cold_stress6_six_fixes" {

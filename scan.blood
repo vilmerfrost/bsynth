@@ -2922,11 +2922,126 @@ priv fn fencing_has_eq_cmp(s: str) -> bool {
     false
 }
 
-priv fn fencing_cond_sense(cond_raw: str, bool_vars: Vec<(str, bool)>) -> (bool, bool, bool) {
+priv fn fencing_split_top_level_bool(s: str, is_or: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let depth: i64 = 0i64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth > 0i64 { depth -= 1i64 }
+            i += 1u64
+            continue
+        }
+        if depth == 0i64 {
+            let op_len: u64 = 0u64
+            if is_or {
+                if i + 2u64 <= n && b == 124u8 && s.byte(i + 1u64) == 124u8 {
+                    op_len = 2u64
+                } else if i + 2u64 <= n && bytes_match_at(s, i, "or") {
+                    let left_ok = i == 0u64 || !is_ident_byte(s.byte(i - 1u64))
+                    let right_ok = i + 2u64 >= n || !is_ident_byte(s.byte(i + 2u64))
+                    if left_ok && right_ok { op_len = 2u64 }
+                }
+            } else {
+                if i + 2u64 <= n && b == 38u8 && s.byte(i + 1u64) == 38u8 {
+                    op_len = 2u64
+                } else if i + 3u64 <= n && bytes_match_at(s, i, "and") {
+                    let left_ok = i == 0u64 || !is_ident_byte(s.byte(i - 1u64))
+                    let right_ok = i + 3u64 >= n || !is_ident_byte(s.byte(i + 3u64))
+                    if left_ok && right_ok { op_len = 3u64 }
+                }
+            }
+            if op_len > 0u64 {
+                let part = s[start..i].trim()
+                if !part.is_empty() { out.push(part) }
+                i += op_len
+                start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if start < n {
+        let tail = s[start..n].trim()
+        if !tail.is_empty() { out.push(tail) }
+    }
+    out
+}
+
+priv fn fencing_has_top_level_cmp(s: str) -> bool {
+    let n = s.len()
+    let depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0i64 { depth -= 1i64 } }
+        else if depth == 0i64 {
+            if b == 60u8 || b == 62u8 { return true }
+            if i + 1u64 < n && (b == 61u8 || b == 33u8) && s.byte(i + 1u64) == 61u8 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fencing_cond_sense_depth(cond_raw: str, bool_vars: Vec<(str, bool)>, depth: u64) -> (bool, bool, bool) {
+    if depth > 8u64 { return (false, false, false) }
     let c = lc_strip_matching_outer_parens(cond_raw.trim())
     if c.is_empty() { return (false, false, false) }
 
-    // 1. Check tracked boolean variables assigned earlier from a fencing comparison (e.g. `ok = (token == read_epoch(key))`).
+    // 1. Decompose top-level `or` / `||` (lowest precedence):
+    //    - `allows_mismatch_exit` holds if ANY disjunct forces mismatch exit (`token != epoch or expired`).
+    //    - `allows_match_enclose` holds ONLY if EVERY disjunct enforces the fence (`token == epoch or force` is WEAKENED!).
+    let or_parts = fencing_split_top_level_bool(c, true)
+    if or_parts.len() > 1u64 {
+        let any_mis = false
+        let all_pos = true
+        for p in or_parts {
+            let (_, pmis, ppos) = fencing_cond_sense_depth(p, bool_vars, depth + 1u64)
+            if pmis { any_mis = true }
+            if !ppos { all_pos = false }
+        }
+        return (any_mis || all_pos, any_mis, all_pos)
+    }
+
+    // 2. Decompose top-level `and` / `&&` (higher precedence):
+    //    - `allows_mismatch_exit` holds ONLY if EVERY conjunct forces mismatch exit (`token != epoch and strict` is WEAKENED!).
+    //    - `allows_match_enclose` holds if ANY conjunct enforces the fence (`token == epoch and ready` is STRICTER!).
+    let and_parts = fencing_split_top_level_bool(c, false)
+    if and_parts.len() > 1u64 {
+        let all_mis = true
+        let any_pos = false
+        for p in and_parts {
+            let (_, pmis, ppos) = fencing_cond_sense_depth(p, bool_vars, depth + 1u64)
+            if !pmis { all_mis = false }
+            if ppos { any_pos = true }
+        }
+        return (all_mis || any_pos, all_mis, any_pos)
+    }
+
+    // 3. Top-level unary negation (`not ...` / `!...`): swaps mismatch-exit and match-enclose senses via De Morgan duality.
+    if c.starts_with("not ") || c.starts_with("not(") {
+        let (is_f, pmis, ppos) = fencing_cond_sense_depth(c[3..c.len()].trim(), bool_vars, depth + 1u64)
+        return (is_f, ppos, pmis)
+    }
+    if c.starts_with("!") && c.len() > 1u64 && c.byte(1u64) != 61u8 {
+        let rest = c[1..c.len()].trim()
+        if !fencing_has_top_level_cmp(rest) {
+            let (is_f, pmis, ppos) = fencing_cond_sense_depth(rest, bool_vars, depth + 1u64)
+            return (is_f, ppos, pmis)
+        }
+    }
+
+    // 4. Tracked boolean variables assigned earlier from a fencing comparison (e.g. `ok = (token == read_epoch(key))`).
     for (v, is_mismatch) in bool_vars {
         let is_pos_exact = c == v
             || c == "${v} == true" || c == "${v} is true" || c == "${v} === true"
@@ -2934,40 +3049,32 @@ priv fn fencing_cond_sense(cond_raw: str, bool_vars: Vec<(str, bool)>) -> (bool,
         if is_pos_exact {
             return if is_mismatch { (true, true, false) } else { (true, false, true) }
         }
-        let is_neg_exact = c == "not ${v}" || c == "not(${v})" || c == "!${v}" || c == "!(${v})"
-            || c == "${v} == false" || c == "${v} is false" || c == "${v} === false"
+        let is_neg_exact = c == "${v} == false" || c == "${v} is false" || c == "${v} === false"
             || c == "${v} != true" || c == "${v} !== true"
         if is_neg_exact {
             return if is_mismatch { (true, false, true) } else { (true, true, false) }
         }
-        if has_ident_word(c, v) {
-            let has_neg_v = c.contains("not ${v}") || c.contains("not(${v})") || c.contains("!${v}")
-                || c.contains("${v} == false") || c.contains("${v} is false") || c.contains("${v} === false")
-            if (c.contains(" or ") || c.contains("||")) && ((has_neg_v && !is_mismatch) || (!has_neg_v && is_mismatch)) {
-                return (true, true, false)
-            }
-            if (c.contains(" and ") || c.contains("&&")) && ((!has_neg_v && !is_mismatch) || (has_neg_v && is_mismatch)) {
-                return (true, false, true)
-            }
-        }
     }
 
-    // 2. Direct fencing comparison or check in condition.
+    // 5. Direct atomic fencing comparison or verification call in condition.
     if !fencing_expr_has_check(c) { return (false, false, false) }
     let has_neq = c.contains("!=")
     let has_eq = fencing_has_eq_cmp(c)
     let has_ord = c.contains("<") || c.contains(">")
-    let is_neg = c.starts_with("not ") || c.starts_with("not(") || c.starts_with("!")
     if has_neq && !has_eq && !has_ord {
-        return if is_neg { (true, false, true) } else { (true, true, false) }
+        return (true, true, false)
     }
     if has_eq && !has_neq && !has_ord {
-        return if is_neg { (true, true, false) } else { (true, false, true) }
+        return (true, false, true)
     }
     if has_ord || (has_eq && has_neq) {
         return (true, true, true)
     }
-    if is_neg { (true, true, false) } else { (true, false, true) }
+    (true, false, true)
+}
+
+priv fn fencing_cond_sense(cond_raw: str, bool_vars: Vec<(str, bool)>) -> (bool, bool, bool) {
+    fencing_cond_sense_depth(cond_raw, bool_vars, 0u64)
 }
 
 priv fn fencing_is_plain_ident(s: str) -> bool {
@@ -3149,7 +3256,6 @@ priv fn write_is_fenced_py(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_i
                 let aexpr = if !comma_parts.is_empty() { comma_parts[0].trim() } else { raw_aexpr }
                 let (is_f, _, allows_pos) = fencing_cond_sense(aexpr, bool_vars)
                 if is_f && allows_pos { return true }
-                if fencing_expr_has_check(aexpr) { return true }
                 continue
             }
             if find_write_call_open_paren(st).is_some() { continue }
@@ -3176,6 +3282,18 @@ priv fn write_is_fenced_py(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_i
             }
         }
         j += 1u64
+    }
+    // Check inline single-line `if <match>: store.write(...)` on `write_idx` itself.
+    let wtrim = to_ascii_lower(strip_string_literals(blk.lines[write_idx].code)).trim()
+    if wtrim.starts_with("if ") || wtrim.starts_with("if(") || wtrim.starts_with("elif ") || wtrim.starts_with("elif(") {
+        let kw_len = if wtrim.starts_with("elif") { 4u64 } else { 2u64 }
+        if lc_top_level_colon_pos(wtrim) is .Some(cp) {
+            let cond_low = wtrim[kw_len..cp].trim()
+            let (is_fencing, _, allows_match_enclose) = fencing_cond_sense(cond_low, bool_vars)
+            if is_fencing && allows_match_enclose {
+                return true
+            }
+        }
     }
     false
 }
@@ -3278,8 +3396,18 @@ priv fn write_is_fenced_brace(blk: FnBlock, lang: SourceLang, lows: Vec<str>, st
             let st = seg.trim()
             if st.is_empty() { continue }
             if st.starts_with("assert ") || st.starts_with("assert(") || st.starts_with("assert!(") {
-                if fencing_expr_has_check(st) { return true }
-                let (is_f, _, allows_pos) = fencing_cond_sense(st[6..st.len()].trim(), bool_vars)
+                let raw_aexpr = if st.starts_with("assert!(") {
+                    let inner = st[8..st.len()].trim()
+                    if inner.ends_with(")") { inner[0..(inner.len() - 1u64)].trim() } else { inner }
+                } else if st.starts_with("assert(") {
+                    let inner = st[7..st.len()].trim()
+                    if inner.ends_with(")") { inner[0..(inner.len() - 1u64)].trim() } else { inner }
+                } else {
+                    st[6..st.len()].trim()
+                }
+                let comma_parts = lc_split_top_level_commas(raw_aexpr)
+                let aexpr = if !comma_parts.is_empty() { comma_parts[0].trim() } else { raw_aexpr }
+                let (is_f, _, allows_pos) = fencing_cond_sense(aexpr, bool_vars)
                 if is_f && allows_pos { return true }
                 continue
             }
@@ -3306,6 +3434,28 @@ priv fn write_is_fenced_brace(blk: FnBlock, lang: SourceLang, lows: Vec<str>, st
             if fencing_is_standalone_verify_call(st) { return true }
         }
         j += 1u64
+    }
+    // Check inline single-line `if (<match>) store.write(...)` / `if (<match>) { store.write(...); }` on `write_idx`.
+    let wtrim = to_ascii_lower(strip_string_literals(blk.lines[write_idx].code)).trim()
+    if (wtrim.starts_with("if ") || wtrim.starts_with("if(")) && !wtrim.starts_with("else if") {
+        let cond_low = wtrim[2..wtrim.len()].trim()
+        if find_substr(wtrim, "(") is .Some(lp) && (lang == .JsTs || lang == .Vue) {
+            let pdepth: i64 = 0i64
+            let rp = lp
+            for k in lp..wtrim.len() {
+                let b = wtrim.byte(k)
+                if b == 40u8 { pdepth += 1i64 }
+                else if b == 41u8 {
+                    pdepth -= 1i64
+                    if pdepth == 0i64 { rp = k; break }
+                }
+            }
+            if rp > lp { cond_low = wtrim[(lp + 1u64)..rp].trim() }
+        } else if find_substr(cond_low, "{") is .Some(ob) {
+            cond_low = cond_low[0..ob].trim()
+        }
+        let (is_fencing, _, allows_match_enclose) = fencing_cond_sense(cond_low, bool_vars)
+        if is_fencing && allows_match_enclose { return true }
     }
     false
 }
@@ -3524,9 +3674,20 @@ priv fn py_execute_is_mutating(code: str, raw: str) -> bool {
 priv fn is_py_lease_protected_mutation(code: str, low: str, raw: str) -> bool {
     let t = low.trim()
     if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ")
-        || t.starts_with("if ") || t.starts_with("elif ") || t.starts_with("while ")
         || t.starts_with("import ") || t.starts_with("from ")
     {
+        return false
+    }
+    if t.starts_with("if ") || t.starts_with("if(")
+        || t.starts_with("elif ") || t.starts_with("elif(")
+        || t.starts_with("while ") || t.starts_with("while(")
+    {
+        if lc_top_level_colon_pos(code) is .Some(cp) {
+            let tail = code[(cp + 1u64)..code.len()].trim()
+            if !tail.is_empty() {
+                return is_py_lease_protected_mutation(tail, to_ascii_lower(tail), tail)
+            }
+        }
         return false
     }
     if py_has_kwarg(t, "nx", .Some("true")) || has_any_marker(t, [
@@ -3746,6 +3907,16 @@ priv fn py_prefix_negated(stripped: str, pos: u64) -> bool {
     pre.contains("not ") || pre.contains("not(")
 }
 
+priv fn is_valid_toctou_target(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    if is_private_tmp_var(to_ascii_lower(tok)) { return false }
+    if tok.len() == 1u64 {
+        let b = tok.byte(0u64)
+        return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+    }
+    true
+}
+
 priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: u64) -> Option<ToctouCheck> {
     let candidate = match lang {
         .Python => code.contains("exists(") || code.contains("isfile(") || code.contains("is_file("),
@@ -3765,35 +3936,35 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             if find_substr(stripped, "os.path.exists(") is .Some(pos) {
                 let tok = extract_first_arg_expr(code, pos + 14u64)
-                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, "os.path.isfile(") is .Some(pos) {
                 let tok = extract_first_arg_expr(code, pos + 14u64)
-                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, "os.path.lexists(") is .Some(pos) {
                 let tok = extract_first_arg_expr(code, pos + 15u64)
-                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, ".exists()") is .Some(pos) {
                 let tok = extract_receiver_before(code, pos)
-                if tok.len() >= 2u64 && !tok.ends_with("os.path") && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) && !tok.ends_with("os.path") {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, ".is_file()") is .Some(pos) {
                 let tok = extract_receiver_before(code, pos)
-                if tok.len() >= 2u64 && !tok.ends_with("os.path") && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) && !tok.ends_with("os.path") {
                     let negated = py_prefix_negated(stripped, pos)
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
@@ -3807,7 +3978,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             if find_substr(stripped, "existsSync(") is .Some(pos) {
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
                 let tok = extract_first_arg_expr(code, pos + 10u64)
-                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
@@ -3820,7 +3991,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             if find_substr(stripped, "Fs.exists(") is .Some(pos) {
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
                 let tok = extract_first_arg_expr(code, pos + 9u64)
-                if tok.len() >= 2u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
@@ -3832,7 +4003,7 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
             }
             if find_substr(stripped, "os.Stat(") is .Some(pos) {
                 let tok = extract_first_arg_expr(code, pos + 7u64)
-                if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     let negated = stripped.contains("IsNotExist")
                         || stripped.contains("ErrNotExist")
                         || stripped.contains("!= nil")
@@ -3853,14 +4024,14 @@ priv fn extract_toctou_check(code: str, lang: SourceLang, line_no: u64, indent: 
                 } else {
                     extract_receiver_before(code, pos)
                 }
-                if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
             if find_substr(stripped, ".is_file()") is .Some(pos) {
                 let negated = pos > 0u64 && stripped[0..pos].contains("!")
                 let tok = extract_receiver_before(code, pos)
-                if tok.len() >= 1u64 && !is_private_tmp_var(to_ascii_lower(tok)) {
+                if is_valid_toctou_target(tok) {
                     return .Some(ToctouCheck { target: tok, line_no, indent, negated })
                 }
             }
@@ -5143,8 +5314,17 @@ priv fn analyze_fn_block(
                     } else {
                         true
                     }
+                    let act_code = if lang == .Python && ln.line_no == tc.line_no {
+                        match lc_top_level_colon_pos(code) {
+                            .Some(cp) => code[(cp + 1u64)..code.len()].trim(),
+                            .None => "",
+                        }
+                    } else {
+                        code
+                    }
                     if in_branch
-                        && is_toctou_act_on_target(code, lang, tc.target, tc.negated)
+                        && !act_code.is_empty()
+                        && is_toctou_act_on_target(act_code, lang, tc.target, tc.negated)
                         && !act_is_wrapped_in_try_catch(blk.lines, idx, lang)
                     {
                         break tc.target.clone()

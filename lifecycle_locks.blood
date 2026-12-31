@@ -1061,10 +1061,54 @@ priv fn lc_py_seg_is_early_exit(seg_trim: str, inside_loop: bool) -> bool {
     false
 }
 
+priv fn lc_py_seg_is_non_release_call(st: str) -> bool {
+    let n = st.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.byte(i) == 40u8 && i > 0u64 {
+            let end = i
+            while end > 0u64 && (st.byte(end - 1u64) == 32u8 || st.byte(end - 1u64) == 9u8) {
+                end -= 1u64
+            }
+            let start = end
+            while start > 0u64 && is_ident_byte(st.byte(start - 1u64)) {
+                start -= 1u64
+            }
+            if end > start {
+                let callee = st[start..end]
+                let is_kw = callee == "if" || callee == "elif" || callee == "while"
+                    || callee == "for" || callee == "not" || callee == "and"
+                    || callee == "or" || callee == "in" || callee == "is"
+                    || callee == "return" || callee == "raise" || callee == "assert"
+                    || callee == "with" || callee == "del" || callee == "lambda"
+                let is_dot_release = start > 0u64 && st.byte(start - 1u64) == 46u8
+                    && (callee == "release" || callee == "unlock")
+                let is_stdlib_log = if start > 0u64 && st.byte(start - 1u64) == 46u8
+                    && (callee == "debug" || callee == "info" || callee == "warning"
+                        || callee == "warn" || callee == "error" || callee == "exception"
+                        || callee == "critical")
+                {
+                    let recv = extract_receiver_before(st, start - 1u64)
+                    let recv_low = to_ascii_lower(recv)
+                    recv_low == "logger" || recv_low == "logging" || recv_low.ends_with(".logger")
+                } else {
+                    false
+                }
+                if !is_kw && !is_dot_release && !is_stdlib_log {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn lc_py_scan_text_releases_and_exits(
     text: str,
     line_idx: u64,
     inside_loop: bool,
+    catch_call_raises: bool,
     mut local_seq: u64,
     mut cur_aliases: Vec<(str, str)>,
     mut released: Vec<str>,
@@ -1075,6 +1119,10 @@ priv fn lc_py_scan_text_releases_and_exits(
     // Handle inline compound `if cond: stmt1; stmt2` before splitting on `;` so every
     // semicolon-separated statement after `:` stays inside the `if` branch.
     if (trimmed.starts_with("if ") || trimmed.starts_with("if(")) && lc_top_level_colon_pos(trimmed) is .Some(cp) {
+        let cond = trimmed[2..cp].trim()
+        if !catch_call_raises && lc_py_seg_is_non_release_call(cond) {
+            exit_sets.push(released.clone())
+        }
         let body = trimmed[(cp + 1u64)..trimmed.len()].trim()
         if !body.is_empty() {
             let b_rel = released.clone()
@@ -1084,6 +1132,7 @@ priv fn lc_py_scan_text_releases_and_exits(
                 body,
                 line_idx,
                 inside_loop,
+                catch_call_raises,
                 mut b_seq,
                 mut b_al,
                 mut b_rel,
@@ -1099,6 +1148,10 @@ priv fn lc_py_scan_text_releases_and_exits(
         if lc_py_seg_is_early_exit(st, inside_loop) {
             exit_sets.push(released.clone())
             return true
+        }
+        if !catch_call_raises && lc_py_seg_is_non_release_call(st) {
+            // An unguarded call inside `finally:` can raise and abort before subsequent `lock.release()`.
+            exit_sets.push(released.clone())
         }
         if lc_py_seg_is_conditional_release(st) { continue }
         let found = Vec.new<str>()
@@ -1132,6 +1185,7 @@ priv fn lc_py_analyze_branch_suite(
     hdr_indent: u64,
     line_aliases: Vec<Vec<(str, str)>>,
     inside_loop: bool,
+    catch_call_raises: bool,
     mut b_rel: Vec<str>,
     mut exit_sets: Vec<Vec<str>>,
 ) -> bool {
@@ -1145,6 +1199,7 @@ priv fn lc_py_analyze_branch_suite(
                 tail,
                 hdr_idx,
                 inside_loop,
+                catch_call_raises,
                 mut seq,
                 mut al,
                 mut b_rel,
@@ -1162,6 +1217,7 @@ priv fn lc_py_analyze_branch_suite(
         b_ind,
         line_aliases,
         inside_loop,
+        catch_call_raises,
         mut b_rel,
         mut exit_sets,
     )
@@ -1174,15 +1230,17 @@ priv fn lc_py_analyze_nested_try(
     try_indent: u64,
     line_aliases: Vec<Vec<(str, str)>>,
     inside_loop: bool,
+    catch_call_raises: bool,
     mut released: Vec<str>,
     mut exit_sets: Vec<Vec<str>>,
 ) -> (u64, bool) {
-    // Collect clause ranges `(hdr_idx, end_idx, is_finally)` belonging to this `try:` statement.
+    // Collect clause ranges `(hdr_idx, end_idx)` belonging to this `try:` statement.
     let try_end = try_idx + 1u64
     while try_end < limit_idx && blk.lines[try_end].indent > try_indent {
         try_end += 1u64
     }
     let except_clauses = Vec.new<(u64, u64)>()
+    let has_except_handler = false
     let fin_clause: Option<(u64, u64)> = .None
     let cur = try_end
     while cur < limit_idx && blk.lines[cur].indent == try_indent {
@@ -1197,8 +1255,11 @@ priv fn lc_py_analyze_nested_try(
             break
         } else if ct.starts_with("except:") || ct.starts_with("except ")
             || ct.starts_with("except*:") || ct.starts_with("except* ")
-            || ct.starts_with("else:")
         {
+            has_except_handler = true
+            except_clauses.push((cur, c_end))
+            cur = c_end
+        } else if ct.starts_with("else:") {
             except_clauses.push((cur, c_end))
             cur = c_end
         } else {
@@ -1213,7 +1274,7 @@ priv fn lc_py_analyze_nested_try(
     if fin_clause is .Some((f_idx, f_end)) {
         let f_rel = released.clone()
         inner_fin_term = lc_py_analyze_branch_suite(
-            blk, f_idx, f_end, try_indent, line_aliases, inside_loop, mut f_rel, mut inner_fin_exits,
+            blk, f_idx, f_end, try_indent, line_aliases, inside_loop, catch_call_raises, mut f_rel, mut inner_fin_exits,
         )
         let f_sets = inner_fin_exits.clone()
         if !inner_fin_term { f_sets.push(f_rel) }
@@ -1221,15 +1282,16 @@ priv fn lc_py_analyze_nested_try(
     }
 
     // Analyze `try:` body and any `except:`/`else:` clauses to record any early exits.
+    // Calls inside the `try:` body are caught when a matching `except:` handler exists.
     let raw_body_exits = Vec.new<Vec<str>>()
     let try_rel = released.clone()
     let try_term = lc_py_analyze_branch_suite(
-        blk, try_idx, try_end, try_indent, line_aliases, inside_loop, mut try_rel, mut raw_body_exits,
+        blk, try_idx, try_end, try_indent, line_aliases, inside_loop, catch_call_raises || has_except_handler, mut try_rel, mut raw_body_exits,
     )
     for (ec_idx, ec_end) in except_clauses {
         let ec_rel = released.clone()
         let _ = lc_py_analyze_branch_suite(
-            blk, ec_idx, ec_end, try_indent, line_aliases, inside_loop, mut ec_rel, mut raw_body_exits,
+            blk, ec_idx, ec_end, try_indent, line_aliases, inside_loop, catch_call_raises, mut ec_rel, mut raw_body_exits,
         )
     }
     for ex in raw_body_exits {
@@ -1241,7 +1303,7 @@ priv fn lc_py_analyze_nested_try(
         exit_sets.push(fex.clone())
     }
 
-    if !try_term {
+    if !try_term && !has_except_handler {
         for r in try_rel { lc_vec_push_unique(mut released, r) }
     }
     for r in inner_fin_uncond { lc_vec_push_unique(mut released, r) }
@@ -1255,6 +1317,7 @@ priv fn lc_py_analyze_suite(
     suite_indent: u64,
     line_aliases: Vec<Vec<(str, str)>>,
     inside_loop: bool,
+    catch_call_raises: bool,
     mut released: Vec<str>,
     mut exit_sets: Vec<Vec<str>>,
 ) -> bool {
@@ -1274,6 +1337,13 @@ priv fn lc_py_analyze_suite(
 
         // `if ... [elif ...] [else:]` chain at this suite's indent level.
         if ktrim.starts_with("if ") || ktrim.starts_with("if(") {
+            if !catch_call_raises {
+                if lc_top_level_colon_pos(ktrim) is .Some(cp) {
+                    if lc_py_seg_is_non_release_call(ktrim[2..cp].trim()) {
+                        exit_sets.push(released.clone())
+                    }
+                }
+            }
             let fallthrough_sets = Vec.new<Vec<str>>()
             let saw_else = false
             let cur_hdr = k
@@ -1284,7 +1354,7 @@ priv fn lc_py_analyze_suite(
                 }
                 let b_rel = released.clone()
                 let b_term = lc_py_analyze_branch_suite(
-                    blk, cur_hdr, next_same, suite_indent, line_aliases, inside_loop, mut b_rel, mut exit_sets,
+                    blk, cur_hdr, next_same, suite_indent, line_aliases, inside_loop, catch_call_raises, mut b_rel, mut exit_sets,
                 )
                 if !b_term { fallthrough_sets.push(b_rel) }
 
@@ -1294,6 +1364,13 @@ priv fn lc_py_analyze_suite(
                 }
                 let nt = strip_string_literals(blk.lines[next_same].code).trim()
                 if nt.starts_with("elif ") || nt.starts_with("elif(") {
+                    if !catch_call_raises {
+                        if lc_top_level_colon_pos(nt) is .Some(ecp) {
+                            if lc_py_seg_is_non_release_call(nt[4..ecp].trim()) {
+                                exit_sets.push(released.clone())
+                            }
+                        }
+                    }
                     cur_hdr = next_same
                     continue
                 } else if nt.starts_with("else:") {
@@ -1304,7 +1381,7 @@ priv fn lc_py_analyze_suite(
                     }
                     let e_rel = released.clone()
                     let e_term = lc_py_analyze_branch_suite(
-                        blk, next_same, else_end, suite_indent, line_aliases, inside_loop, mut e_rel, mut exit_sets,
+                        blk, next_same, else_end, suite_indent, line_aliases, inside_loop, catch_call_raises, mut e_rel, mut exit_sets,
                     )
                     if !e_term { fallthrough_sets.push(e_rel) }
                     cur_hdr = else_end
@@ -1328,7 +1405,7 @@ priv fn lc_py_analyze_suite(
 
         if ktrim.starts_with("try:") {
             let (next_k, term) = lc_py_analyze_nested_try(
-                blk, k, end_idx, suite_indent, line_aliases, inside_loop, mut released, mut exit_sets,
+                blk, k, end_idx, suite_indent, line_aliases, inside_loop, catch_call_raises, mut released, mut exit_sets,
             )
             if term { return true }
             k = next_k
@@ -1345,7 +1422,7 @@ priv fn lc_py_analyze_suite(
             }
             let l_rel = released.clone()
             let _ = lc_py_analyze_branch_suite(
-                blk, k, loop_end, suite_indent, line_aliases, true, mut l_rel, mut exit_sets,
+                blk, k, loop_end, suite_indent, line_aliases, true, catch_call_raises, mut l_rel, mut exit_sets,
             )
             k = loop_end
             continue
@@ -1358,7 +1435,7 @@ priv fn lc_py_analyze_suite(
             }
             let w_rel = released.clone()
             let _ = lc_py_analyze_branch_suite(
-                blk, k, with_end, suite_indent, line_aliases, inside_loop, mut w_rel, mut exit_sets,
+                blk, k, with_end, suite_indent, line_aliases, inside_loop, catch_call_raises, mut w_rel, mut exit_sets,
             )
             k = with_end
             continue
@@ -1370,6 +1447,7 @@ priv fn lc_py_analyze_suite(
             kstrip,
             k,
             inside_loop,
+            catch_call_raises,
             mut seq,
             mut al,
             mut released,
@@ -1401,6 +1479,7 @@ priv fn lc_py_collect_finally_uncond_releases(
                 tail,
                 finally_idx,
                 false,
+                false,
                 mut seq,
                 mut al,
                 mut released,
@@ -1417,6 +1496,7 @@ priv fn lc_py_collect_finally_uncond_releases(
                 finally_end_idx,
                 body_indent,
                 line_aliases,
+                false,
                 false,
                 mut released,
                 mut exit_sets,
@@ -2013,6 +2093,315 @@ priv fn lc_js_word_at(s: str, pos: u64, word: str) -> bool {
     left_ok && right_ok
 }
 
+priv fn lc_js_skip_ws_and_semis(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 59u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn lc_js_find_simple_stmt_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let pdepth: i64 = 0i64
+    let bdepth: i64 = 0i64
+    let cdepth: i64 = 0i64
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == 40u8 { pdepth += 1i64 }
+        else if b == 41u8 { if pdepth > 0i64 { pdepth -= 1i64 } }
+        else if b == 91u8 { bdepth += 1i64 }
+        else if b == 93u8 { if bdepth > 0i64 { bdepth -= 1i64 } }
+        else if b == 123u8 { cdepth += 1i64 }
+        else if b == 125u8 {
+            if cdepth == 0i64 { break }
+            cdepth -= 1i64
+        } else if (b == 59u8 || b == 10u8) && pdepth == 0i64 && bdepth == 0i64 && cdepth == 0i64 {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn lc_js_is_conditional_expr(expr: str) -> bool {
+    let n = expr.len()
+    let depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b = expr.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1i64 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0i64 { depth -= 1i64 } }
+        else if depth == 0i64 {
+            if i + 1u64 < n && ((b == 38u8 && expr.byte(i + 1u64) == 38u8) || (b == 124u8 && expr.byte(i + 1u64) == 124u8)) {
+                return true
+            }
+            if b == 63u8 {
+                let next_b = if i + 1u64 < n { expr.byte(i + 1u64) } else { 0u8 }
+                // Allow optional chaining `?.` (`release?.()`), treat ternary `?` and nullish `??` as conditional.
+                if next_b != 46u8 { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lc_js_analyze_one_stmt(
+    s: str,
+    pos: u64,
+    inside_loop: bool,
+    depth: u64,
+    mut rel_locks: Vec<str>,
+    mut rel_handles: Vec<str>,
+    mut exit_locks: Vec<Vec<str>>,
+    mut exit_handles: Vec<Vec<str>>,
+) -> (u64, bool) {
+    if depth > 12u64 { return (s.len(), false) }
+    let p = lc_js_skip_ws_and_semis(s, pos)
+    let n = s.len()
+    if p >= n { return (p, false) }
+
+    // Block `{ ... }`
+    if s.byte(p) == 123u8 {
+        if lc_js_match_delim(s, p, 123u8, 125u8) is .Some(close) {
+            let term = lc_js_analyze_block(
+                s[(p + 1u64)..close],
+                inside_loop,
+                depth + 1u64,
+                mut rel_locks,
+                mut rel_handles,
+                mut exit_locks,
+                mut exit_handles,
+            )
+            return (close + 1u64, term)
+        }
+        return (n, false)
+    }
+
+    // `if (...) <then> [else <else>]`
+    if lc_js_word_at(s, p, "if") {
+        let lp = lc_js_skip_ws(s, p + 2u64)
+        if lp < n && s.byte(lp) == 40u8 {
+            if lc_js_match_delim(s, lp, 40u8, 41u8) is .Some(rp) {
+                let then_start = lc_js_skip_ws(s, rp + 1u64)
+                let t_locks = rel_locks.clone()
+                let t_handles = rel_handles.clone()
+                let (after_then, t_term) = lc_js_analyze_one_stmt(
+                    s, then_start, inside_loop, depth + 1u64, mut t_locks, mut t_handles, mut exit_locks, mut exit_handles,
+                )
+                let maybe_else = lc_js_skip_ws(s, after_then)
+                if maybe_else < n && lc_js_word_at(s, maybe_else, "else") {
+                    let else_start = lc_js_skip_ws(s, maybe_else + 4u64)
+                    let e_locks = rel_locks.clone()
+                    let e_handles = rel_handles.clone()
+                    let (after_else, e_term) = lc_js_analyze_one_stmt(
+                        s, else_start, inside_loop, depth + 1u64, mut e_locks, mut e_handles, mut exit_locks, mut exit_handles,
+                    )
+                    if t_term && e_term { return (after_else, true) }
+                    if !t_term && !e_term {
+                        rel_locks = lc_py_intersect_sets([t_locks, e_locks])
+                        rel_handles = lc_py_intersect_sets([t_handles, e_handles])
+                    } else if t_term {
+                        rel_locks = e_locks
+                        rel_handles = e_handles
+                    } else {
+                        rel_locks = t_locks
+                        rel_handles = t_handles
+                    }
+                    return (after_else, false)
+                }
+                return (after_then, false)
+            }
+        }
+    }
+
+    // `try { ... } [catch (...) { ... }] [finally { ... }]`
+    if lc_js_word_at(s, p, "try") {
+        let try_open = lc_js_skip_ws(s, p + 3u64)
+        if try_open < n && s.byte(try_open) == 123u8 {
+            if lc_js_match_delim(s, try_open, 123u8, 125u8) is .Some(try_close) {
+                let cur = lc_js_skip_ws(s, try_close + 1u64)
+                let catch_span: Option<(u64, u64)> = .None
+                if cur < n && lc_js_word_at(s, cur, "catch") {
+                    let cpos = lc_js_skip_ws(s, cur + 5u64)
+                    if cpos < n && s.byte(cpos) == 40u8 {
+                        if lc_js_match_delim(s, cpos, 40u8, 41u8) is .Some(cp) {
+                            cpos = lc_js_skip_ws(s, cp + 1u64)
+                        }
+                    }
+                    if cpos < n && s.byte(cpos) == 123u8 {
+                        if lc_js_match_delim(s, cpos, 123u8, 125u8) is .Some(cc) {
+                            catch_span = .Some((cpos + 1u64, cc))
+                            cur = lc_js_skip_ws(s, cc + 1u64)
+                        }
+                    }
+                }
+                let fin_span: Option<(u64, u64)> = .None
+                if cur < n && lc_js_word_at(s, cur, "finally") {
+                    let fpos = lc_js_skip_ws(s, cur + 7u64)
+                    if fpos < n && s.byte(fpos) == 123u8 {
+                        if lc_js_match_delim(s, fpos, 123u8, 125u8) is .Some(fc) {
+                            fin_span = .Some((fpos + 1u64, fc))
+                            cur = fc + 1u64
+                        }
+                    }
+                }
+
+                let inner_fin_locks = Vec.new<str>()
+                let inner_fin_handles = Vec.new<str>()
+                let inner_fin_ex_locks = Vec.new<Vec<str>>()
+                let inner_fin_ex_handles = Vec.new<Vec<str>>()
+                let inner_fin_term = false
+                if fin_span is .Some((fs, fe)) {
+                    let fl = rel_locks.clone()
+                    let fh = rel_handles.clone()
+                    inner_fin_term = lc_js_analyze_block(
+                        s[fs..fe], inside_loop, depth + 1u64, mut fl, mut fh, mut inner_fin_ex_locks, mut inner_fin_ex_handles,
+                    )
+                    let fl_sets = inner_fin_ex_locks.clone()
+                    let fh_sets = inner_fin_ex_handles.clone()
+                    if !inner_fin_term {
+                        fl_sets.push(fl)
+                        fh_sets.push(fh)
+                    }
+                    inner_fin_locks = lc_py_intersect_sets(fl_sets)
+                    inner_fin_handles = lc_py_intersect_sets(fh_sets)
+                }
+
+                let raw_ex_locks = Vec.new<Vec<str>>()
+                let raw_ex_handles = Vec.new<Vec<str>>()
+                let t_locks = rel_locks.clone()
+                let t_handles = rel_handles.clone()
+                let t_term = lc_js_analyze_block(
+                    s[(try_open + 1u64)..try_close], inside_loop, depth + 1u64, mut t_locks, mut t_handles, mut raw_ex_locks, mut raw_ex_handles,
+                )
+                let fall_locks = Vec.new<Vec<str>>()
+                let fall_handles = Vec.new<Vec<str>>()
+                if !t_term {
+                    fall_locks.push(t_locks)
+                    fall_handles.push(t_handles)
+                }
+                if catch_span is .Some((cs, ce)) {
+                    let c_locks = rel_locks.clone()
+                    let c_handles = rel_handles.clone()
+                    let c_term = lc_js_analyze_block(
+                        s[cs..ce], inside_loop, depth + 1u64, mut c_locks, mut c_handles, mut raw_ex_locks, mut raw_ex_handles,
+                    )
+                    if !c_term {
+                        fall_locks.push(c_locks)
+                        fall_handles.push(c_handles)
+                    }
+                }
+                for ex in raw_ex_locks {
+                    let merged = ex.clone()
+                    for r in inner_fin_locks { lc_vec_push_unique(mut merged, r) }
+                    exit_locks.push(merged)
+                }
+                for ex in raw_ex_handles {
+                    let merged = ex.clone()
+                    for r in inner_fin_handles { lc_vec_push_unique(mut merged, r) }
+                    exit_handles.push(merged)
+                }
+                for fex in inner_fin_ex_locks { exit_locks.push(fex.clone()) }
+                for fex in inner_fin_ex_handles { exit_handles.push(fex.clone()) }
+
+                for r in lc_py_intersect_sets(fall_locks) { lc_vec_push_unique(mut rel_locks, r) }
+                for r in lc_py_intersect_sets(fall_handles) { lc_vec_push_unique(mut rel_handles, r) }
+                for r in inner_fin_locks { lc_vec_push_unique(mut rel_locks, r) }
+                for r in inner_fin_handles { lc_vec_push_unique(mut rel_handles, r) }
+                return (cur, inner_fin_term)
+            }
+        }
+    }
+
+    // `for (...) <stmt>`, `while (...) <stmt>`, `switch (...) { ... }`
+    let loop_kw: u64 = if lc_js_word_at(s, p, "for") { 3u64 }
+        else if lc_js_word_at(s, p, "while") { 5u64 }
+        else if lc_js_word_at(s, p, "switch") { 6u64 }
+        else { 0u64 }
+    if loop_kw > 0u64 {
+        let lp = lc_js_skip_ws(s, p + loop_kw)
+        if lp < n && s.byte(lp) == 40u8 {
+            if lc_js_match_delim(s, lp, 40u8, 41u8) is .Some(rp) {
+                let body_start = lc_js_skip_ws(s, rp + 1u64)
+                let l_locks = rel_locks.clone()
+                let l_handles = rel_handles.clone()
+                let (after_loop, _) = lc_js_analyze_one_stmt(
+                    s, body_start, true, depth + 1u64, mut l_locks, mut l_handles, mut exit_locks, mut exit_handles,
+                )
+                return (after_loop, false)
+            }
+        }
+    }
+
+    // Simple statement ending at `;` or `\n`
+    let end = lc_js_find_simple_stmt_end(s, p)
+    let next_p = if end < n && (s.byte(end) == 59u8 || s.byte(end) == 10u8) {
+        end + 1u64
+    } else if end > p {
+        end
+    } else {
+        p + 1u64
+    }
+    let st = s[p..end].trim()
+    if lc_js_word_at(st, 0u64, "return")
+        || lc_js_word_at(st, 0u64, "throw")
+        || (!inside_loop && (lc_js_word_at(st, 0u64, "break") || lc_js_word_at(st, 0u64, "continue")))
+    {
+        exit_locks.push(rel_locks.clone())
+        exit_handles.push(rel_handles.clone())
+        return (next_p, true)
+    }
+    if !st.is_empty() && !lc_js_is_conditional_expr(st) {
+        lc_collect_method_releases_on_line(st, [".release(", ".unlock("], mut rel_locks)
+        lc_collect_bare_calls_on_line(st, mut rel_handles)
+    }
+    (next_p, false)
+}
+
+priv fn lc_js_analyze_block(
+    body: str,
+    inside_loop: bool,
+    depth: u64,
+    mut rel_locks: Vec<str>,
+    mut rel_handles: Vec<str>,
+    mut exit_locks: Vec<Vec<str>>,
+    mut exit_handles: Vec<Vec<str>>,
+) -> bool {
+    let pos: u64 = 0u64
+    let n = body.len()
+    while pos < n {
+        let p = lc_js_skip_ws_and_semis(body, pos)
+        if p >= n { break }
+        let (next_p, term) = lc_js_analyze_one_stmt(
+            body, p, inside_loop, depth, mut rel_locks, mut rel_handles, mut exit_locks, mut exit_handles,
+        )
+        if term { return true }
+        pos = if next_p > p { next_p } else { p + 1u64 }
+    }
+    false
+}
+
+priv fn lc_js_collect_finally_uncond_releases(fin_body: str) -> (Vec<str>, Vec<str>) {
+    let rel_locks = Vec.new<str>()
+    let rel_handles = Vec.new<str>()
+    let exit_locks = Vec.new<Vec<str>>()
+    let exit_handles = Vec.new<Vec<str>>()
+    let terminated = lc_js_analyze_block(
+        fin_body, false, 0u64, mut rel_locks, mut rel_handles, mut exit_locks, mut exit_handles,
+    )
+    let all_lock_paths = exit_locks.clone()
+    let all_handle_paths = exit_handles.clone()
+    if !terminated {
+        all_lock_paths.push(rel_locks)
+        all_handle_paths.push(rel_handles)
+    }
+    (lc_py_intersect_sets(all_lock_paths), lc_py_intersect_sets(all_handle_paths))
+}
+
 priv fn lc_js_collect_try_finally_spans(flat: str) -> Vec<JsTryFinallySpan> {
     let spans = Vec.new<JsTryFinallySpan>()
     let n = flat.len()
@@ -2046,10 +2435,7 @@ priv fn lc_js_collect_try_finally_spans(flat: str) -> Vec<JsTryFinallySpan> {
                         if fin_open < n && flat.byte(fin_open) == 123u8 {
                             if lc_js_match_delim(flat, fin_open, 123u8, 125u8) is .Some(fin_close) {
                                 let fin_body = flat[(fin_open + 1u64)..fin_close]
-                                let rel_locks = Vec.new<str>()
-                                let rel_handles = Vec.new<str>()
-                                lc_collect_method_releases_on_line(fin_body, [".release(", ".unlock("], mut rel_locks)
-                                lc_collect_bare_calls_on_line(fin_body, mut rel_handles)
+                                let (rel_locks, rel_handles) = lc_js_collect_finally_uncond_releases(fin_body)
                                 spans.push(JsTryFinallySpan {
                                     try_kw_pos: i,
                                     try_depth: depth,
@@ -3356,12 +3742,18 @@ priv fn analyze_lock_order_inversion(
         // Stack of currently held locks: `(lock_key, lock_display, line_no, indent_or_depth)`
         let held = Vec.new<(str, str, u64, u64)>()
         let brace_depth: u64 = 0u64
+        let defer_block_depth: Option<u64> = .None
 
         let li = start_li
         while li < blk.lines.len() {
             let ln = blk.lines[li]
             let stripped = if lang == .JsTs || lang == .Vue { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
             let trimmed0 = stripped.trim()
+            let (d, _) = count_braces_outside_strings(ln.code)
+            let in_defer_block = match defer_block_depth {
+                .Some(dd) => brace_depth > dd,
+                .None => false,
+            }
 
             // Pop `with` locks in Python when indentation drops back to or below the `with` header
             if lang == .Python {
@@ -3413,12 +3805,25 @@ priv fn analyze_lock_order_inversion(
                 }
             } else {
                 // Process each semicolon-separated segment in order so multi-acquire, unlock, and local rebinding work accurately
+                let started_defer_on_line = false
                 for seg in lc_split_top_level_semis(stripped) {
                     let seg_trim = seg.trim()
                     if lang == .Python {
                         lc_apply_py_local_assign(seg_trim, scopes.aliases, mut env)
                     }
-                    if !(lang == .Go && seg_trim.starts_with("defer ")) {
+                    let is_defer_seg = (lang == .Go && seg_trim.starts_with("defer "))
+                        || (lang == .Blood && (
+                            seg_trim.starts_with("defer ")
+                            || seg_trim.starts_with("defer{")
+                            || seg_trim.starts_with("errdefer ")
+                            || seg_trim.starts_with("errdefer{")
+                        ))
+                    if is_defer_seg {
+                        started_defer_on_line = true
+                    }
+                    // Deferred unlocks (`Go` `defer` / `Blood` `defer { ... }` / `errdefer { ... }`) run at function exit,
+                    // NOT immediately — keep the lock held across subsequent acquires so AB/BA inversions are caught.
+                    if !in_defer_block && !is_defer_seg {
                         let unlocks = lc_extract_unlocks_on_line(seg_trim, lang, env)
                         if !unlocks.is_empty() {
                             let kept = Vec.new<(str, str, u64, u64)>()
@@ -3428,30 +3833,37 @@ priv fn analyze_lock_order_inversion(
                             held = kept
                         }
                     }
-                    let found_locks = lc_extract_locks_on_line(seg_trim, lang, mut env)
-                    for lref in found_locks {
-                        for (outer_key, outer_disp, outer_line, _) in held {
-                            if outer_key != lref.key {
-                                edges.push(LockOrderEdge {
-                                    first_key: outer_key.clone(),
-                                    second_key: lref.key.clone(),
-                                    first_lock: outer_disp.clone(),
-                                    second_lock: lref.display.clone(),
-                                    fn_name: blk.name.clone(),
-                                    first_line: outer_line,
-                                    second_line: ln.line_no,
-                                    second_raw: ln.raw.clone(),
-                                })
+                    if !in_defer_block && !is_defer_seg {
+                        let found_locks = lc_extract_locks_on_line(seg_trim, lang, mut env)
+                        for lref in found_locks {
+                            for (outer_key, outer_disp, outer_line, _) in held {
+                                if outer_key != lref.key {
+                                    edges.push(LockOrderEdge {
+                                        first_key: outer_key.clone(),
+                                        second_key: lref.key.clone(),
+                                        first_lock: outer_disp.clone(),
+                                        second_lock: lref.display.clone(),
+                                        fn_name: blk.name.clone(),
+                                        first_line: outer_line,
+                                        second_line: ln.line_no,
+                                        second_raw: ln.raw.clone(),
+                                    })
+                                }
                             }
+                            held.push((lref.key.clone(), lref.display.clone(), ln.line_no, 999999u64))
                         }
-                        held.push((lref.key.clone(), lref.display.clone(), ln.line_no, 999999u64))
                     }
+                }
+                if started_defer_on_line && d > 0i64 && defer_block_depth.is_none() {
+                    defer_block_depth = .Some(brace_depth)
                 }
             }
 
-            let (d, _) = count_braces_outside_strings(ln.code)
             if d > 0i64 { brace_depth = brace_depth + d.to_u64() }
             else if d < 0i64 && brace_depth >= (-d).to_u64() { brace_depth = brace_depth - (-d).to_u64() }
+            if defer_block_depth is .Some(dd) {
+                if brace_depth <= dd { defer_block_depth = .None }
+            }
             li += advance
         }
     }
