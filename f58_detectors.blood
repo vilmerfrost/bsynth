@@ -983,8 +983,9 @@ priv fn f58_sql_extract_update_table(stmt_low: str) -> str {
     if end > 0u64 { rest[0..end].clone().replace("\"", "").replace("`", "") } else { "" }
 }
 
-priv fn f58_sql_set_updates_status(set_part: str) -> bool {
+priv fn f58_sql_set_status_cols(set_part: str) -> Vec<str> {
     // Look for word-bounded `status =`, `state =`, `*_status =`, `*_state =` inside the SET clause.
+    let cols = Vec.new<str>()
     let n = set_part.len()
     let i: u64 = 0u64
     while i < n {
@@ -1007,13 +1008,13 @@ priv fn f58_sql_set_updates_status(set_part: str) -> bool {
                 let parts = col.split(".")
                 let leaf = parts[parts.len() - 1u64]
                 if leaf == "status" || leaf == "state" || leaf.ends_with("_status") || leaf.ends_with("_state") {
-                    return true
+                    if !cols.contains(leaf) { cols.push(leaf.clone()) }
                 }
             }
         }
         i += 1u64
     }
-    false
+    cols
 }
 
 priv fn f58_sql_tail_is_state_cmp(tail_raw: str) -> bool {
@@ -1040,42 +1041,58 @@ priv fn f58_sql_tail_is_state_cmp(tail_raw: str) -> bool {
         || tail.starts_with("is ")
 }
 
-priv fn f58_sql_where_guards_state(where_raw: str) -> bool {
+priv fn f58_sql_where_has_guard_ident(clean: str, tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let pos: u64 = 0u64
+    while pos + tok.len() <= clean.len() {
+        let .Some(rel) = find_substr(clean[pos..clean.len()], tok) else { break }
+        let at = pos + rel
+        let after = at + tok.len()
+        // Strict SQL identifier boundaries: prev and next char must NOT be [A-Za-z0-9_].
+        let left_ok = at == 0u64 || !is_ident_byte(clean.byte(at - 1u64))
+        let right_ok = after >= clean.len() || !is_ident_byte(clean.byte(after))
+        if left_ok && right_ok {
+            let tail = clean[after..clean.len()]
+            if f58_sql_tail_is_state_cmp(tail) {
+                return true
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn f58_sql_where_guards_state(where_raw: str, set_cols: Vec<str>) -> bool {
     if where_raw.is_empty() { return false }
-    // Trim any trailing RETURNING / ORDER BY / LIMIT clause so `RETURNING status` never counts as a WHERE guard.
+    // Trim any trailing top-level RETURNING / ORDER BY / LIMIT clause so `RETURNING status` never counts as a WHERE guard.
     let where_part = where_raw.clone()
     for stop_kw in ["returning", "order by", "limit"] {
-        if f58_find_sql_word(where_part, stop_kw) is .Some(sp) {
+        if sota_find_top_level_sql_word(where_part, stop_kw) is .Some(sp) {
             where_part = where_part[0..sp].trim()
         }
     }
     if where_part.is_empty() { return false }
     // Normalize SQL identifier quotes (`"status"`, `` `status` ``) while preserving single quotes (`'running'`).
     let clean = where_part.replace("\"", "").replace("`", "")
-    // Optimistic concurrency / fencing guard.
-    if has_any_marker(clean, [
-        "version =", "version=", "row_version", "lock_version",
-        "revision =", "revision=", "epoch =", "epoch=",
-        "etag =", "etag=", "fencing_token", "updated_at =", "updated_at=",
-    ]) {
-        return true
+    // Optimistic concurrency / fencing guard on strict SQL identifier boundaries.
+    for tok in [
+        "version", "row_version", "lock_version",
+        "revision", "epoch", "etag", "fencing_token", "updated_at",
+    ] {
+        if f58_sql_where_has_guard_ident(clean, tok) {
+            return true
+        }
     }
-    // Prior-state predicate on status/state column (including table-qualified `j.status`, `job_status`,
-    // parenthesized `AND (status = 'running' OR ...)`, `COALESCE(status, '') != ...`, `IS DISTINCT FROM`, `= ANY(...)`).
+    // Prior-state predicate on status/state column (strict identifier boundaries, plus any exact
+    // compound status column mutated by SET such as `job_status`).
     for tok in ["status", "state"] {
-        let pos: u64 = 0u64
-        while pos + tok.len() <= clean.len() {
-            let .Some(rel) = find_substr(clean[pos..clean.len()], tok) else { break }
-            let at = pos + rel
-            let after = at + tok.len()
-            let right_ok = after >= clean.len() || !is_ident_byte(clean.byte(after))
-            if right_ok {
-                let tail = clean[after..clean.len()]
-                if f58_sql_tail_is_state_cmp(tail) {
-                    return true
-                }
-            }
-            pos = at + 1u64
+        if f58_sql_where_has_guard_ident(clean, tok) {
+            return true
+        }
+    }
+    for col in set_cols {
+        if col != "status" && col != "state" && f58_sql_where_has_guard_ident(clean, col) {
+            return true
         }
     }
     false
@@ -1259,12 +1276,17 @@ priv fn f58_check_sql_statement(
     let .Some(set_pos) = f58_find_sql_word(after_up, "set") else { return }
     if set_pos <= 6u64 { return }
     let after_set = after_up[(set_pos + 3u64)..after_up.len()].trim()
-    let (set_part, where_part): (str, str) = match f58_find_sql_word(after_set, "where") {
-        .Some(wp) => (after_set[0..wp].trim(), after_set[(wp + 5u64)..after_set.len()].trim()),
-        .None => (after_set.clone(), ""),
+    let after_set_before_ret = match sota_find_top_level_sql_word(after_set, "returning") {
+        .Some(rp) => after_set[0..rp].trim(),
+        .None => after_set.clone(),
     }
-    if !f58_sql_set_updates_status(set_part) { return }
-    if f58_sql_where_guards_state(where_part) { return }
+    let (set_part, where_part): (str, str) = match sota_find_top_level_sql_word(after_set_before_ret, "where") {
+        .Some(wp) => (after_set_before_ret[0..wp].trim(), after_set_before_ret[(wp + 5u64)..after_set_before_ret.len()].trim()),
+        .None => (after_set_before_ret.clone(), ""),
+    }
+    let set_cols = f58_sql_set_status_cols(set_part)
+    if set_cols.is_empty() { return }
+    if f58_sql_where_guards_state(where_part, set_cols) { return }
 
     let tbl = f58_sql_extract_update_table(after_up)
     let target = if tbl.is_empty() { "table" } else { tbl }

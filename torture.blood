@@ -1876,6 +1876,11 @@ pub fn run_torture_suite(cfg: TortureConfig) -> TortureReport
         let r = torture_29_pr_check_hunk_scope_explain_and_drilldown()
         tt_record(mut suites, 29u64, "torture_29_pr_check_hunk_scope_explain_and_drilldown", r, t.elapsed_ns().to_f64() / 1000000.0)
     }
+    if tt_should_run(cfg.only, "torture_30_sota_qa_regressions") {
+        let t = std.time.Timer.start()
+        let r = torture_30_sota_qa_regressions()
+        tt_record(mut suites, 30u64, "torture_30_sota_qa_regressions", r, t.elapsed_ns().to_f64() / 1000000.0)
+    }
 
     let passed: u64 = 0u64
     let failed: u64 = 0u64

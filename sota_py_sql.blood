@@ -576,6 +576,37 @@ priv fn analyze_py_unguarded_bg_task(
 // 6. SQL_MISSING_WHERE (Unguarded DELETE FROM <table> without WHERE)
 // ============================================================================
 
+/// Finds a SQL keyword strictly at parenthesis depth 0 on SQL identifier boundaries.
+priv fn sota_find_top_level_sql_word(s: str, word: str) -> Option<u64> {
+    let wlen = word.len()
+    let slen = s.len()
+    if wlen == 0u64 || wlen > slen { return .None }
+    let depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < slen {
+        let b = s.byte(i)
+        if b == 40u8 {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 {
+            if depth > 0i64 { depth -= 1i64 }
+            i += 1u64
+            continue
+        }
+        if depth == 0i64 && i + wlen <= slen && s[i..(i + wlen)] == word {
+            let left_ok = i == 0u64 || !is_ident_byte(s.byte(i - 1u64))
+            let right_ok = i + wlen >= slen || !is_ident_byte(s.byte(i + wlen))
+            if left_ok && right_ok {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn sota_check_sql_missing_where_stmt(
     rel_file: str,
     line_no: u64,
@@ -585,13 +616,19 @@ priv fn sota_check_sql_missing_where_stmt(
     mut out: Vec<RawFinding>,
 ) {
     let norm = f58_collapse_ws(to_ascii_lower(masked_stmt))
-    let .Some(del_pos) = f58_find_sql_word(norm, "delete") else { return }
+    let .Some(del_pos) = sota_find_top_level_sql_word(norm, "delete") else { return }
     // Never flag DDL `ON DELETE CASCADE` / `ON DELETE SET NULL` / `ON DELETE RESTRICT`
     if del_pos >= 3u64 && norm[0..del_pos].trim().ends_with("on") { return }
     let after_del = norm[(del_pos + 6u64)..norm.len()].trim()
     if !after_del.starts_with("from ") { return }
-    if f58_find_sql_word(after_del, "where").is_some() { return }
-    let tbl_rest = after_del[5..after_del.len()].trim()
+    // Strip top-level `RETURNING ...` and require a top-level `WHERE` at paren depth 0 before it.
+    let before_ret = match sota_find_top_level_sql_word(after_del, "returning") {
+        .Some(rp) => after_del[0..rp].trim(),
+        .None => after_del.clone(),
+    }
+    if sota_find_top_level_sql_word(before_ret, "where").is_some() { return }
+    let tbl_rest = before_ret[5..before_ret.len()].trim()
+    if tbl_rest.starts_with("only ") { tbl_rest = tbl_rest[5..tbl_rest.len()].trim() }
     let end: u64 = 0u64
     while end < tbl_rest.len() {
         let b = tbl_rest.byte(end)

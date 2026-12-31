@@ -558,6 +558,276 @@ priv fn committed_source(root: str, oid: str, rel: str) -> Option<str> needs { s
     (try result.stdout.to_str()).ok()
 }
 
+priv fn pr_statement_end_line(source: str, start_line: u64) -> u64 {
+    if start_line == 0u64 || source.is_empty() { return start_line }
+    let lines = source.lines()
+    if start_line > lines.len() { return start_line }
+    let first_idx = start_line - 1u64
+    let first_low = to_ascii_lower(lines[first_idx].trim())
+    let is_sql_stmt = first_low.starts_with("update ") || first_low.starts_with("delete ")
+        || first_low.starts_with("insert ") || first_low.starts_with("select ")
+        || first_low == "update" || first_low == "delete"
+
+    let paren_d: i64 = 0i64
+    let brack_d: i64 = 0i64
+    let triple_q: u8 = 0u8
+    let in_bt = false
+    let max_idx = if first_idx + 40u64 < lines.len() { first_idx + 40u64 } else { lines.len() }
+    let end_line = start_line
+
+    for idx in first_idx..max_idx {
+        let ln = lines[idx]
+        let t = ln.trim()
+        if idx > first_idx && is_sql_stmt && triple_q == 0u8 && !in_bt && paren_d <= 0i64 && brack_d <= 0i64 {
+            if t.is_empty() { break }
+        }
+        end_line = idx + 1u64
+        let n = ln.len()
+        let i: u64 = 0u64
+        let in_sq = false
+        let in_dq = false
+        let esc = false
+        let saw_semi = false
+        while i < n {
+            let b = ln.byte(i)
+            if triple_q != 0u8 {
+                if b == 92u8 && i + 1u64 < n { i += 2u64; continue }
+                if b == triple_q && i + 2u64 < n && ln.byte(i + 1u64) == triple_q && ln.byte(i + 2u64) == triple_q {
+                    triple_q = 0u8
+                    i += 3u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if in_bt {
+                if b == 92u8 && i + 1u64 < n { i += 2u64; continue }
+                if b == 96u8 { in_bt = false }
+                i += 1u64
+                continue
+            }
+            if esc { esc = false; i += 1u64; continue }
+            if (in_sq || in_dq) && b == 92u8 { esc = true; i += 1u64; continue }
+            if !in_sq && !in_dq {
+                if (b == 34u8 || b == 39u8) && i + 2u64 < n && ln.byte(i + 1u64) == b && ln.byte(i + 2u64) == b {
+                    triple_q = b
+                    i += 3u64
+                    continue
+                }
+                if b == 96u8 { in_bt = true; i += 1u64; continue }
+                if b == 39u8 { in_sq = true; i += 1u64; continue }
+                if b == 34u8 { in_dq = true; i += 1u64; continue }
+                if b == 35u8 { break }
+                if b == 45u8 && i + 1u64 < n && ln.byte(i + 1u64) == 45u8 { break }
+                if b == 47u8 && i + 1u64 < n && ln.byte(i + 1u64) == 47u8 { break }
+                if b == 40u8 { paren_d += 1i64 }
+                else if b == 41u8 { if paren_d > 0i64 { paren_d -= 1i64 } }
+                else if b == 91u8 { brack_d += 1i64 }
+                else if b == 93u8 { if brack_d > 0i64 { brack_d -= 1i64 } }
+                else if b == 59u8 && paren_d == 0i64 && brack_d == 0i64 { saw_semi = true }
+            } else if in_sq && b == 39u8 {
+                in_sq = false
+            } else if in_dq && b == 34u8 {
+                in_dq = false
+            }
+            i += 1u64
+        }
+        let open = paren_d > 0i64 || brack_d > 0i64 || triple_q != 0u8 || in_bt || t.ends_with("\\")
+        if is_sql_stmt {
+            if saw_semi && !open { break }
+            if !open && idx + 1u64 < max_idx {
+                let nxt = lines[idx + 1u64].trim()
+                if nxt.is_empty() || nxt.starts_with("--") { break }
+            }
+        } else if !open {
+            break
+        }
+    }
+    end_line
+}
+
+priv struct PrBaseIdentity {
+    file: str,
+    func: str,
+    hazard: str,
+    snippet: str = "",
+}
+
+priv fn pr_base_exact_key(id: PrBaseIdentity) -> str {
+    let parts: Vec<str> = [normalize_rel_path(id.file), id.func.clone(), id.hazard.clone(), normalize_code_line(id.snippet)]
+    std.json.encode(parts)
+}
+
+priv fn pr_base_fn_key(id: PrBaseIdentity) -> str {
+    let parts: Vec<str> = [normalize_rel_path(id.file), id.func.clone(), id.hazard.clone()]
+    std.json.encode(parts)
+}
+
+priv fn pr_scan_base_counts(
+    root: str,
+    base_oid: str,
+    files: Vec<str>,
+) -> (Map<str, u64>, Map<str, u64>)
+    needs { std.sys.Clock, std.sys.Process }
+{
+    let exact_counts = Map.new<str, u64>()
+    let fn_counts = Map.new<str, u64>()
+    let today = today_utc_date()
+    for rel in files {
+        let .Some(text) = committed_source(root, base_oid, rel) else { continue }
+        let base = path_basename(rel)
+        let .Some(lang) = detect_lang_with_text(rel, base, text) else { continue }
+        let line_count = count_lines_fast(text)
+        if is_minified_blob(text, line_count) { continue }
+        let rows = Vec.new<RawFinding>()
+        let discarded = Vec.new<InvalidSuppression>()
+        analyze_source_file(rel, lang, text, mut rows)
+        annotate_pragmas_with_audit(text, lang, today, mut rows, mut discarded)
+        for row in rows {
+            if pragma_suppresses(row) { continue }
+            let id = PrBaseIdentity {
+                file: row.file.clone(),
+                func: row.function.clone(),
+                hazard: row.kind.code(),
+                snippet: row.snippet.clone(),
+            }
+            let ek = pr_base_exact_key(id)
+            let fk = pr_base_fn_key(id)
+            exact_counts.insert(ek.clone(), (exact_counts.lookup(ek) ?? 0u64) + 1u64)
+            fn_counts.insert(fk.clone(), (fn_counts.lookup(fk) ?? 0u64) + 1u64)
+        }
+    }
+    (exact_counts, fn_counts)
+}
+
+priv fn pr_resolve_merge_base_oid(root: str, resolved_base: str, head_oid: str) -> Option<str>
+    needs { std.sys.Process }
+{
+    let mb = run_git_readonly(root, ["merge-base", resolved_base.clone(), head_oid.clone()])
+    let mb_oid = mb.stdout.trim()
+    if mb.ok && !mb_oid.is_empty() {
+        return .Some(mb_oid)
+    }
+    git_commit_oid(root, resolved_base)
+}
+
+/// Tags every finding as `changed_hunk` (overlaps diff hunks/statement spans OR brand-new relative
+/// to `--base`) vs `pre_existing_context` (untouched line that already existed at `--base`),
+/// ordering changed-hunk findings first.
+priv fn pr_classify_findings_by_hunk_and_base(
+    root: str,
+    resolved_base: str,
+    head_oid: str,
+    include_dirty: bool,
+    touch_spans: Option<Vec<ChangedSpan>>,
+    findings: Vec<ScanFinding>,
+) -> (Vec<ScanFinding>, u64, u64, Vec<u64>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let n = findings.len()
+    let is_hunk = Vec.with_capacity<bool>(n)
+    let matched_base = Vec.with_capacity<bool>(n)
+    let head_sources = Map.new<str, str>()
+    let check_base_files = Vec.new<str>()
+
+    for f in findings {
+        let hit = match touch_spans {
+            .Some(spans) => {
+                let src = match head_sources.lookup(f.file) {
+                    .Some(s) => s,
+                    .None => {
+                        let loaded = if include_dirty {
+                            let full = if f.file.starts_with("/") { f.file.clone() } else { std.path.join(root, f.file) }
+                            read_bounded_source(full) ?? ""
+                        } else {
+                            committed_source(root, head_oid, f.file) ?? ""
+                        }
+                        head_sources.insert(f.file.clone(), loaded.clone())
+                        loaded
+                    },
+                }
+                let end_ln = pr_statement_end_line(src, f.line)
+                span_overlaps_touch(spans, f.file, f.line, end_ln)
+            },
+            .None => true,
+        }
+        is_hunk.push(hit)
+        matched_base.push(false)
+        if !hit && !check_base_files.contains(f.file) {
+            check_base_files.push(f.file.clone())
+        }
+    }
+
+    // For findings outside changed line spans, compare against the base revision so brand-new
+    // regressions (e.g. deleting a guard line from a multiline statement or removing cleanup)
+    // are NEVER demoted to non-blocking `pre_existing_context`.
+    if !check_base_files.is_empty() {
+        if pr_resolve_merge_base_oid(root, resolved_base, head_oid) is .Some(base_oid) {
+            let (base_exact, base_fn) = pr_scan_base_counts(root, base_oid, check_base_files)
+            // First match exact unchanged lines against base.
+            for idx in 0..n {
+                if is_hunk[idx] { continue }
+                let f = findings[idx]
+                let id = PrBaseIdentity {
+                    file: f.file.clone(),
+                    func: f.function.clone(),
+                    hazard: f.hazard.clone(),
+                    snippet: f.snippet.clone(),
+                }
+                let ek = pr_base_exact_key(id)
+                let fk = pr_base_fn_key(id)
+                if decrement_key(mut base_exact, ek) {
+                    let _ = decrement_key(mut base_fn, fk)
+                    matched_base[idx] = true
+                }
+            }
+            // Next match remaining pre-existing function+hazard occurrences.
+            for idx in 0..n {
+                if is_hunk[idx] || matched_base[idx] { continue }
+                let f = findings[idx]
+                let id = PrBaseIdentity {
+                    file: f.file.clone(),
+                    func: f.function.clone(),
+                    hazard: f.hazard.clone(),
+                }
+                let fk = pr_base_fn_key(id)
+                if decrement_key(mut base_fn, fk) {
+                    matched_base[idx] = true
+                }
+            }
+            // Anything unmatched did NOT exist at `--base`: it is a brand-new regression!
+            for idx in 0..n {
+                if !is_hunk[idx] && !matched_base[idx] {
+                    is_hunk[idx] = true
+                }
+            }
+        }
+    }
+
+    let changed_hunk_hazards: u64 = 0u64
+    let pre_existing_context_hazards: u64 = 0u64
+    let hunk_findings = Vec.new<ScanFinding>()
+    let ctx_findings = Vec.new<ScanFinding>()
+    let hunk_by_sev: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    for idx in 0..n {
+        let tagged = findings[idx].clone()
+        if is_hunk[idx] {
+            tagged.hunk_scope = "changed_hunk"
+            changed_hunk_hazards = changed_hunk_hazards + 1u64
+            hunk_by_sev[severity_level_rank(tagged.severity)] += 1u64
+            hunk_findings.push(tagged)
+        } else {
+            tagged.hunk_scope = "pre_existing_context"
+            pre_existing_context_hazards = pre_existing_context_hazards + 1u64
+            ctx_findings.push(tagged)
+        }
+    }
+    let ordered = Vec.with_capacity<ScanFinding>(hunk_findings.len() + ctx_findings.len())
+    for f in hunk_findings { ordered.push(f.clone()) }
+    for f in ctx_findings { ordered.push(f.clone()) }
+    (ordered, changed_hunk_hazards, pre_existing_context_hazards, hunk_by_sev)
+}
+
 /// PR chaos guard: scans ONLY files added/modified between `<base>...<head>`
 /// (plus dirty files when `include_dirty` is true) and optionally attaches shrunk 2-4 step proofs.
 /// Honors `BSYNTH_OFF=1` with an instant zero-I/O no-op bypass.
@@ -649,10 +919,12 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         fail_on: cfg.fail_on,
         include_tests: cfg.include_tests,
     }
-    let all_changed_spans: Option<Vec<ChangedSpan>> = if cfg.files.is_empty() {
-        .Some(pr_line_spans(root, scope_cfg)?)
-    } else {
-        .None
+    let all_changed_spans: Option<Vec<ChangedSpan>> = .None
+    let all_touch_spans: Option<Vec<ChangedSpan>> = .None
+    if cfg.files.is_empty() {
+        let (line_sp, touch_sp) = pr_line_and_touch_spans(root, scope_cfg)?
+        all_changed_spans = .Some(line_sp)
+        all_touch_spans = .Some(touch_sp)
     }
     let scope: Option<Vec<ChangedSpan>> = if cfg.changed_lines_only {
         all_changed_spans.clone()
@@ -677,33 +949,18 @@ pub fn run_pr_check(cfg: PrCheckConfig) -> PrCheckReport
         scan_scoped_files(scan_cfg, changed, scope, rules, |rel| committed_source(root, oid, rel))?
     }
 
-    // Tag every finding as `changed_hunk` (new/modified line in PR diff) vs `pre_existing_context`
-    // (untouched line in a touched file), ordering changed-hunk findings first before applying max_findings.
-    let changed_hunk_hazards: u64 = 0u64
-    let pre_existing_context_hazards: u64 = 0u64
-    let hunk_findings = Vec.new<ScanFinding>()
-    let ctx_findings = Vec.new<ScanFinding>()
-    let hunk_by_sev: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
-    for f in scan_rep.findings {
-        let in_hunk = match all_changed_spans {
-            .Some(spans) => in_changed_lines(spans, f.file, f.line),
-            .None => true,
-        }
-        let tagged = f.clone()
-        if in_hunk {
-            tagged.hunk_scope = "changed_hunk"
-            changed_hunk_hazards = changed_hunk_hazards + 1u64
-            hunk_by_sev[severity_level_rank(tagged.severity)] += 1u64
-            hunk_findings.push(tagged)
-        } else {
-            tagged.hunk_scope = "pre_existing_context"
-            pre_existing_context_hazards = pre_existing_context_hazards + 1u64
-            ctx_findings.push(tagged)
-        }
-    }
-    let ordered_findings = Vec.with_capacity<ScanFinding>(hunk_findings.len() + ctx_findings.len())
-    for f in hunk_findings { ordered_findings.push(f.clone()) }
-    for f in ctx_findings { ordered_findings.push(f.clone()) }
+    // Tag every finding as `changed_hunk` (overlaps diff hunks/statement spans OR brand-new
+    // relative to `--base`) vs `pre_existing_context` (untouched pre-existing finding),
+    // ordering changed-hunk findings first before applying max_findings.
+    let (ordered_findings, changed_hunk_hazards, pre_existing_context_hazards, hunk_by_sev) =
+        pr_classify_findings_by_hunk_and_base(
+            root,
+            resolved_base,
+            oid,
+            cfg.include_dirty,
+            all_touch_spans,
+            scan_rep.findings,
+        )
     if cfg.max_findings > 0u64 && ordered_findings.len() > cfg.max_findings {
         ordered_findings.truncate(cfg.max_findings)
     }

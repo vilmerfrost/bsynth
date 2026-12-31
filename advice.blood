@@ -408,15 +408,31 @@ fn suggest_fix(f: RawFinding) -> str {
     }
 }
 
+/// POSIX single-quote escapes a CLI path argument when it contains spaces or shell metacharacters.
+priv fn shell_quote_arg(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let safe = for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = is_ident_byte(b) || b == 46u8 || b == 47u8 || b == 45u8 || b == 58u8 || b == 64u8 || b == 43u8
+        if !ok { break false }
+    } else {
+        true
+    }
+    if safe { return s.clone() }
+    let escaped = s.replace("'", "'\\''")
+    "'${escaped}'"
+}
+
 /// Builds progressive drill-down `next_steps` commands for any finding.
 priv fn build_finding_next_steps(rule_id: str, file: str, line: u64) -> Vec<str> {
     let start_ln = if line > 5u64 { line - 5u64 } else { 1u64 }
     let end_ln = line + 15u64
     let safe_file = redact_secret_snippet(file)
+    let quoted_file = shell_quote_arg(safe_file)
     [
         "bsynth explain ${rule_id}",
-        "bcode read ${safe_file} --lines ${start_ln}..${end_ln}",
-        "bprove --base main -- <test>",
+        "bcode read ${quoted_file} --lines ${start_ln}..${end_ln}",
+        "bsynth pr-check --base main",
     ]
 }
 

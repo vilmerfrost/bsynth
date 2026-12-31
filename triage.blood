@@ -308,9 +308,25 @@ priv fn in_changed_lines(spans: Vec<ChangedSpan>, file: str, line: u64) -> bool 
     false
 }
 
-// With zero context each new-side range consists solely of added/replaced lines.
-// Consume hunk bodies before recognizing another +++ header (source can start with ++).
-priv fn parse_spans(patch: str) -> Vec<ChangedSpan> {
+priv fn span_overlaps_touch(spans: Vec<ChangedSpan>, file: str, start_line: u64, end_line: u64) -> bool {
+    let hi = if end_line >= start_line { end_line } else { start_line }
+    for s in spans {
+        if s.file != file { continue }
+        if s.count > 0u64 {
+            let s_end = if s.count == std.u64.MAX { std.u64.MAX } else { s.first + s.count - 1u64 }
+            if start_line <= s_end && hi >= s.first { return true }
+        } else {
+            // Pure deletion hunk (`count == 0`) occurred immediately after line `s.first`.
+            // Overlaps a multiline statement only when the deletion lies strictly inside it (or at line 1).
+            if (s.first == 0u64 && start_line == 1u64) || (start_line <= s.first && s.first + 1u64 <= hi) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_spans_with_mode(patch: str, include_deletions: bool) -> Vec<ChangedSpan> {
     let spans = Vec.new<ChangedSpan>()
     let file = ""
     let in_hunk = false
@@ -328,13 +344,21 @@ priv fn parse_spans(patch: str) -> Vec<ChangedSpan> {
             let range = parts[2][1..parts[2].len()].clone().split(",")
             let .Some(first) = parse_u64_flag(range[0]) else { continue }
             let count = if range.len() > 1 { parse_u64_flag(range[1]) ?? 0u64 } else { 1u64 }
-            if count > 0 { spans.push(ChangedSpan { file: file.clone(), first, count }) }
+            if count > 0u64 || include_deletions {
+                spans.push(ChangedSpan { file: file.clone(), first, count })
+            }
         }
     }
     spans
 }
 
-priv fn pr_line_spans(root: str, cfg: PrCheckConfig) -> Vec<ChangedSpan>
+// With zero context each new-side range consists solely of added/replaced lines.
+// Consume hunk bodies before recognizing another +++ header (source can start with ++).
+priv fn parse_spans(patch: str) -> Vec<ChangedSpan> {
+    parse_spans_with_mode(patch, false)
+}
+
+priv fn pr_line_and_touch_spans(root: str, cfg: PrCheckConfig) -> (Vec<ChangedSpan>, Vec<ChangedSpan>)
     needs { std.sys.Process } fails { std.sys.IoError }
 {
     let base = run_git_readonly(root, ["merge-base", cfg.base_ref.clone(), cfg.head_ref.clone()])
@@ -348,7 +372,8 @@ priv fn pr_line_spans(root: str, cfg: PrCheckConfig) -> Vec<ChangedSpan>
     if !patch.ok {
         fail std.sys.IoError { path: patch.stderr, kind: .Other { code: 1i32 } }
     }
-    let spans = parse_spans(patch.stdout)
+    let spans = parse_spans_with_mode(patch.stdout, false)
+    let touch = parse_spans_with_mode(patch.stdout, true)
     if cfg.include_dirty {
         let extra = run_git_readonly(root, ["ls-files", "-z", "--others", "--exclude-standard"])
         if !extra.ok {
@@ -357,7 +382,15 @@ priv fn pr_line_spans(root: str, cfg: PrCheckConfig) -> Vec<ChangedSpan>
         for path in extra.stdout.split("\0") {
             if path.is_empty() { continue }
             spans.push(ChangedSpan { file: path.clone(), first: 1, count: std.u64.MAX })
+            touch.push(ChangedSpan { file: path.clone(), first: 1, count: std.u64.MAX })
         }
     }
+    (spans, touch)
+}
+
+priv fn pr_line_spans(root: str, cfg: PrCheckConfig) -> Vec<ChangedSpan>
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let (spans, _) = pr_line_and_touch_spans(root, cfg)?
     spans
 }

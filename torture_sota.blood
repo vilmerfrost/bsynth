@@ -320,6 +320,341 @@ priv fn torture_29_pr_check_hunk_scope_explain_and_drilldown() -> Result<str, st
     }
 }
 
+// ============================================================================
+// Torture 30: Astra 6.3 SOTA QA Regression Suite (all 7 P1/P2 findings)
+// ============================================================================
+
+priv fn qa_check_1_pr_check_multiline() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    try {
+        // Repro 1A: 3-line SQL UPDATE removing `AND status = 'running'` on line 3
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t30-pr-ml-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        let _ = tt_init_git_repo(repo)?
+
+        let sql_v1 = "UPDATE jobs\nSET status = 'done'\nWHERE id = 7 AND status = 'running';\n"
+        let py_v1 = "import requests\n\ndef legacy_untouched(u):\n    return requests.get(u)\n\ndef fetch_data(url):\n    return requests.get(\n        url,\n        timeout=10,\n    )\n"
+        std.sys.write_text(dir.join("jobs.sql")?, sql_v1)?
+        std.sys.write_text(dir.join("client.py")?, py_v1)?
+        let _ = tt_commit_all(repo, "commit 1: guarded multiline SQL and HTTP")?
+
+        let sql_v2 = "UPDATE jobs\nSET status = 'done'\nWHERE id = 7;\n"
+        let py_v2 = "import requests\n\ndef legacy_untouched(u):\n    return requests.get(u)\n\ndef fetch_data(url):\n    return requests.get(\n        url,\n    )\n"
+        std.sys.write_text(dir.join("jobs.sql")?, sql_v2)?
+        std.sys.write_text(dir.join("client.py")?, py_v2)?
+        let _ = tt_commit_all(repo, "commit 2: remove SQL status guard and HTTP timeout on line 3")?
+
+        let rep = run_pr_check(PrCheckConfig {
+            repo_path: repo.clone(),
+            base_ref: "HEAD~1",
+            head_ref: "HEAD",
+            include_dirty: false,
+            prove: false,
+            max_findings: 50u64,
+            fail_on: .High,
+            include_tests: false,
+        })?
+
+        if !rep.should_fail || rep.status != "FAIL" {
+            return .Err("QA-1 FAIL: multiline regression misclassified as ${rep.status}: ${format_pr_check_json(rep)}")
+        }
+        if rep.changed_hunk_hazards != 2u64 || rep.pre_existing_context_hazards != 1u64 {
+            return .Err("QA-1 FAIL: expected 2 blocking changed_hunk + 1 pre_existing_context, got hunk=${rep.changed_hunk_hazards} ctx=${rep.pre_existing_context_hazards}")
+        }
+        let saw_sql_block = false
+        let saw_http_block = false
+        let saw_legacy_ctx = false
+        for f in rep.findings {
+            if f.file == "jobs.sql" && f.hazard == "NON_TERMINAL_SQL_UPDATE" && f.hunk_scope == "changed_hunk" {
+                saw_sql_block = true
+            }
+            if f.file == "client.py" && f.function == "fetch_data" && f.hazard == "PY_HTTP_NO_TIMEOUT" && f.hunk_scope == "changed_hunk" {
+                saw_http_block = true
+            }
+            if f.file == "client.py" && f.function == "legacy_untouched" && f.hazard == "PY_HTTP_NO_TIMEOUT" && f.hunk_scope == "pre_existing_context" {
+                saw_legacy_ctx = true
+            }
+        }
+        if !saw_sql_block || !saw_http_block || !saw_legacy_ctx {
+            return .Err("QA-1 FAIL: scope breakdown wrong (sql=${saw_sql_block}, http=${saw_http_block}, legacy=${saw_legacy_ctx}): ${format_pr_check_text(rep)}")
+        }
+        .Ok("pr-check multiline SQL/HTTP regressions block while untouched legacy stays advisory")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn qa_check_2_per_lock_leak() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t30-lock-leak-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_py = "def partial_release(lock_a, lock_b):\n    lock_a.acquire()\n    try:\n        lock_b.acquire()\n        work()\n    finally:\n        lock_a.release()\n"
+        let clean_py = "def both_released(lock_a, lock_b):\n    lock_a.acquire()\n    try:\n        lock_b.acquire()\n        work()\n    finally:\n        lock_b.release()\n        lock_a.release()\n"
+        let bad_go = "package locks\nfunc partialDefer(muA *sync.Mutex, muB *sync.Mutex) {\n\tmuA.Lock()\n\tdefer muA.Unlock()\n\tmuB.Lock()\n\tdoWork()\n}\n"
+        let clean_go = "package locks\nfunc fullDefer(muA *sync.Mutex, muB *sync.Mutex) {\n\tmuA.Lock()\n\tdefer muA.Unlock()\n\tmuB.Lock()\n\tdefer muB.Unlock()\n\tdoWork()\n}\n"
+        let bad_ts = "export async function partialTs(lockA: any, lockB: any) {\n  const relA = await lockA.acquire()\n  try {\n    const relB = await lockB.acquire()\n    await work()\n  } finally {\n    relA()\n  }\n}\n"
+        let clean_ts = "export async function fullTs(lockA: any, lockB: any) {\n  const relA = await lockA.acquire()\n  try {\n    const relB = await lockB.acquire()\n    await work()\n  } finally {\n    relB()\n    relA()\n  }\n}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_py.py", bad_py),
+            ("clean_py.py", clean_py),
+            ("bad_go.go", bad_go),
+            ("clean_go.go", clean_go),
+            ("bad_ts.ts", bad_ts),
+            ("clean_ts.ts", clean_ts),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let py_hit = false
+        let go_hit = false
+        let ts_hit = false
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("QA-2 FP on ${f.file}:${f.line}: ${f.hazard} ${f.detail}")
+            }
+            if f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                if f.file == "bad_py.py" && f.evidence.target_path == "lock_b" { py_hit = true }
+                if f.file == "bad_go.go" && f.evidence.target_path == "muB" { go_hit = true }
+                if f.file == "bad_ts.ts" && f.evidence.target_path == "lockB" { ts_hit = true }
+            }
+        }
+        if !py_hit || !go_hit || !ts_hit {
+            return .Err("QA-2 FAIL: missed per-lock leak (py=${py_hit}, go=${go_hit}, ts=${ts_hit}):\n${format_scan_text(rep)}")
+        }
+        .Ok("per-lock RESOURCE_LEAK_UNRELEASED verified for Python, Go, TS with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn qa_check_3_multi_target_with() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t30-with-order-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_comma = "def fn1(lock_a, lock_b):\n    with lock_a, lock_b:\n        work()\n\ndef fn2(lock_a, lock_b):\n    with lock_b, lock_a:\n        work()\n"
+        let bad_paren = "def fn3(lock_x, lock_y):\n    with (\n        lock_x,\n        lock_y,\n    ):\n        work()\n\ndef fn4(lock_x, lock_y):\n    with (lock_y, lock_x):\n        work()\n"
+        let clean_comma = "def fn5(lock_a, lock_b):\n    with lock_a, lock_b:\n        work()\n\ndef fn6(lock_a, lock_b):\n    with (lock_a, lock_b):\n        work()\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_comma.py", bad_comma),
+            ("bad_paren.py", bad_paren),
+            ("clean_comma.py", clean_comma),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let hit_comma = false
+        let hit_paren = false
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("QA-3 FP on ${f.file}:${f.line}: ${f.hazard} ${f.detail}")
+            }
+            if f.hazard == "LOCK_ORDER_INVERSION" {
+                if f.file == "bad_comma.py" { hit_comma = true }
+                if f.file == "bad_paren.py" { hit_paren = true }
+            }
+        }
+        if !hit_comma || !hit_paren {
+            return .Err("QA-3 FAIL: missed multi-target with deadlock (comma=${hit_comma}, paren=${hit_paren}):\n${format_scan_text(rep)}")
+        }
+        .Ok("multi-target with comma & parenthesized AB/BA deadlocks caught with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn qa_check_4_sql_guard_boundary() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t30-sql-bound-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_boundary_fixture = "UPDATE jobs SET status = 'done' WHERE id = 1 AND estate = 'NY' RETURNING status;\nUPDATE jobs SET status = 'done' WHERE id = 2 AND us_state = 'CA';\nUPDATE jobs SET status = 'done' WHERE id = 3 AND conversion = 2;\n"
+        let clean_boundary_fixture = "UPDATE jobs SET status = 'done' WHERE id = 1 AND state = 'running' RETURNING status;\nUPDATE jobs SET status = 'done' WHERE id = 2 AND version = 4;\nUPDATE jobs SET job_status = 'done' WHERE id = 3 AND job_status = 'running';\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_boundary.sql", bad_boundary_fixture),
+            ("clean_boundary.sql", clean_boundary_fixture),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let bad_hits: u64 = 0u64
+        for f in rep.findings {
+            if f.file == "clean_boundary.sql" {
+                return .Err("QA-4 FP on ${f.file}:${f.line}: ${f.hazard} ${f.detail}")
+            }
+            if f.file == "bad_boundary.sql" && f.hazard == "NON_TERMINAL_SQL_UPDATE" {
+                bad_hits += 1u64
+            }
+        }
+        if bad_hits != 3u64 {
+            return .Err("QA-4 FAIL: expected 3 NON_TERMINAL_SQL_UPDATE catches (estate/us_state/conversion), got ${bad_hits}:\n${format_scan_text(rep)}")
+        }
+        .Ok("strict SQL identifier boundaries rejected estate/us_state/conversion with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn qa_check_5_vue_per_event_cleanup() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t30-vue-evt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_vue = "<script setup lang=\"ts\">\nimport { onMounted, onUnmounted } from 'vue'\nconst onScroll = () => {}\nconst onResize = () => {}\nlet ro: ResizeObserver | null = null\nlet io: IntersectionObserver | null = null\nonMounted(() => {\n  window.addEventListener('scroll', onScroll)\n  window.addEventListener('resize', onResize)\n  ro = new ResizeObserver(() => {})\n  io = new IntersectionObserver(() => {})\n})\nonUnmounted(() => {\n  window.removeEventListener('resize', onResize)\n  ro?.disconnect()\n})\n</script>\n"
+        let clean_vue = "<script setup lang=\"ts\">\nimport { onMounted, onUnmounted } from 'vue'\nconst onScroll = () => {}\nconst onResize = () => {}\nlet ro: ResizeObserver | null = null\nlet io: IntersectionObserver | null = null\nonMounted(() => {\n  window.addEventListener('scroll', onScroll)\n  window.addEventListener('resize', onResize)\n  ro = new ResizeObserver(() => {})\n  io = new IntersectionObserver(() => {})\n})\nonUnmounted(() => {\n  window.removeEventListener('scroll', onScroll)\n  window.removeEventListener('resize', onResize)\n  ro?.disconnect()\n  io?.disconnect()\n})\n</script>\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_partial.vue", bad_vue),
+            ("clean_full.vue", clean_vue),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let scroll_hit = false
+        let io_hit = false
+        let resize_fp = false
+        let ro_fp = false
+        for f in rep.findings {
+            if f.file == "clean_full.vue" {
+                return .Err("QA-5 FP on clean_full.vue:${f.line}: ${f.hazard} ${f.detail}")
+            }
+            if f.file == "bad_partial.vue" && f.hazard == "VUE_UNBOUND_LISTENER" {
+                if f.line == 8u64 { scroll_hit = true }
+                if f.line == 9u64 { resize_fp = true }
+                if f.line == 10u64 { ro_fp = true }
+                if f.line == 11u64 { io_hit = true }
+            }
+        }
+        if !scroll_hit || !io_hit || resize_fp || ro_fp {
+            return .Err("QA-5 FAIL: per-event/observer tracking wrong (scroll=${scroll_hit}, io=${io_hit}, resize_fp=${resize_fp}, ro_fp=${ro_fp}):\n${format_scan_text(rep)}")
+        }
+        .Ok("Vue per-event addEventListener & per-observer disconnect tracking verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn qa_check_6_sql_missing_where_returning() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t30-del-ret-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_delete_fixture = "DELETE FROM jobs RETURNING (SELECT 1 WHERE true);\nDELETE FROM jobs USING (SELECT id FROM tmp WHERE active) t;\n"
+        let clean_delete_fixture = "DELETE FROM jobs WHERE id = 1 RETURNING (SELECT 1 WHERE true);\nDELETE FROM jobs WHERE id IN (SELECT id FROM tmp WHERE active) RETURNING id;\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("bad_del.sql", bad_delete_fixture),
+            ("clean_del.sql", clean_delete_fixture),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let bad_hits: u64 = 0u64
+        for f in rep.findings {
+            if f.file == "clean_del.sql" {
+                return .Err("QA-6 FP on clean_del.sql:${f.line}: ${f.hazard} ${f.detail}")
+            }
+            if f.file == "bad_del.sql" && f.hazard == "SQL_MISSING_WHERE" {
+                bad_hits += 1u64
+            }
+        }
+        if bad_hits != 2u64 {
+            return .Err("QA-6 FAIL: expected 2 SQL_MISSING_WHERE catches (RETURNING + USING subqueries), got ${bad_hits}:\n${format_scan_text(rep)}")
+        }
+        .Ok("top-level WHERE before RETURNING caught nested subquery bypasses with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn qa_check_7_runnable_explore_deeper() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t30-explore-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_py = "import requests\ndef run(u):\n    return requests.get(u)\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("job list.py", bad_py.clone()),
+            ("plain.py", bad_py),
+        ])?
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 50u64,
+            include_tests: false,
+        })?
+        let saw_quoted = false
+        let saw_plain = false
+        for f in rep.findings {
+            for step in f.follow_ups {
+                if step.contains("<test>") || step.contains("bprove --base main -- <test>") {
+                    return .Err("QA-7 FAIL: broken placeholder still present in follow_ups: ${step}")
+                }
+            }
+            if f.file == "job list.py" {
+                if f.follow_ups.contains("bcode read 'job list.py' --lines 1..18") {
+                    saw_quoted = true
+                }
+            }
+            if f.file == "plain.py" {
+                if f.follow_ups.contains("bcode read plain.py --lines 1..18") {
+                    saw_plain = true
+                }
+            }
+        }
+        if !saw_quoted || !saw_plain {
+            return .Err("QA-7 FAIL: explore-deeper shell quoting wrong (quoted=${saw_quoted}, plain=${saw_plain}):\n${format_scan_text(rep)}")
+        }
+        // Also verify single-quote & UTF-8 escaping directly on helper
+        let esc = build_finding_next_steps("PY_HTTP_NO_TIMEOUT", "dir/it's bad.py", 1u64)
+        if !esc.contains("bcode read 'dir/it'\\''s bad.py' --lines 1..16") {
+            return .Err("QA-7 FAIL: single-quote escaping wrong: ${std.json.encode(esc)}")
+        }
+        let utf8 = build_finding_next_steps("PY_HTTP_NO_TIMEOUT", "café list.py", 1u64)
+        if !utf8.contains("bcode read 'café list.py' --lines 1..16") {
+            return .Err("QA-7 FAIL: UTF-8 shell quoting wrong: ${std.json.encode(utf8)}")
+        }
+        .Ok("Explore deeper shell quoting & runnable command verified")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn torture_30_sota_qa_regressions() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    if qa_check_1_pr_check_multiline() is .Err(e) { return .Err(e) }
+    if qa_check_2_per_lock_leak() is .Err(e) { return .Err(e) }
+    if qa_check_3_multi_target_with() is .Err(e) { return .Err(e) }
+    if qa_check_4_sql_guard_boundary() is .Err(e) { return .Err(e) }
+    if qa_check_5_vue_per_event_cleanup() is .Err(e) { return .Err(e) }
+    if qa_check_6_sql_missing_where_returning() is .Err(e) { return .Err(e) }
+    if qa_check_7_runnable_explore_deeper() is .Err(e) { return .Err(e) }
+    .Ok("All 7 Astra 6.3 SOTA QA regressions (multiline pr-check, per-lock leak, multi-target with, SQL guard boundary, Vue per-event/observer cleanup, nested RETURNING WHERE, runnable Explore deeper) verified with 0 FPs")
+}
+
 test "torture_27_sota_polyglot_in_unit_test" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = torture_27_sota_polyglot_web_py_sql_and_multiline_guard()
@@ -339,6 +674,62 @@ test "torture_28_taint_dataflow_and_locks_in_unit_test" {
 test "torture_29_pr_check_explain_and_drilldown_in_unit_test" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = torture_29_pr_check_hunk_scope_explain_and_drilldown()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "qa_regression_1_pr_check_multiline" {
+    provide { std.sys.Host } {
+        let r = qa_check_1_pr_check_multiline()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "qa_regression_2_per_lock_leak" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = qa_check_2_per_lock_leak()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "qa_regression_3_multi_target_with" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = qa_check_3_multi_target_with()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "qa_regression_4_sql_guard_boundary" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = qa_check_4_sql_guard_boundary()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "qa_regression_5_vue_per_event_cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = qa_check_5_vue_per_event_cleanup()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "qa_regression_6_sql_missing_where_returning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = qa_check_6_sql_missing_where_returning()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
+}
+
+test "qa_regression_7_runnable_explore_deeper" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = qa_check_7_runnable_explore_deeper()
         if r is .Err(msg) { dbg(msg.clone()) }
         assert r is .Ok(_)
     }

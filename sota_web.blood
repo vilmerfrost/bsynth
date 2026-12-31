@@ -205,6 +205,89 @@ priv fn sota_add_event_has_auto_cleanup(slines: Vec<SourceLine>, idx: u64) -> bo
     has_any_marker(buf, ["once: true", "once:true", "signal:", "{ signal", "{signal", ", signal", ",signal"])
 }
 
+priv fn sota_extract_first_event_arg(code: str, after_paren: u64) -> (str, str) {
+    let n = code.len()
+    let i = after_paren
+    while i < n && (code.byte(i) == 32u8 || code.byte(i) == 9u8) { i += 1u64 }
+    if i >= n { return ("", "") }
+    let b = code.byte(i)
+    if b == 39u8 || b == 34u8 || b == 96u8 {
+        let j = i + 1u64
+        while j < n && code.byte(j) != b {
+            if code.byte(j) == 92u8 && j + 1u64 < n { j += 2u64; continue }
+            j += 1u64
+        }
+        if j < n && j > i + 1u64 {
+            return (to_ascii_lower(code[(i + 1u64)..j].trim()), "")
+        }
+        return ("", "")
+    }
+    let j = i
+    while j < n && (is_ident_byte(code.byte(j)) || code.byte(j) == 46u8) { j += 1u64 }
+    if j > i { return ("", code[i..j].clone()) }
+    ("", "")
+}
+
+priv fn sota_normalize_js_var(raw: str) -> str {
+    let t = raw.trim()
+    while t.starts_with("this.") { t = t[5..t.len()].trim() }
+    if t.ends_with(".value") { t = t[0..(t.len() - 6u64)].trim() }
+    if t.ends_with("?") { t = t[0..(t.len() - 1u64)].trim() }
+    t
+}
+
+priv fn sota_extract_assigned_js_var(stripped: str, rhs_pos: u64) -> str {
+    let prefix = stripped[0..rhs_pos]
+    // Find last single `=` before `rhs_pos`
+    let eq_pos: Option<u64> = .None
+    for i in 0..prefix.len() {
+        if prefix.byte(i) == 61u8 && web_is_single_assign_at(prefix, i) {
+            eq_pos = .Some(i)
+        }
+    }
+    let .Some(eq) = eq_pos else { return "" }
+    let lhs = prefix[0..eq].trim()
+    for kw in ["const ", "let ", "var "] {
+        if lhs.starts_with(kw) {
+            lhs = lhs[kw.len()..lhs.len()].trim()
+            break
+        }
+    }
+    if find_substr(lhs, ":") is .Some(cp) {
+        lhs = lhs[0..cp].trim()
+    }
+    sota_normalize_js_var(lhs)
+}
+
+priv fn sota_extract_disconnect_var(stripped: str, dot_pos: u64) -> str {
+    let end = dot_pos
+    if end > 0u64 && stripped.byte(end - 1u64) == 63u8 { end -= 1u64 }
+    let start = end
+    while start > 0u64 {
+        let b = stripped.byte(start - 1u64)
+        if is_ident_byte(b) || b == 46u8 || b == 63u8 {
+            start -= 1u64
+        } else {
+            break
+        }
+    }
+    if end > start {
+        let raw = stripped[start..end].clone().replace("?", "")
+        return sota_normalize_js_var(raw)
+    }
+    ""
+}
+
+priv fn sota_extract_clear_interval_var(stripped: str, after_paren: u64) -> str {
+    let n = stripped.len()
+    let i = after_paren
+    while i < n && (stripped.byte(i) == 32u8 || stripped.byte(i) == 9u8) { i += 1u64 }
+    let j = i
+    while j < n && (is_ident_byte(stripped.byte(j)) || stripped.byte(j) == 46u8) { j += 1u64 }
+    if j > i { return sota_normalize_js_var(stripped[i..j].clone()) }
+    ""
+}
+
 priv fn analyze_vue_unbound_listener(
     rel_file: str,
     lang: SourceLang,
@@ -217,14 +300,58 @@ priv fn analyze_vue_unbound_listener(
     if !is_vue_ctx { return }
 
     let file_low = ""
+    let removed_events = Vec.new<str>()
+    let removed_event_vars = Vec.new<str>()
+    let disconnected_observers = Vec.new<str>()
+    let cleared_timers = Vec.new<str>()
+
     for ln in slines {
-        file_low.push(to_ascii_lower(web_strip_strings(ln.code)))
+        let stripped = web_strip_strings(ln.code)
+        let low = to_ascii_lower(stripped)
+        file_low.push(low)
         file_low.push("\n")
+
+        // Collect removed event names from `removeEventListener('<evt>', ...)`
+        let rpos: u64 = 0u64
+        while rpos + 20u64 <= ln.code.len() {
+            let .Some(rel) = find_substr(ln.code[rpos..ln.code.len()], "removeEventListener(") else { break }
+            let at = rpos + rel
+            let (lit_evt, var_evt) = sota_extract_first_event_arg(ln.code, at + 20u64)
+            if !lit_evt.is_empty() && !removed_events.contains(lit_evt) {
+                removed_events.push(lit_evt)
+            }
+            if !var_evt.is_empty() && !removed_event_vars.contains(var_evt) {
+                removed_event_vars.push(var_evt)
+            }
+            rpos = at + 20u64
+        }
+
+        // Collect disconnected observer variable names from `<obs>.disconnect(` / `<obs>?.disconnect(`
+        let dpos: u64 = 0u64
+        while dpos + 12u64 <= stripped.len() {
+            let .Some(rel) = find_substr(stripped[dpos..stripped.len()], ".disconnect(") else { break }
+            let at = dpos + rel
+            let obs_var = sota_extract_disconnect_var(stripped, at)
+            if !obs_var.is_empty() && !disconnected_observers.contains(obs_var) {
+                disconnected_observers.push(obs_var)
+            }
+            dpos = at + 12u64
+        }
+
+        // Collect cleared timer variable names from `clearInterval(<timer>)`
+        let cpos: u64 = 0u64
+        while cpos + 14u64 <= stripped.len() {
+            let .Some(rel) = find_substr(stripped[cpos..stripped.len()], "clearInterval(") else { break }
+            let at = cpos + rel
+            let tvar = sota_extract_clear_interval_var(stripped, at + 14u64)
+            if !tvar.is_empty() && !cleared_timers.contains(tvar) {
+                cleared_timers.push(tvar)
+            }
+            cpos = at + 14u64
+        }
     }
     let has_cleanup_hook = sota_has_vue_cleanup_hook(file_low)
-    let has_remove_listener = file_low.contains("removeeventlistener(") || file_low.contains(".abort(")
     let has_clear_interval = file_low.contains("clearinterval(")
-    let has_disconnect = file_low.contains(".disconnect(")
 
     let fn_name = "<script setup>"
     for i in 0..slines.len() {
@@ -239,9 +366,30 @@ priv fn analyze_vue_unbound_listener(
             fn_name = "onMounted"
         }
 
-        // 1. window/document addEventListener
+        // 1. window/document addEventListener — match each registered event individually!
         if has_any_marker(stripped, ["window.addEventListener(", "document.addEventListener(", "globalThis.addEventListener("]) {
-            if !sota_add_event_has_auto_cleanup(slines, i) && !(has_cleanup_hook && has_remove_listener) {
+            let cleaned = sota_add_event_has_auto_cleanup(slines, i)
+            let evt_label = ""
+            if !cleaned {
+                if find_substr(ln.code, "addEventListener(") is .Some(ap) {
+                    let (lit_evt, var_evt) = sota_extract_first_event_arg(ln.code, ap + 17u64)
+                    if !lit_evt.is_empty() {
+                        evt_label = lit_evt.clone()
+                        if has_cleanup_hook && removed_events.contains(lit_evt) {
+                            cleaned = true
+                        }
+                    } else if !var_evt.is_empty() {
+                        evt_label = var_evt.clone()
+                        if has_cleanup_hook && removed_event_vars.contains(var_evt) {
+                            cleaned = true
+                        }
+                    } else if has_cleanup_hook && (!removed_events.is_empty() || !removed_event_vars.is_empty()) {
+                        cleaned = true
+                    }
+                }
+            }
+            if !cleaned {
+                let target_desc = if evt_label.is_empty() { "addEventListener" } else { "addEventListener('${evt_label}')" }
                 out.push(RawFinding {
                     kind: .VueUnboundListener,
                     severity: "HIGH",
@@ -249,20 +397,26 @@ priv fn analyze_vue_unbound_listener(
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: fn_name.clone(),
-                    detail: "Registers global DOM event listener (`addEventListener`) in Vue lifecycle without matching `removeEventListener` (or `AbortController.abort()`) in `onUnmounted`/`onScopeDispose`",
+                    detail: "Registers global DOM event listener (`${target_desc}`) in Vue lifecycle without matching `removeEventListener` (or `{ signal: ac.signal }`) in `onUnmounted`/`onScopeDispose`",
                     snippet: redact_secret_snippet(ln.raw),
-                    evidence_target: "addEventListener",
+                    evidence_target: target_desc,
                     evidence_exception: "leaked global listener survives component unmount and triggers duplicate callbacks/memory leaks",
                 })
             }
             continue
         }
 
-        // 2. setInterval
+        // 2. setInterval — match per timer handle when assigned
         if (find_substr(stripped, "setInterval(") is .Some(pos))
             && (pos == 0u64 || !is_ident_byte(stripped.byte(pos - 1u64)))
         {
-            if !(has_cleanup_hook && has_clear_interval) {
+            let tvar = sota_extract_assigned_js_var(stripped, pos)
+            let cleaned = if !tvar.is_empty() {
+                has_cleanup_hook && cleared_timers.contains(tvar)
+            } else {
+                false
+            }
+            if !cleaned && !(has_cleanup_hook && has_clear_interval && !tvar.is_empty() && cleared_timers.is_empty()) {
                 out.push(RawFinding {
                     kind: .VueUnboundListener,
                     severity: "HIGH",
@@ -270,18 +424,28 @@ priv fn analyze_vue_unbound_listener(
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: fn_name.clone(),
-                    detail: "Starts `setInterval` in Vue lifecycle without `clearInterval` in `onUnmounted`/`onScopeDispose` (leaks timers across mounts)",
+                    detail: "Starts `setInterval` in Vue lifecycle without matching `clearInterval` in `onUnmounted`/`onScopeDispose` (leaks timers across mounts)",
                     snippet: redact_secret_snippet(ln.raw),
-                    evidence_target: "setInterval",
+                    evidence_target: if tvar.is_empty() { "setInterval" } else { tvar },
                     evidence_exception: "interval timer keeps firing after component unmounts",
                 })
             }
             continue
         }
 
-        // 3. ResizeObserver / IntersectionObserver / MutationObserver
-        if has_any_marker(low, ["new resizeobserver(", "new intersectionobserver(", "new mutationobserver("]) {
-            if !(has_cleanup_hook && has_disconnect) {
+        // 3. ResizeObserver / IntersectionObserver / MutationObserver — match each observer variable against `.disconnect()`
+        let obs_pos: Option<u64> = .None
+        for marker in ["new resizeobserver(", "new intersectionobserver(", "new mutationobserver("] {
+            if find_substr(low, marker) is .Some(mp) {
+                obs_pos = .Some(mp)
+                break
+            }
+        }
+        if obs_pos is .Some(mp) {
+            let obs_var = sota_extract_assigned_js_var(stripped, mp)
+            let cleaned = has_cleanup_hook && !obs_var.is_empty() && disconnected_observers.contains(obs_var)
+            if !cleaned {
+                let target_desc = if obs_var.is_empty() { "DOM Observer" } else { obs_var }
                 out.push(RawFinding {
                     kind: .VueUnboundListener,
                     severity: "HIGH",
@@ -289,9 +453,9 @@ priv fn analyze_vue_unbound_listener(
                     file: rel_file.clone(),
                     line: ln.line_no,
                     function: fn_name.clone(),
-                    detail: "Creates DOM observer (`ResizeObserver`/`IntersectionObserver`/`MutationObserver`) in Vue lifecycle without `.disconnect()` in `onUnmounted`/`onScopeDispose`",
+                    detail: "Creates DOM observer (`${target_desc}`) in Vue lifecycle without matching `${target_desc}.disconnect()` in `onUnmounted`/`onScopeDispose`",
                     snippet: redact_secret_snippet(ln.raw),
-                    evidence_target: "DOM Observer",
+                    evidence_target: target_desc,
                     evidence_exception: "observer retains detached DOM nodes and callbacks after unmount",
                 })
             }
