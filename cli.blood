@@ -92,7 +92,7 @@ $REPO_LINE
 """
         "models" => "--json | JSON list\n"
         "torture-check" => """
---all | all 29 checks (default)
+--all | all 31 checks (default)
 --only NAME | checks whose name contains NAME
 --fixed-runs N | timelines per hardened model in check 1 (default 100000)
 --json | JSON report
@@ -114,7 +114,7 @@ fn command_intro(sub: str) -> (str, str) {
         "nightwatch" => ("Lets a coding agent fix findings in a separate worktree and keeps only fixes that pass the proofs. It never pushes.", "bsynth nightwatch --repo . --dry-run --out-dir /tmp/fixes"),
         "mcp" => ("MCP server on stdio with the tools bsynth_check_file, bsynth_pr_check, bsynth_scan and bsynth_replay (returns V01 coverage, confidence, evidence and baseline status).", "bsynth mcp"),
         "models" => ("Lists the built-in models for `hunt`, `replay` and `brief`.", "bsynth models"),
-        "torture-check" => ("Runs bsynth's own 29 adversarial checks in temporary directories.", "bsynth torture-check --all"),
+        "torture-check" => ("Runs bsynth's own 31 adversarial checks in temporary directories.", "bsynth torture-check --all"),
         _ => ("", ""),
     }
 }
