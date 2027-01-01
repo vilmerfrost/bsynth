@@ -14,7 +14,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 ## Blood `0.0.28` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
-- Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
+- Run `blood check && blood lint && blood test` (`164` tests, `0` lint findings) after edits (auto-syncs disk).
 
 ## Dogfood Local `bloodtools` (Already on `PATH`)
 - `bbrain index --db /tmp/bsynth.bbrain.db --repo . --json` then `bbrain query --db /tmp/bsynth.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation (`bbrain` expands `~/` via `$HOME` and auto-creates parent dirs)
