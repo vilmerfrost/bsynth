@@ -69,7 +69,7 @@ Read-only parallel scanning (`PoolTasks`) across 36 hazard classes (11 core poly
 ## Build
 
 ```sh
-blood build --release -o bsynth    # needs Blood 0.0.28
+blood build --release -o bsynth    # needs Blood 0.0.30
 ```
 
 ## Use
