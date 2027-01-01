@@ -1737,3 +1737,35 @@ test "cold_stress8_py_assert_tuple_and_js_finally_throw_helpers" {
     assert !lc_js_stmt_can_throw("console.log(\"\")", handles)
     assert !lc_js_stmt_can_throw("logger.warn(\"\")", handles)
 }
+
+test "cold_stress9_js_multiline_template_masking_and_go_inline_helpers" {
+    // 1. Multiline template literal containing fake fs.writeFileSync is masked across lines
+    let tpl_clean = "const t = `\nfs.writeFileSync(statePath, '{}');\n`;\n"
+    let masked_clean = js_mask_multiline_templates(js_strip_comments_and_mask_regexes(tpl_clean))
+    assert !masked_clean.contains("writeFileSync")
+
+    // 2. Escaped backticks and escaped \${...} stay inside template literal
+    let tpl_esc = "const t = `\n\\`still\\`\n\\$${fs.writeFileSync(statePath, '{}')}\nfs.writeFileSync(statePath, '{}');\n`;\n"
+    let masked_esc = js_mask_multiline_templates(js_strip_comments_and_mask_regexes(tpl_esc))
+    assert !masked_esc.contains("writeFileSync")
+
+    // 3. Executable ${ ... } interpolation inside multiline template stays intact while outer text is masked
+    let tpl_interp = "const t = `\nfake fs.writeFileSync(statePath, '{}')\n$${fs.writeFileSync(statePath, '{}')}\n`;\n"
+    let masked_interp = js_mask_multiline_templates(js_strip_comments_and_mask_regexes(tpl_interp))
+    assert masked_interp.contains("$${fs.writeFileSync(statePath, '{}')}")
+    assert !masked_interp.contains("fake")
+
+    // 4. Single-line template path argument is preserved for state/temp heuristics,
+    //    while single-line template containing fake fs.writeFileSync is rejected by is_js_node_fs_write
+    let single_arg = "fs.writeFileSync(`$${dir}/state.json`, body);\n"
+    let masked_single = js_mask_multiline_templates(js_strip_comments_and_mask_regexes(single_arg))
+    assert masked_single.contains("state.json")
+    assert is_js_node_fs_write("fs.writeFileSync(`$${dir}/state.json`, body);")
+    assert !is_js_node_fs_write("const s = `fs.writeFileSync(statePath, '{}')`;")
+
+    // 5. Go inline defer / immediate unlock helper unit checks
+    assert lc_go_inline_unlock_is_safe("mu", ["mu.Lock()", "mu.Unlock()"], 0u64)
+    assert lc_go_inline_unlock_is_safe("mu", ["mu.Lock()", "x++", "mu.Unlock()"], 0u64)
+    assert !lc_go_inline_unlock_is_safe("mu", ["mu.Lock()", "work()", "mu.Unlock()"], 0u64)
+    assert !lc_go_inline_unlock_is_safe("mu", ["mu.Lock()", "other.Unlock()"], 0u64)
+}

@@ -526,8 +526,8 @@ priv fn analyze_taint_js_vue(
     raw_text: str,
     mut out: Vec<RawFinding>,
 ) {
-    let slines = f58_clean_lines(raw_text, lang)
-    if slines.is_empty() { return }
+    let pairs = f58_clean_js_lines_with_stripped(raw_text, lang)
+    if pairs.is_empty() { return }
     let eff_text = if lang == .Vue {
         let (masked, _) = extract_vue_script_masked(raw_text)
         masked
@@ -538,8 +538,8 @@ priv fn analyze_taint_js_vue(
     let helpers = taint_collect_passthrough_helpers(blocks, .JsTs)
 
     let file_low = ""
-    for ln in slines {
-        file_low.push(to_ascii_lower(web_strip_strings(ln.code)))
+    for (_, st) in pairs {
+        file_low.push(to_ascii_lower(st))
         file_low.push("\n")
     }
 
@@ -547,7 +547,7 @@ priv fn analyze_taint_js_vue(
     let vars = Vec.new<TaintVar>()
     let fn_name = if lang == .Vue { "<script setup>" } else { "<module>" }
 
-    for ln in slines {
+    for (ln, stripped) in pairs {
         let code_t = ln.code.trim()
         let is_real_fn_hdr = code_t.contains("function ") || code_t.contains("=>") || code_t.ends_with("{")
         if web_detect_async_fn_header(ln.code) is .Some(nm) {
@@ -561,7 +561,6 @@ priv fn analyze_taint_js_vue(
         }
 
         let code = ln.code
-        let stripped = web_strip_strings(code)
         let low = to_ascii_lower(code)
         let stripped_low = to_ascii_lower(stripped)
 

@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automatically in pure Blood `0.0.28+`** by exploring 10,000–100,000+ deterministic adversarial schedules (virtual clock jumps, partial-write crashes, concurrent lock claims, handoff races, duplicate queue deliveries), **shrinking any broken invariant to a minimal 3–5 step deterministic reproducer + replay seed**, and packaging a ready-to-fix agent brief (for `gpt-6.3-astra` overnight PR synthesis).
+Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automatically in pure Blood `0.0.28+`** by exploring 10,000–100,000+ deterministic adversarial schedules (virtual clock jumps, partial-write crashes, concurrent lock claims, handoff races, duplicate queue deliveries), **shrinking any broken invariant to a minimal 2–5 step deterministic reproducer + replay seed**, and packaging a ready-to-fix agent brief (for `gpt-6.3-astra` overnight PR synthesis).
 
 ---
 
@@ -23,7 +23,7 @@ Hunt real concurrency, crash-consistency, lock, and state-machine bugs **automat
    - Seeded PRNG + deterministic virtual clock (`DetClock`) + crash-injectable in-memory filesystem/KV store (`CrashFs`: tracks buffered writes vs `fsync`'d state, supports mid-write truncation, missing `fsync` loss on crash, `rename` atomicity vs non-atomic rewrite, and `ENOSPC`/`EACCES` faults).
    - Runs **10,000–100,000+ simulated operation schedules per second** in `<20 MB` RAM across declarative state-machine models AND real CLI/Python target adapters.
 2. **Automatic Minimal Counterexample Shrinker (`shrink.blood`):**
-   - When a 50-step random chaos run violates an invariant (e.g., `dual_lock_owner`, `corrupted_json_state`, `lost_committed_write`, `double_applied_job`), `bsynth` automatically delta-debugs / shrinks the trace down to the **shortest exact minimal reproducer** (typically 3–5 steps!) and emits a 1-command deterministic replay seed (`bsynth replay --model <model> --seed 0x...`).
+   - When a 50-step random chaos run violates an invariant (e.g., `dual_lock_owner`, `corrupted_json_state`, `lost_committed_write`, `double_applied_job`), `bsynth` automatically delta-debugs / shrinks the trace down to the **shortest exact minimal reproducer** (typically 2–5 steps!) and emits a 1-command deterministic replay seed (`bsynth replay --model <model> --seed 0x...`).
 3. **Agent-Ready Proof Capsule (`brief.blood`):**
    - Outputs a crisp JSON + Markdown proof packet containing:
      - exact invariant violated,

@@ -3075,8 +3075,155 @@ priv fn t34_13_cold_stress8_four_fixes() -> Result<str, str>
     }
 }
 
+priv fn t34_relative_path_between(from_abs: str, to_abs: str) -> str {
+    let from_parts = Vec.new<str>()
+    for p in from_abs.split("/") {
+        if !p.is_empty() { from_parts.push(p.clone()) }
+    }
+    let to_parts = Vec.new<str>()
+    for p in to_abs.split("/") {
+        if !p.is_empty() { to_parts.push(p.clone()) }
+    }
+    let common: u64 = 0u64
+    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+        common += 1u64
+    }
+    let rel_parts = Vec.new<str>()
+    for _ in common..from_parts.len() {
+        rel_parts.push("..")
+    }
+    for i in common..to_parts.len() {
+        rel_parts.push(to_parts[i].clone())
+    }
+    if rel_parts.is_empty() { "." } else { std.text.join(rel_parts, "/") }
+}
+
+priv fn t34_14_cold_stress9_five_fixes() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-stress9-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. CRITICAL #1: Go lock-order inversion with short receiver names `a`/`b` (`sync.Mutex`)
+        let bad_go_orders = "package p\nimport \"sync\"\nvar a, b sync.Mutex\nfunc f0() {\n\ta.Lock(); defer a.Unlock()\n\tb.Lock(); defer b.Unlock()\n}\nfunc f1() {\n\tb.Lock(); defer b.Unlock()\n\ta.Lock(); defer a.Unlock()\n}\n"
+        let bad_go_struct = "package p\nimport \"sync\"\ntype Store struct { a, b sync.Mutex }\nfunc (s *Store) f0() {\n\ts.a.Lock(); defer s.a.Unlock()\n\ts.b.Lock(); defer s.b.Unlock()\n}\nfunc (s *Store) f1() {\n\ts.b.Lock(); defer s.b.Unlock()\n\ts.a.Lock(); defer s.a.Unlock()\n}\n"
+        let clean_go_order = "package p\nimport \"sync\"\nvar a, b sync.Mutex\nfunc ok0() {\n\ta.Lock(); defer a.Unlock()\n\tb.Lock(); defer b.Unlock()\n}\nfunc ok1() {\n\ta.Lock(); defer a.Unlock()\n\tb.Lock(); defer b.Unlock()\n}\n"
+        let clean_go_unlocked_between = "package p\nimport \"sync\"\nvar a, b sync.Mutex\nfunc seq0() {\n\ta.Lock(); a.Unlock()\n\tb.Lock(); b.Unlock()\n}\nfunc seq1() {\n\tb.Lock(); b.Unlock()\n\ta.Lock(); a.Unlock()\n}\n"
+
+        // 2. CRITICAL #2: Rust lock-order inversion with short receiver names `a`/`b` (`&Mutex<()>` / `RwLock`)
+        let bad_rs_orders = "use std::sync::Mutex;\nfn f0(a: &Mutex<()>, b: &Mutex<()>) {\n    let _g1 = a.lock().unwrap();\n    let _g2 = b.lock().unwrap();\n}\nfn f1(a: &Mutex<()>, b: &Mutex<()>) {\n    let _g1 = b.lock().unwrap();\n    let _g2 = a.lock().unwrap();\n}\n"
+        let bad_rs_rwlock = "use std::sync::RwLock;\nstruct S { a: RwLock<()>, b: RwLock<()> }\nimpl S {\n    fn f0(&self) {\n        let _r = self.a.read().unwrap();\n        let _w = self.b.write().unwrap();\n    }\n    fn f1(&self) {\n        let _w = self.b.write().unwrap();\n        let _r = self.a.read().unwrap();\n    }\n}\n"
+        let clean_rs_nonlock = "struct Reader;\nimpl Reader { fn read(&self) -> u8 { 0 } }\nfn r0(a: &Reader, b: &Reader) {\n    let _ = a.read();\n    let _ = b.read();\n}\nfn r1(a: &Reader, b: &Reader) {\n    let _ = b.read();\n    let _ = a.read();\n}\n"
+        let clean_rs_mixed_nonlock = "use std::sync::RwLock;\nstruct Reader;\nimpl Reader { fn read(&self) -> u8 { 0 } }\nfn r0(a: &Reader, b: &Reader) {\n    let _ = a.read();\n    let _ = b.read();\n}\nfn r1(a: &Reader, b: &Reader) {\n    let _ = b.read();\n    let _ = a.read();\n}\n"
+        let clean_rs_scoped_drop = "use std::sync::Mutex;\nfn ok0(a: &Mutex<()>, b: &Mutex<()>) {\n    let g1 = a.lock().unwrap();\n    drop(g1);\n    let _g2 = b.lock().unwrap();\n}\nfn ok1(a: &Mutex<()>, b: &Mutex<()>) {\n    { let _g1 = b.lock().unwrap(); }\n    let _g2 = a.lock().unwrap();\n}\n"
+
+        // 3. HIGH #3: JS/TS multiline template literal clean control vs real executable writes
+        let clean_js_tpl = "const t = `\nfs.writeFileSync(statePath, '{}');\n`;\nconst u = `\n\\`escaped\\`\n\\$${fs.writeFileSync(statePath, '{}')}\nfs.writeFileSync(statePath, '{}');\n`;\nconst oneLine = `fs.writeFileSync(statePath, '{}')`;\n"
+        let bad_js_after_tpl = "const t = `\nfs.writeFileSync(statePath, '{}');\n`;\nfs.writeFileSync(statePath, '{}');\n"
+        let bad_ts_interp = "const t = `\nignored fs.writeFileSync(statePath, '{}')\n$${fs.writeFileSync(statePath, '{}')}\n`;\n"
+        let bad_ts_tpl_arg = "function persist(dir: string, body: string) {\n  fs.writeFileSync(`$${dir}/state.json`, body);\n}\n"
+
+        // 4. HIGH #4: Inline Go `mu.Lock(); defer mu.Unlock()` clean control vs real leaks
+        let clean_go_inline = "package p\nimport \"sync\"\nvar mu sync.Mutex\nfunc f() {\n\tmu.Lock(); defer mu.Unlock()\n}\nfunc g() {\n\tmu.Lock(); mu.Unlock()\n}\n"
+        let bad_go_inline_work = "package p\nimport \"sync\"\nvar mu sync.Mutex\nfunc f() {\n\tmu.Lock(); work(); mu.Unlock()\n}\n"
+        let bad_go_wrong_defer = "package p\nimport \"sync\"\nvar mu, other sync.Mutex\nfunc f() {\n\tmu.Lock(); defer other.Unlock()\n\twork()\n}\n"
+
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("orders.go", bad_go_orders),
+            ("store_orders.go", bad_go_struct),
+            ("clean_go_order.go", clean_go_order),
+            ("clean_go_seq.go", clean_go_unlocked_between),
+            ("orders.rs", bad_rs_orders),
+            ("rwlock_orders.rs", bad_rs_rwlock),
+            ("clean_rs_nonlock.rs", clean_rs_nonlock),
+            ("clean_rs_mixed_nonlock.rs", clean_rs_mixed_nonlock),
+            ("clean_rs_scoped_drop.rs", clean_rs_scoped_drop),
+            ("clean_sample.ts", clean_js_tpl),
+            ("bad_after_tpl.js", bad_js_after_tpl),
+            ("bad_interp.ts", bad_ts_interp),
+            ("bad_tpl_arg.ts", bad_ts_tpl_arg),
+            ("clean_inline.go", clean_go_inline),
+            ("bad_inline_work.go", bad_go_inline_work),
+            ("bad_wrong_defer.go", bad_go_wrong_defer),
+        ])?
+
+        let rep = scan_repo(ScanConfig {
+            repo_path: dir.path(),
+            prove: false,
+            max_findings: 100u64,
+            include_tests: false,
+        })?
+
+        let saw_go_orders = false
+        let saw_go_struct = false
+        let saw_rs_orders = false
+        let saw_rs_rwlock = false
+        let saw_js_after = false
+        let saw_ts_interp = false
+        let saw_ts_arg = false
+        let saw_go_work = false
+        let saw_go_wrong_defer = false
+
+        for f in rep.findings {
+            if path_basename(f.file).starts_with("clean_") {
+                return .Err("T34-14 FP on ${f.file}:${f.line} (${f.function}): ${f.hazard} -> ${f.detail}")
+            }
+            if f.file == "orders.go" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" { saw_go_orders = true }
+            if f.file == "orders.go" && f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                return .Err("T34-14 FP RESOURCE_LEAK_UNRELEASED on inline-deferred orders.go:${f.line}")
+            }
+            if f.file == "store_orders.go" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" { saw_go_struct = true }
+            if f.file == "store_orders.go" && f.hazard == "RESOURCE_LEAK_UNRELEASED" {
+                return .Err("T34-14 FP RESOURCE_LEAK_UNRELEASED on inline-deferred store_orders.go:${f.line}")
+            }
+            if f.file == "orders.rs" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" { saw_rs_orders = true }
+            if f.file == "rwlock_orders.rs" && f.hazard == "LOCK_ORDER_INVERSION" && f.severity == "CRITICAL" { saw_rs_rwlock = true }
+            if f.file == "bad_after_tpl.js" && f.hazard == "NON_ATOMIC_STATE_WRITE" && f.line == 4u64 { saw_js_after = true }
+            if f.file == "bad_interp.ts" && f.hazard == "NON_ATOMIC_STATE_WRITE" && f.line == 3u64 { saw_ts_interp = true }
+            if f.file == "bad_tpl_arg.ts" && f.hazard == "NON_ATOMIC_STATE_WRITE" && f.line == 2u64 { saw_ts_arg = true }
+            if f.file == "bad_inline_work.go" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.line == 5u64 { saw_go_work = true }
+            if f.file == "bad_wrong_defer.go" && f.hazard == "RESOURCE_LEAK_UNRELEASED" && f.line == 5u64 { saw_go_wrong_defer = true }
+        }
+        if !(saw_go_orders && saw_go_struct && saw_rs_orders && saw_rs_rwlock
+            && saw_js_after && saw_ts_interp && saw_ts_arg && saw_go_work && saw_go_wrong_defer)
+        {
+            return .Err("T34-14 missed Stress #9 repros (go=${saw_go_orders}/${saw_go_struct}, rs=${saw_rs_orders}/${saw_rs_rwlock}, js=${saw_js_after}/${saw_ts_interp}/${saw_ts_arg}, go_leak=${saw_go_work}/${saw_go_wrong_defer}):\n${format_scan_text(rep)}")
+        }
+
+        // 5. LOW #5: Relative `--repo pr` in `bsynth pr-check --repo <rel> --base does-not-exist`
+        let pr_dir = dir.join("pr")?
+        std.sys.Fs.make_dir_all(pr_dir)?
+        let _ = tt_init_git_repo(pr_dir)?
+        std.sys.write_text(std.path.join(pr_dir, "ok.py"), "x = 1\n")?
+        let _ = tt_commit_all(pr_dir, "init")?
+        let cwd_abs = std.sys.Fs.resolve(".")?
+        let pr_abs = std.sys.Fs.resolve(pr_dir)?
+        let rel_pr = t34_relative_path_between(cwd_abs, pr_abs)
+        if rel_pr.starts_with("/") {
+            return .Err("T34-14 failed to construct relative path for pr-check test: ${rel_pr}")
+        }
+        let prob = pr_check_problem(rel_pr, "does-not-exist", "HEAD")
+        if !prob.contains("--base 'does-not-exist' is not a commit or branch") || prob.contains("not in a Git repository") {
+            return .Err("T34-14 relative pr_check_problem failed: ${prob}")
+        }
+        let (rc, err_text) = provide { std.sys.Stdio.Capture } {
+            let code = run_cli(["pr-check", "--repo", rel_pr.clone(), "--base", "does-not-exist"])
+            let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+            (code, err)
+        }
+        if rc != 2u8 || !err_text.contains("--base 'does-not-exist' is not a commit or branch") {
+            return .Err("T34-14 relative pr-check CLI expected exit 2 naming missing base, got rc=${rc} stderr=${err_text}")
+        }
+
+        .Ok("All 5 Cold Stress #9 fixes (Go/Rust short-receiver AB/BA deadlock, JS/TS multiline template literal masking, Go inline defer/unlock leak check, relative --repo pr-check base error) verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
     if t34_1_python_lock_ctor_tracking() is .Err(e) { return .Err(e) }
     if t34_2_unlocked_rmw_through_atomic_write() is .Err(e) { return .Err(e) }
@@ -3091,7 +3238,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_11_cold_stress6_six_fixes() is .Err(e) { return .Err(e) }
     if t34_12_cold_stress7_five_fixes() is .Err(e) { return .Err(e) }
     if t34_13_cold_stress8_four_fixes() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6, #7, #8 & QA Audit regressions verified with 0 FPs")
+    if t34_14_cold_stress9_five_fixes() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6, #7, #8, #9 & QA Audit regressions verified with 0 FPs")
+}
+
+test "torture_34_14_cold_stress9_five_fixes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_14_cold_stress9_five_fixes()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_13_cold_stress8_four_fixes" {

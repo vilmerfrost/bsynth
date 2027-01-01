@@ -25,7 +25,7 @@ priv fn lifecycle_might_have_hazard(text: str, lang: SourceLang) -> bool {
             false
         },
         .JsTs | .Vue => text.contains(".acquire(") || text.contains(".lock(") || text.contains("openSync("),
-        .Go => text.contains(".Lock("),
+        .Go => text.contains(".Lock(") || text.contains(".RLock("),
         .Rust => text.contains(".lock(") || text.contains(".write(") || text.contains(".read("),
         .Blood => text.contains("Fs.lock(") || text.contains(".acquire(") || text.contains(".lock("),
         _ => false,
@@ -2829,6 +2829,74 @@ priv fn analyze_js_resource_leak_unreleased(
     }
 }
 
+priv fn lc_collect_go_protected_releases(blk: FnBlock) -> Vec<(str, u64, u64)> {
+    let rel_locks = Vec.new<(str, u64, u64)>()
+    let in_defer_block = false
+    let defer_depth: i64 = 0i64
+    for li in 1..blk.lines.len() {
+        let ln = blk.lines[li]
+        let stripped = strip_string_literals(ln.code)
+        if in_defer_block {
+            let found = Vec.new<str>()
+            lc_collect_method_releases_on_line(stripped, [".Unlock(", ".RUnlock("], mut found)
+            for nm in found { rel_locks.push((nm.clone(), ln.line_no, 0u64)) }
+            let (d, _) = count_braces_outside_strings(ln.code)
+            defer_depth = defer_depth + d
+            if defer_depth <= 0i64 { in_defer_block = false }
+            continue
+        }
+        let segs = lc_split_top_level_semis(stripped)
+        for si in 0..segs.len() {
+            let seg_trim = segs[si].trim()
+            if seg_trim.starts_with("defer ") {
+                let found = Vec.new<str>()
+                lc_collect_method_releases_on_line(seg_trim, [".Unlock(", ".RUnlock("], mut found)
+                for nm in found { rel_locks.push((nm.clone(), ln.line_no, si)) }
+                let (d, saw_open) = count_braces_outside_strings(seg_trim)
+                if saw_open && d > 0i64 {
+                    in_defer_block = true
+                    defer_depth = d
+                }
+            }
+        }
+    }
+    rel_locks
+}
+
+priv fn lc_go_lock_is_protected(
+    lock_name: str,
+    acquire_line: u64,
+    acquire_seg: u64,
+    rel_locks: Vec<(str, u64, u64)>,
+) -> bool {
+    for (rn, rline, rseg) in rel_locks {
+        if rn == lock_name && (rline > acquire_line || (rline == acquire_line && rseg > acquire_seg)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lc_go_inline_unlock_is_safe(lock_name: str, segs: Vec<str>, acquire_seg: u64) -> bool {
+    let saw_risk = false
+    for sj in (acquire_seg + 1u64)..segs.len() {
+        let seg_trim = segs[sj].trim()
+        let unlocks = Vec.new<str>()
+        lc_collect_method_releases_on_line(seg_trim, [".Unlock(", ".RUnlock("], mut unlocks)
+        if unlocks.contains(lock_name) {
+            return !saw_risk
+        }
+        if seg_trim.contains("(")
+            || seg_trim == "return"
+            || seg_trim.starts_with("return ")
+            || seg_trim.contains(" return ")
+        {
+            saw_risk = true
+        }
+    }
+    false
+}
+
 priv fn analyze_resource_leak_unreleased(
     rel_file: str,
     lang: SourceLang,
@@ -2856,57 +2924,68 @@ priv fn analyze_resource_leak_unreleased(
         if fn_low.starts_with("acquire") || fn_low.starts_with("lock_") || fn_low == "lock" || fn_low == "__enter__" || fn_low == "__aenter__" {
             continue
         }
-        let (rel_locks, rel_handles) = lc_collect_protected_releases(blk, lang)
+        let rel_locks = lc_collect_go_protected_releases(blk)
         let reported_locks = Vec.new<str>()
 
         for li in 1..blk.lines.len() {
             let ln = blk.lines[li]
-            let stripped = if lang == .JsTs || lang == .Vue { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
-            let acquires = lc_extract_lock_acquires(stripped, lang)
-            if acquires.is_empty() { continue }
-            let line_low = to_ascii_lower(stripped)
-            let same_line_has_release = line_low.contains(".release(") || line_low.contains(".unlock(") || line_low.contains("release()")
-            let same_line_has_multi_stmt = stripped.contains(";")
-
-            for (lock_name, handle_name) in acquires {
-                if reported_locks.contains(lock_name) { continue }
-
-                // Each acquired lock must have its own matching protected release (finally / defer).
-                if lc_lock_is_protected(lock_name, handle_name, ln.line_no, rel_locks, rel_handles) {
-                    continue
-                }
-
-                let has_unprotected_release = same_line_has_release
-                let has_early_exit_or_call = same_line_has_multi_stmt
-                for k in (li + 1u64)..blk.lines.len() {
-                    let klow = to_ascii_lower(strip_string_literals(blk.lines[k].code))
-                    if klow.contains(".release(") || klow.contains(".unlock(") || klow.contains("release()") {
-                        has_unprotected_release = true
-                        break
-                    }
-                    if klow.contains("(") || klow.contains("return") || klow.contains("raise ") || klow.contains("throw ") {
-                        has_early_exit_or_call = true
+            let stripped = strip_string_literals(ln.code)
+            let segs = lc_split_top_level_semis(stripped)
+            for si in 0..segs.len() {
+                let acquires = lc_extract_lock_acquires(segs[si], lang)
+                if acquires.is_empty() { continue }
+                let has_later_seg = si + 1u64 < segs.len()
+                let same_line_after_has_release = false
+                let same_line_after_has_risk = false
+                for sj in (si + 1u64)..segs.len() {
+                    let slow = to_ascii_lower(segs[sj])
+                    if slow.contains(".unlock(") || slow.contains(".runlock(") {
+                        same_line_after_has_release = true
+                    } else if slow.contains("(") || slow.contains("return") {
+                        same_line_after_has_risk = true
                     }
                 }
-                if has_unprotected_release || has_early_exit_or_call {
-                    let why = if lang == .Go {
-                        "Acquires lock `${lock_name}.Lock()` in `${blk.name}` without `defer ${lock_name}.Unlock()` — any early return or panic permanently deadlocks future callers"
-                    } else {
-                        "Acquires lock `${lock_name}` in `${blk.name}` without matching `try ... finally` (or `with` context manager) release for `${lock_name}` — any exception or early return permanently leaks the lock and deadlocks callers"
+
+                for (lock_name, _) in acquires {
+                    if reported_locks.contains(lock_name) { continue }
+
+                    // Each acquired lock must have its own matching protected release (`defer mu.Unlock()`,
+                    // including inline `mu.Lock(); defer mu.Unlock()`, or an immediate inline `mu.Lock(); mu.Unlock()`).
+                    if lc_go_lock_is_protected(lock_name, ln.line_no, si, rel_locks) {
+                        continue
                     }
-                    reported_locks.push(lock_name.clone())
-                    out.push(RawFinding {
-                        kind: .ResourceLeakUnreleased,
-                        severity: "HIGH",
-                        confidence: "high",
-                        file: rel_file.clone(),
-                        line: ln.line_no,
-                        function: blk.name.clone(),
-                        detail: why,
-                        snippet: redact_secret_snippet(ln.raw),
-                        evidence_target: lock_name.clone(),
-                        evidence_exception: "manual lock acquire without matching finally/defer/with cleanup leaks lock on exception or early return",
-                    })
+                    if lc_go_inline_unlock_is_safe(lock_name, segs, si) {
+                        continue
+                    }
+
+                    let has_unprotected_release = same_line_after_has_release
+                    let has_early_exit_or_call = same_line_after_has_risk || (has_later_seg && !same_line_after_has_release)
+                    for k in (li + 1u64)..blk.lines.len() {
+                        let klow = to_ascii_lower(strip_string_literals(blk.lines[k].code))
+                        if klow.contains(".release(") || klow.contains(".unlock(") || klow.contains(".runlock(") || klow.contains("release()") {
+                            has_unprotected_release = true
+                            break
+                        }
+                        if klow.contains("(") || klow.contains("return") || klow.contains("raise ") || klow.contains("throw ") {
+                            has_early_exit_or_call = true
+                        }
+                    }
+                    if has_unprotected_release || has_early_exit_or_call {
+                        let why = "Acquires lock `${lock_name}.Lock()` in `${blk.name}` without `defer ${lock_name}.Unlock()` — any early return or panic permanently deadlocks future callers"
+                        reported_locks.push(lock_name.clone())
+                        out.push(RawFinding {
+                            kind: .ResourceLeakUnreleased,
+                            severity: "HIGH",
+                            confidence: "high",
+                            file: rel_file.clone(),
+                            line: ln.line_no,
+                            function: blk.name.clone(),
+                            detail: why,
+                            snippet: redact_secret_snippet(ln.raw),
+                            evidence_target: lock_name.clone(),
+                            evidence_exception: "manual lock acquire without matching finally/defer/with cleanup leaks lock on exception or early return",
+                        })
+                    }
                 }
             }
         }
@@ -3111,9 +3190,17 @@ priv fn lc_vec_without(xs: Vec<str>, item: str) -> Vec<str> {
 
 priv fn lc_is_valid_lock_ident_path(t: str) -> bool {
     if t.is_empty() || t.len() > 48u64 { return false }
+    let first = t.byte(0u64)
+    if first == 46u8 || (first >= 48u8 && first <= 57u8) { return false }
+    if t.byte(t.len() - 1u64) == 46u8 || t.contains("..") { return false }
     for i in 0..t.len() {
         let b = t.byte(i)
         if !is_ident_byte(b) && b != 46u8 { return false }
+    }
+    if t == "return" || t == "defer" || t == "if" || t == "else" || t == "for"
+        || t == "let" || t == "mut" || t == "const" || t == "var" || t == "func" || t == "fn"
+    {
+        return false
     }
     true
 }
@@ -3599,11 +3686,240 @@ priv fn lc_apply_py_local_assign(
     }
 }
 
+priv struct RustLockEvidence {
+    has_mutex: bool,
+    has_rwlock: bool,
+    lock_types: Vec<str>,
+}
+
+priv fn lc_collect_rust_lock_evidence(blocks: Vec<FnBlock>) -> RustLockEvidence {
+    let ev = RustLockEvidence {
+        has_mutex: false,
+        has_rwlock: false,
+        lock_types: Vec.new<str>(),
+    }
+    for blk in blocks {
+        for ln in blk.lines {
+            let s = strip_string_literals(ln.code)
+            if s.contains("parking_lot") {
+                ev.has_mutex = true
+                ev.has_rwlock = true
+            }
+            if s.contains("Mutex") { ev.has_mutex = true }
+            if s.contains("RwLock") { ev.has_rwlock = true }
+            let trimmed = s.trim()
+            if (trimmed.starts_with("type ") || trimmed.starts_with("pub type "))
+                && (trimmed.contains("Mutex") || trimmed.contains("RwLock") || trimmed.contains("parking_lot"))
+            {
+                let rest = if trimmed.starts_with("pub type ") { trimmed[9..trimmed.len()].trim() } else { trimmed[5..trimmed.len()].trim() }
+                let end: u64 = 0u64
+                while end < rest.len() && is_ident_byte(rest.byte(end)) { end += 1u64 }
+                if end > 0u64 { lc_vec_push_unique(mut ev.lock_types, rest[0..end].clone()) }
+            }
+            if (trimmed.starts_with("struct ") || trimmed.starts_with("pub struct "))
+                && trimmed.contains("(")
+                && (trimmed.contains("Mutex") || trimmed.contains("RwLock") || trimmed.contains("parking_lot"))
+            {
+                let rest = if trimmed.starts_with("pub struct ") { trimmed[11..trimmed.len()].trim() } else { trimmed[7..trimmed.len()].trim() }
+                let end: u64 = 0u64
+                while end < rest.len() && is_ident_byte(rest.byte(end)) { end += 1u64 }
+                if end > 0u64 { lc_vec_push_unique(mut ev.lock_types, rest[0..end].clone()) }
+            }
+        }
+    }
+    ev
+}
+
+priv fn lc_rust_extract_fn_params(blk: FnBlock) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if blk.lines.is_empty() { return out }
+    let hdr = ""
+    let max_hdr = if blk.lines.len() < 6u64 { blk.lines.len() } else { 6u64 }
+    for i in 0..max_hdr {
+        if i > 0u64 { hdr.push(" ") }
+        hdr.push(strip_string_literals(blk.lines[i].code).trim())
+        if hdr.contains("{") { break }
+    }
+    // Locate first `(` after `fn <name>` (skipping any `<...>` generic list).
+    let lp: Option<u64> = .None
+    let angle: i64 = 0i64
+    for i in 0..hdr.len() {
+        let b = hdr.byte(i)
+        if b == 60u8 { angle += 1i64 }
+        else if b == 62u8 && angle > 0i64 { angle -= 1i64 }
+        else if b == 40u8 && angle == 0i64 {
+            lp = .Some(i)
+            break
+        }
+    }
+    let .Some(open_p) = lp else { return out }
+    let depth: i64 = 0i64
+    let close_p: Option<u64> = .None
+    for i in open_p..hdr.len() {
+        let b = hdr.byte(i)
+        if b == 40u8 { depth += 1i64 }
+        else if b == 41u8 {
+            depth -= 1i64
+            if depth == 0i64 {
+                close_p = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(end_p) = close_p else { return out }
+    let inner = hdr[(open_p + 1u64)..end_p].trim()
+    for part in lc_split_top_level_commas(inner) {
+        let p = part.trim()
+        if p.is_empty() || p == "self" || p == "&self" || p == "&mut self" || p == "mut self" { continue }
+        if lc_top_level_colon_pos(p) is .Some(cp) {
+            let lhs = p[0..cp].trim()
+            if lhs.starts_with("mut ") { lhs = lhs[4..lhs.len()].trim() }
+            let ty = p[(cp + 1u64)..p.len()].trim()
+            if lc_is_valid_lock_ident_path(lhs) && !lhs.contains(".") {
+                out.push((lhs, ty))
+            }
+        }
+    }
+    out
+}
+
+priv fn lc_rust_type_is_lock(ty: str, ev: RustLockEvidence) -> bool {
+    if ty.contains("Mutex") || ty.contains("RwLock") || ty.contains("parking_lot") || ty.contains("Lock") {
+        return true
+    }
+    for alias in ev.lock_types {
+        if !alias.is_empty() && ty.contains(alias) { return true }
+    }
+    false
+}
+
+priv fn lc_rust_lookup_param_type(params: Vec<(str, str)>, name: str) -> Option<str> {
+    for (pn, pt) in params {
+        if pn == name { return .Some(pt.clone()) }
+    }
+    .None
+}
+
+priv fn lc_rust_normalize_lock_ref(
+    raw: str,
+    method: str,
+    ev: RustLockEvidence,
+    fn_params: Vec<(str, str)>,
+) -> LockRef {
+    let t = lc_strip_matching_outer_parens(raw)
+    while t.starts_with("&") || t.starts_with("*") {
+        t = lc_strip_matching_outer_parens(t[1..t.len()].trim())
+    }
+    if t.ends_with(":") { t = t[0..(t.len() - 1u64)].trim() }
+    if t.ends_with(")") && t.contains("(") { return LockRef { key: "", display: "" } }
+    let disp = t.clone()
+    while t.starts_with("self.") { t = t[5..t.len()].trim() }
+    if !lc_is_valid_lock_ident_path(t) { return LockRef { key: "", display: "" } }
+
+    let has_name_marker = lc_has_lock_name_marker(t)
+    let is_rw_meth = method == ".read()" || method == ".write()"
+    if is_rw_meth {
+        if !ev.has_rwlock && !has_name_marker {
+            return LockRef { key: "", display: "" }
+        }
+    } else {
+        if !ev.has_mutex && !ev.has_rwlock && !has_name_marker {
+            return LockRef { key: "", display: "" }
+        }
+    }
+    // If bare identifier is an explicitly typed parameter of this function, verify its type is lock-like
+    // so non-lock methods (e.g. `a.read()` on `a: &Reader`) never false-positive even in a file importing RwLock.
+    if !disp.contains(".") {
+        if lc_rust_lookup_param_type(fn_params, t) is .Some(ptype) {
+            if !ptype.is_empty() && !lc_rust_type_is_lock(ptype, ev) {
+                return LockRef { key: "", display: "" }
+            }
+        }
+    }
+    LockRef { key: t.clone(), display: disp }
+}
+
+priv fn lc_rust_extract_guard_var(seg_trim: str) -> str {
+    let rest = if seg_trim.starts_with("let mut ") {
+        seg_trim[8..seg_trim.len()].trim()
+    } else if seg_trim.starts_with("let ") {
+        seg_trim[4..seg_trim.len()].trim()
+    } else {
+        return ""
+    }
+    let .Some(eq) = lc_find_top_level_assign_eq(rest) else { return "" }
+    let lhs = rest[0..eq].trim()
+    if lc_top_level_colon_pos(lhs) is .Some(cp) {
+        lhs = lhs[0..cp].trim()
+    }
+    if lhs.is_empty() || lhs == "_" { return "" }
+    for i in 0..lhs.len() {
+        if !is_ident_byte(lhs.byte(i)) { return "" }
+    }
+    lhs
+}
+
+priv fn lc_rust_extract_dropped_vars(seg_trim: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let pos: u64 = 0u64
+    while pos + 5u64 <= seg_trim.len() {
+        let .Some(rel) = find_substr(seg_trim[pos..seg_trim.len()], "drop(") else { break }
+        let at = pos + rel
+        let left_ok = at == 0u64 || (!is_ident_byte(seg_trim.byte(at - 1u64)) && seg_trim.byte(at - 1u64) != 46u8)
+        if left_ok {
+            if find_substr(seg_trim[(at + 5u64)..seg_trim.len()], ")") is .Some(rp) {
+                let arg = seg_trim[(at + 5u64)..(at + 5u64 + rp)].trim()
+                if !arg.is_empty() && lc_is_valid_lock_ident_path(arg) && !arg.contains(".") {
+                    out.push(arg)
+                }
+            }
+        }
+        pos = at + 5u64
+    }
+    out
+}
+
+priv fn lc_scan_rust_locks_in_order(
+    s: str,
+    ev: RustLockEvidence,
+    fn_params: Vec<(str, str)>,
+    mut out: Vec<LockRef>,
+) {
+    let methods: Vec<str> = [".lock()", ".write()", ".read()"]
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let matched = ""
+        for meth in methods {
+            if bytes_match_at(s, i, meth) {
+                matched = meth.clone()
+                break
+            }
+        }
+        if !matched.is_empty() {
+            let lref = lc_rust_normalize_lock_ref(extract_receiver_before(s, i), matched, ev, fn_params)
+            if !lref.key.is_empty() { out.push(lref) }
+            i += matched.len()
+        } else {
+            i += 1u64
+        }
+    }
+}
+
 priv fn lc_normalize_lock_ref(raw: str, lang: SourceLang, env: PyBlockLockEnv) -> LockRef {
     let t = raw.trim()
     while t.starts_with("&") { t = t[1..t.len()].trim() }
     if t.ends_with(":") { t = t[0..(t.len() - 1u64)].trim() }
     if t.ends_with(")") && t.contains("(") { return LockRef { key: "", display: "" } }
+
+    if lang == .Go {
+        let gt = lc_strip_matching_outer_parens(t)
+        while gt.starts_with("*") || gt.starts_with("&") {
+            gt = lc_strip_matching_outer_parens(gt[1..gt.len()].trim())
+        }
+        if !lc_is_valid_lock_ident_path(gt) { return LockRef { key: "", display: "" } }
+        return LockRef { key: gt.clone(), display: gt }
+    }
 
     if lang == .Python {
         if t.starts_with("self.") || t.starts_with("cls.") {
@@ -3790,7 +4106,7 @@ priv fn lc_extract_locks_on_line(stripped: str, lang: SourceLang, mut env: PyBlo
         lc_scan_lock_methods_in_order(trimmed, [".Lock()", ".RLock()"], lang, env, mut locks)
         return locks
     }
-    if lang == .Rust || lang == .Blood {
+    if lang == .Blood {
         lc_scan_lock_methods_in_order(trimmed, [".lock()", ".lock(", ".write()", ".read()"], lang, env, mut locks)
         return locks
     }
@@ -3813,10 +4129,18 @@ priv fn analyze_lock_order_inversion(
     mut out: Vec<RawFinding>,
 ) {
     let edges = Vec.new<LockOrderEdge>()
+    let rust_ev = if lang == .Rust {
+        lc_collect_rust_lock_evidence(blocks)
+    } else {
+        RustLockEvidence { has_mutex: false, has_rwlock: false, lock_types: Vec.new<str>() }
+    }
 
     for blk in blocks {
-        if blk.lines.len() < 2u64 { continue }
+        if blk.lines.is_empty() { continue }
+        let single_line_body = blk.lines.len() == 1u64 && (lang == .Go || lang == .Rust) && blk.lines[0].code.contains("{")
+        if blk.lines.len() < 2u64 && !single_line_body { continue }
 
+        let rust_params = if lang == .Rust { lc_rust_extract_fn_params(blk) } else { Vec.new<(str, str)>() }
         let (class_id, class_attrs, class_attr_aliases) = if lang == .Python {
             lc_find_class_for_line(scopes.class_spans, blk.header_line)
         } else {
@@ -3845,7 +4169,7 @@ priv fn analyze_lock_order_inversion(
             fn_header_line: blk.header_line,
         }
 
-        let start_li: u64 = 1u64
+        let start_li: u64 = if single_line_body { 0u64 } else { 1u64 }
         if lang == .Python {
             let (params, body_start) = lc_extract_py_def_params(blk)
             start_li = body_start
@@ -3863,15 +4187,27 @@ priv fn analyze_lock_order_inversion(
 
         // Stack of currently held locks: `(lock_key, lock_display, line_no, indent_or_depth)`
         let held = Vec.new<(str, str, u64, u64)>()
+        let rust_guards = Vec.new<(str, str)>()
         let brace_depth: u64 = 0u64
         let defer_block_depth: Option<u64> = .None
 
         let li = start_li
         while li < blk.lines.len() {
             let ln = blk.lines[li]
-            let stripped = if lang == .JsTs || lang == .Vue { web_strip_strings(ln.code) } else { strip_string_literals(ln.code) }
+            let line_code = if single_line_body && li == 0u64 {
+                match find_substr(ln.code, "{") {
+                    .Some(ob) => {
+                        let tail = ln.code[(ob + 1u64)..ln.code.len()].trim()
+                        if tail.ends_with("}") { tail[0..(tail.len() - 1u64)].trim() } else { tail }
+                    },
+                    .None => "",
+                }
+            } else {
+                ln.code.clone()
+            }
+            let stripped = if lang == .JsTs || lang == .Vue { web_strip_strings(line_code) } else { strip_string_literals(line_code) }
             let trimmed0 = stripped.trim()
-            let (d, _) = count_braces_outside_strings(ln.code)
+            let (d, saw_open) = count_braces_outside_strings(line_code)
             let in_defer_block = match defer_block_depth {
                 .Some(dd) => brace_depth > dd,
                 .None => false,
@@ -3928,10 +4264,24 @@ priv fn analyze_lock_order_inversion(
             } else {
                 // Process each semicolon-separated segment in order so multi-acquire, unlock, and local rebinding work accurately
                 let started_defer_on_line = false
+                let rust_inline_block = lang == .Rust && saw_open && d == 0i64 && trimmed0.starts_with("{") && trimmed0.ends_with("}")
+                let held_before_line = held.len()
                 for seg in lc_split_top_level_semis(stripped) {
                     let seg_trim = seg.trim()
                     if lang == .Python {
                         lc_apply_py_local_assign(seg_trim, scopes.aliases, mut env)
+                    }
+                    if lang == .Rust {
+                        for dv in lc_rust_extract_dropped_vars(seg_trim) {
+                            if lc_lookup_str_pair(rust_guards, dv) is .Some(lkey) {
+                                let kept = Vec.new<(str, str, u64, u64)>()
+                                for h in held {
+                                    if h.0 != lkey { kept.push(h.clone()) }
+                                }
+                                held = kept
+                                rust_guards = lc_remove_str_pair(rust_guards, dv)
+                            }
+                        }
                     }
                     let is_defer_seg = (lang == .Go && seg_trim.starts_with("defer "))
                         || (lang == .Blood && (
@@ -3956,7 +4306,18 @@ priv fn analyze_lock_order_inversion(
                         }
                     }
                     if !in_defer_block && !is_defer_seg {
-                        let found_locks = lc_extract_locks_on_line(seg_trim, lang, mut env)
+                        let found_locks = if lang == .Rust {
+                            let rlocks = Vec.new<LockRef>()
+                            lc_scan_rust_locks_in_order(seg_trim, rust_ev, rust_params, mut rlocks)
+                            rlocks
+                        } else {
+                            lc_extract_locks_on_line(seg_trim, lang, mut env)
+                        }
+                        let guard_var = if lang == .Rust && found_locks.len() == 1u64 {
+                            lc_rust_extract_guard_var(seg_trim)
+                        } else {
+                            ""
+                        }
                         for lref in found_locks {
                             for (outer_key, outer_disp, outer_line, _) in held {
                                 if outer_key != lref.key {
@@ -3972,9 +4333,16 @@ priv fn analyze_lock_order_inversion(
                                     })
                                 }
                             }
-                            held.push((lref.key.clone(), lref.display.clone(), ln.line_no, 999999u64))
+                            let hold_depth = if lang == .Rust { brace_depth } else { 999999u64 }
+                            held.push((lref.key.clone(), lref.display.clone(), ln.line_no, hold_depth))
+                            if !guard_var.is_empty() {
+                                lc_set_str_pair(mut rust_guards, guard_var, lref.key)
+                            }
                         }
                     }
+                }
+                if rust_inline_block && held.len() > held_before_line {
+                    held.truncate(held_before_line)
                 }
                 if started_defer_on_line && d > 0i64 && defer_block_depth.is_none() {
                     defer_block_depth = .Some(brace_depth)
@@ -3983,6 +4351,13 @@ priv fn analyze_lock_order_inversion(
 
             if d > 0i64 { brace_depth = brace_depth + d.to_u64() }
             else if d < 0i64 && brace_depth >= (-d).to_u64() { brace_depth = brace_depth - (-d).to_u64() }
+            if lang == .Rust && d < 0i64 {
+                let kept = Vec.new<(str, str, u64, u64)>()
+                for h in held {
+                    if h.3 <= brace_depth { kept.push(h.clone()) }
+                }
+                held = kept
+            }
             if defer_block_depth is .Some(dd) {
                 if brace_depth <= dd { defer_block_depth = .None }
             }

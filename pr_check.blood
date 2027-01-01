@@ -132,10 +132,12 @@ priv fn git_read_args(repo_root: str, git_args: Vec<str>) -> Vec<str> {
 priv fn run_git_readonly(repo_root: str, git_args: Vec<str>) -> GitReadResult
     needs { std.sys.Process }
 {
+    // `git_read_args` already passes `-C <repo_root>`; leave `cwd` empty so relative
+    // `--repo` paths (e.g. `--repo pr`) are not resolved twice.
     let cmd = std.sys.Command {
         program: "git",
         args: git_read_args(repo_root, git_args),
-        cwd: repo_root.clone(),
+        cwd: "",
         env: .None,
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,

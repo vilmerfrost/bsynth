@@ -1613,7 +1613,7 @@ priv fn extract_fn_blocks(raw_text: str, lang: SourceLang) -> Vec<FnBlock> {
     let blood_raw_hashes: u64 = 0u64
 
     let eff_text = match lang {
-        .JsTs | .Vue => js_strip_comments_and_mask_regexes(raw_text),
+        .JsTs | .Vue => js_mask_multiline_templates(js_strip_comments_and_mask_regexes(raw_text)),
         .Python => mask_python_triple_strings_and_comments(raw_text),
         _ => raw_text.clone(),
     }
@@ -2158,7 +2158,7 @@ priv fn synced_node_writes(lines: Vec<SourceLine>) -> Set<u64> {
     for i in 0..lines.len() {
         let line = lines[i].code
         if !line.contains("=") && !line.contains("writeFile") && !line.contains("sync") { continue }
-        let code = strip_string_literals(line)
+        let code = web_strip_strings(line)
         if find_substr(code, "=") is .Some(eq) {
             let fd = node_assignment_target(code, eq)
             let rhs = code[(eq + 1)..code.len()].trim()
@@ -2198,7 +2198,7 @@ priv fn synced_node_writes(lines: Vec<SourceLine>) -> Set<u64> {
 
 priv fn is_js_node_fs_write(code: str) -> bool {
     if !code.contains("writeFile") && !code.contains("Bun.write(") { return false }
-    let stripped = strip_string_literals(code)
+    let stripped = web_strip_strings(code)
     // Skip exclusive-create flags (`{ flag: 'wx' }` / `O_EXCL`) which are atomic creation guards.
     if code.contains("O_EXCL")
         || code.contains("'wx'")
@@ -2341,7 +2341,7 @@ priv fn is_single_arg_dot_replace(code: str) -> bool {
 
 priv fn is_js_node_fs_rename(code: str) -> bool {
     if !code.contains("rename") { return false }
-    let stripped = strip_string_literals(code)
+    let stripped = web_strip_strings(code)
     let trim = stripped.trim()
     // Skip RPC switch dispatchers (`case 'rename': ...`) and object-literal adapter wrappers (`rename: (...) => ...`).
     if trim.starts_with("case ") || trim.contains("=>") {
@@ -2435,11 +2435,12 @@ priv fn extract_read_target(code: str, lang: SourceLang) -> Option<str> {
             .None
         },
         .JsTs | .Vue => {
-            if find_substr(code, "readFileSync(") is .Some(pos) {
+            let stripped = web_strip_strings(code)
+            if find_substr(stripped, "readFileSync(") is .Some(pos) {
                 let arg = extract_first_arg_expr(code, pos + 12u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
-            if find_substr(code, "readFile(") is .Some(pos) {
+            if find_substr(stripped, "readFile(") is .Some(pos) {
                 let arg = extract_first_arg_expr(code, pos + 8u64)
                 if arg.len() >= 2u64 { return .Some(arg) }
             }
@@ -7045,6 +7046,174 @@ priv fn vue_consume_script_block(
         i = i + 1u64
     }
     n
+}
+
+priv struct JsTplFrame {
+    saved_brace: u64,
+    has_nl: bool,
+    cur_start: u64,
+    spans: Vec<(u64, u64)>,
+}
+
+priv fn js_mask_pop_tpl_frame(mut frames: Vec<JsTplFrame>, mut buf: Vec<u8>, close_pos: u64, close_span: bool) {
+    if frames.is_empty() { return }
+    let frame = try {
+        frames.pop()?
+    } catch {
+        std.NotFound => return,
+    }
+    if close_span && close_pos > frame.cur_start {
+        frame.spans.push((frame.cur_start, close_pos))
+    }
+    if frame.has_nl {
+        for (s, e) in frame.spans {
+            for p in s..e {
+                if buf[p] != 10u8 && buf[p] != 13u8 {
+                    buf[p] = 32u8
+                }
+            }
+        }
+    }
+}
+
+/// Whole-file JS/TS multiline backtick template-literal masker operating on comment/regex-cleaned text.
+/// - Preserves exact byte length, line numbers, single-line template literals (e.g. `` `${dir}/state.json` ``
+///   so state/temp path heuristics remain accurate), and executable `${ ... }` interpolation expressions.
+/// - Masks literal text bytes (except `\n`) inside any template literal that spans multiple lines,
+///   correctly handling `\` escapes (`\``, `\${`, `\\`) and nested template literals inside `${ ... }`.
+priv fn js_mask_multiline_templates(cleaned: str) -> str {
+    if !cleaned.contains("`") {
+        return cleaned.clone()
+    }
+    let n = cleaned.len()
+    let src: [u8] = cleaned
+    let buf = Vec.with_capacity<u8>(n)
+    for k in 0..n { buf.push(src[k]) }
+
+    let js_state: u8 = 0u8 // 0=code, 1='...', 2="...", 3=`...`
+    let esc = false
+    let brace_depth: u64 = 0u64
+    let frames = Vec.new<JsTplFrame>()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = src[i]
+        if js_state == 1u8 || js_state == 2u8 {
+            if b == 10u8 {
+                if !esc { js_state = 0u8 }
+                esc = false
+            } else if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if (js_state == 1u8 && b == 39u8) || (js_state == 2u8 && b == 34u8) {
+                js_state = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if js_state == 3u8 {
+            if !esc && b == 36u8 && i + 1u64 < n && src[i + 1u64] == 123u8 {
+                let top_idx = frames.len() - 1u64
+                if i > frames[top_idx].cur_start {
+                    frames[top_idx].spans.push((frames[top_idx].cur_start, i))
+                }
+                frames[top_idx].saved_brace = brace_depth
+                brace_depth = 0u64
+                js_state = 0u8
+                i += 2u64
+                continue
+            }
+            if b == 10u8 {
+                esc = false
+                if !frames.is_empty() {
+                    frames[frames.len() - 1u64].has_nl = true
+                }
+                i += 1u64
+                continue
+            }
+            if esc {
+                esc = false
+                i += 1u64
+                continue
+            }
+            if b == 92u8 {
+                esc = true
+                i += 1u64
+                continue
+            }
+            if b == 96u8 {
+                js_mask_pop_tpl_frame(mut frames, mut buf, i, true)
+                js_state = 0u8
+                i += 1u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+
+        if b == 10u8 {
+            for fi in 0..frames.len() {
+                frames[fi].has_nl = true
+            }
+            i += 1u64
+            continue
+        }
+        if b == 39u8 {
+            js_state = 1u8
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            js_state = 2u8
+            i += 1u64
+            continue
+        }
+        if b == 96u8 {
+            frames.push(JsTplFrame {
+                saved_brace: 0u64,
+                has_nl: false,
+                cur_start: i + 1u64,
+                spans: Vec.new<(u64, u64)>(),
+            })
+            js_state = 3u8
+            i += 1u64
+            continue
+        }
+        if b == 123u8 {
+            brace_depth += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 125u8 {
+            if brace_depth > 0u64 {
+                brace_depth -= 1u64
+            } else if !frames.is_empty() {
+                let top_idx = frames.len() - 1u64
+                brace_depth = frames[top_idx].saved_brace
+                frames[top_idx].cur_start = i + 1u64
+                js_state = 3u8
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+
+    // Also mask any unclosed multiline template literal at EOF.
+    while !frames.is_empty() {
+        let close_span = js_state == 3u8
+        js_state = 0u8
+        js_mask_pop_tpl_frame(mut frames, mut buf, n, close_span)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    for k in 0..n { out.push_byte(buf[k]) }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => cleaned.clone(),
+    }
 }
 
 /// Whole-file JS/TS comment stripper and regex-literal masker using full JS regex-prefix
