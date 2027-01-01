@@ -1,0 +1,254 @@
+namespace bsynth
+
+// Tests of the small-scope explorer. `oracle_*` is a second, deliberately plain implementation
+// (one `std.Set` and whole levels) that must agree with the engine on counts and shortest depth.
+
+/// Three counters from 0 to `top`: (top + 1)^3 states with a known answer for every number.
+@derive(Copy)
+struct ExGrid { top: u64, bad_sum: u64, goal_is_end: bool = true }
+
+impl SmallScopeModel for ExGrid {
+    fn start(m: ExGrid) -> u64 { 0 }
+    fn steps(m: ExGrid, s: u64, mut out: Vec<ExStep>) {
+        for i in 0..3u64 {
+            let v = ex_get(s, i * 8, 8)
+            if v < m.top { out.push(ExStep { next: ex_put(s, i * 8, 8, v + 1), label: i }) }
+        }
+    }
+    fn check(m: ExGrid, s: u64) -> Option<str> {
+        if ex_get(s, 0, 8) + ex_get(s, 8, 8) + ex_get(s, 16, 8) == m.bad_sum { .Some("sum is ${m.bad_sum}") } else { .None }
+    }
+    fn finished(m: ExGrid, s: u64) -> bool { m.goal_is_end }
+    fn describe(m: ExGrid, label: u64) -> (str, str) { ("counter $label", "add one") }
+    fn render(m: ExGrid, s: u64) -> str { "${ex_get(s, 0, 8)},${ex_get(s, 8, 8)},${ex_get(s, 16, 8)}" }
+}
+
+@derive(Copy)
+struct OracleAnswer { states: u64, transitions: u64, depth: u64, failed: bool }
+
+fn oracle_flood<M: SmallScopeModel>(m: M) -> OracleAnswer {
+    let seen = Set.new<u64>()
+    let level: Vec<u64> = [m.start()]
+    let _ = seen.insert(m.start())
+    let transitions: u64 = 0
+    let depth: u64 = 0
+    while true {
+        let next = Vec.new<u64>()
+        let failed = false
+        for s in level {
+            let steps = Vec.new<ExStep>()
+            m.steps(s, mut steps)
+            if m.check(s).is_some() || steps.is_empty() && !m.finished(s) { failed = true }
+            for st in steps {
+                transitions += 1
+                if seen.insert(st.next) { next.push(st.next) }
+            }
+        }
+        if failed || next.is_empty() { return OracleAnswer { states: seen.len(), transitions, depth, failed } }
+        level = next
+        depth += 1
+    }
+    OracleAnswer { states: 0, transitions: 0, depth: 0, failed: false }
+}
+
+fn oracle_for(spec: ExSpec, bug: u64) -> OracleAnswer {
+    match spec {
+        .BproxyFifo => oracle_flood(BproxyFifo { bug }),
+        .BeditAtomic => oracle_flood(BeditAtomic { bug }),
+        .BguardLock => oracle_flood(BguardLock { bug }),
+        .BtestPool => oracle_flood(BtestPool { bug }),
+        .BpythonWorker => oracle_flood(BpythonWorker { bug }),
+    }
+}
+
+/// Follows the printed trace through the model. True when every step is a real transition, only the
+/// last state fails, and the failure is the reported one.
+fn trace_replays<M: SmallScopeModel>(m: M, r: ExModelReport) -> bool {
+    let at = m.start()
+    for t in r.trace {
+        if m.check(at).is_some() { return false }
+        let steps = Vec.new<ExStep>()
+        m.steps(at, mut steps)
+        let hits = Vec.new<u64>()
+        for st in steps {
+            let (actor, action) = m.describe(st.label)
+            if actor == t.actor && action == t.action && m.render(st.next) == t.state { hits.push(st.next) }
+        }
+        if hits.len() != 1 { return false }
+        at = hits[0]
+    }
+    if r.deadlock {
+        let steps = Vec.new<ExStep>()
+        m.steps(at, mut steps)
+        return steps.is_empty() && !m.finished(at)
+    }
+    m.check(at) == r.violation
+}
+
+fn replays(spec: ExSpec, bug: u64, r: ExModelReport) -> bool {
+    match spec {
+        .BproxyFifo => trace_replays(BproxyFifo { bug }, r),
+        .BeditAtomic => trace_replays(BeditAtomic { bug }, r),
+        .BguardLock => trace_replays(BguardLock { bug }, r),
+        .BtestPool => trace_replays(BtestPool { bug }, r),
+        .BpythonWorker => trace_replays(BpythonWorker { bug }, r),
+    }
+}
+
+test "exhaustive_bit_fields_round_trip_and_leave_neighbours_alone" {
+    let s = ex_put(ex_put(0xffffffffffffffff, 7, 3, 2), 61, 3, 5)
+    assert ex_get(s, 7, 3) == 2
+    assert ex_get(s, 61, 3) == 5
+    assert ex_get(s, 0, 7) == 127 && ex_get(s, 10, 8) == 255 && ex_get(s, 60, 1) == 1
+}
+
+test "exhaustive_visits_every_state_once_at_50k_scale" {
+    provide { std.sys.Host } {
+        // 39^3 = 59,319 states; 3 * 38 * 39 * 39 = 173,394 transitions; the far corner is 114 steps away.
+        let grid = ExGrid { top: 38, bad_sum: 999 }
+        let best_ms = 1000000.0
+        for _ in 0..3u64 {
+            let timer = std.time.Timer.start()
+            let r = explore_all(grid, "grid", EX_DEFAULT_MAX_STATES)
+            let ms = timer.elapsed_ns().to_f64() / 1000000.0
+            if ms < best_ms { best_ms = ms }
+            assert r.ok && r.complete && !r.deadlock && r.violation.is_none() && r.trace.is_empty()
+            assert r.states_explored == 59319
+            assert r.transitions == 173394
+            assert r.max_depth == 114
+        }
+        assert best_ms < 50.0
+    }
+}
+
+test "exhaustive_hash_is_injective_and_dedup_survives_growth" {
+    let hashes = Set.new<u64>()
+    for i in 0..20000u64 { assert hashes.insert(ex_mix(i * 4096)) }
+    let seen = ExSeen.new()
+    for i in 0..20000u64 { assert ExSeen.add(mut seen, i * 4096, EX_NO_PARENT, 0) }
+    for i in 0..20000u64 {
+        assert !ExSeen.add(mut seen, i * 4096, EX_NO_PARENT, 0)
+        assert ExSeen.find(seen, i * 4096)
+        assert !ExSeen.find(seen, i * 4096 + 1)
+    }
+    assert seen.states.len() == 20000
+    assert seen.slots.len() >= 40000
+}
+
+test "exhaustive_reports_the_shortest_trace_and_deadlocks" {
+    let bad = ExGrid { top: 9, bad_sum: 4 }
+    let r = explore_all(bad, "grid", EX_DEFAULT_MAX_STATES)
+    assert !r.ok && !r.deadlock && r.violation == .Some("sum is 4")
+    assert r.trace.len() == 4 && r.max_depth == 4
+    assert r.trace[0].step == 1 && r.trace[3].state == "4,0,0"
+    assert trace_replays(bad, r)
+    // The start state itself can be the failure: an empty trace.
+    let at_start = explore_all(ExGrid { top: 9, bad_sum: 0 }, "grid", EX_DEFAULT_MAX_STATES)
+    assert !at_start.ok && at_start.trace.is_empty() && at_start.states_explored == 1
+    // The only state without transitions is the far corner.
+    let stuck = ExGrid { top: 2, bad_sum: 999, goal_is_end: false }
+    let d = explore_all(stuck, "grid", EX_DEFAULT_MAX_STATES)
+    assert d.deadlock && d.trace.len() == 6 && d.trace[5].state == "2,2,2"
+    assert trace_replays(stuck, d)
+}
+
+test "exhaustive_never_calls_a_truncated_search_a_proof" {
+    let grid = ExGrid { top: 4, bad_sum: 999 }
+    let exact = explore_all(grid, "grid", 125)
+    assert exact.ok && exact.complete && exact.states_explored == 125
+    let cut = explore_all(grid, "grid", 124)
+    assert !cut.ok && !cut.complete && cut.violation.is_none() && cut.states_explored == 124
+    let one = explore_all(grid, "grid", 1)
+    assert !one.ok && one.states_explored == 1
+}
+
+test "exhaustive_healthy_models_hold_and_match_the_oracle" {
+    provide { std.sys.Host } {
+        for spec in ExSpec.all() {
+            let best_ms = 1000000.0
+            for _ in 0..3u64 {
+                let r = run_ex_spec(spec, 0, EX_DEFAULT_MAX_STATES)
+                if r.violation is .Some(why) { dbg(why.clone()) }
+                assert r.ok && r.complete && r.trace.is_empty()
+                if r.elapsed_ms < best_ms { best_ms = r.elapsed_ms }
+            }
+            assert best_ms < 50.0
+            let r = run_ex_spec(spec, 0, EX_DEFAULT_MAX_STATES)
+            let truth = oracle_for(spec, 0)
+            assert !truth.failed
+            assert r.states_explored == truth.states
+            assert r.transitions == truth.transitions
+            assert r.max_depth == truth.depth
+            assert r.states_explored > 700
+        }
+    }
+}
+
+test "exhaustive_catches_every_planted_bug_with_the_shortest_trace" {
+    provide { std.sys.Host } {
+        for spec in ExSpec.all() {
+            let planted = spec.mutants()
+            assert planted.len() >= 3
+            for b in 0..planted.len() {
+                let want = planted[b]
+                let r = run_ex_spec(spec, b + 1, EX_DEFAULT_MAX_STATES)
+                let truth = oracle_for(spec, b + 1)
+                std.r#test.assert_eq("${spec.name()}/${want.name} engine steps", r.trace.len(), want.steps)
+                std.r#test.assert_eq("${spec.name()}/${want.name} oracle depth", truth.depth, want.steps)
+                assert truth.failed && !r.ok
+                assert r.deadlock == want.deadlock
+                assert (r.violation ?? "").contains(want.says)
+                assert r.mutant == want.name
+                assert replays(spec, b + 1, r)
+            }
+        }
+    }
+}
+
+test "exhaustive_report_is_deterministic_and_round_trips" {
+    provide { std.sys.Clock.Fixed } {
+        let first = format_exhaustive_json(run_exhaustive(ExSpec.all(), EX_DEFAULT_MAX_STATES, true))
+        assert first == format_exhaustive_json(run_exhaustive(ExSpec.all(), EX_DEFAULT_MAX_STATES, true))
+        let r = std.json.decode<ExhaustiveReport>(first)?
+        assert r.schema_version == "bsynth.exhaustive.v1"
+        assert r.ok && r.models_checked == 5 && r.violations == 0
+        assert r.mutants_checked == 17 && r.mutants_caught == 17
+        assert r.models[0].violation.is_none() && r.mutants[0].result.violation.is_some()
+        let text = format_exhaustive_text(r)
+        assert text.starts_with("bsynth exhaustive | PASS | models=5 | violations=0")
+        assert text.contains("Planted bugs caught: 17/17")
+    }
+}
+
+test "exhaustive_report_fails_on_a_violation" {
+    provide { std.sys.Clock.Fixed } {
+        let r = run_exhaustive([.BtestPool], EX_DEFAULT_MAX_STATES, false)
+        assert r.ok && r.mutants.is_empty()
+        r.models[0] = run_ex_spec(.BtestPool, 1, EX_DEFAULT_MAX_STATES)
+        r.ok = false
+        let text = format_exhaustive_text(r)
+        assert text.contains("[FAIL] btest_pool") && text.contains("4. worker 2: reserve memory on the earlier check")
+    }
+}
+
+test "exhaustive_cli_contract" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        assert run_cli(["exhaustive"]) == 0
+        assert run_cli(["--exhaustive"]) == 0
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert run_cli(["exhaustive", "--model", "all", "--json"]) == 0
+        let r = std.json.decode<ExhaustiveReport>(std.sys.Stdio.CaptureControl.stdout_text()?)?
+        assert r.ok && r.models_checked == 5 && r.violations == 0 && r.mutants_checked == 0
+        assert run_cli(["--exhaustive", "--model=bpython_worker", "--check-bugs", "--json"]) == 0
+        for spec in ExSpec.all() { assert run_cli(["exhaustive", "-m", spec.name(), "--json"]) == 0 }
+        // Stopped early: not a proof, so not a pass.
+        assert run_cli(["exhaustive", "--model", "btest_pool", "--max-states", "100"]) == 1
+        assert run_cli(["exhaustive", "--max-states", "0"]) == 2
+        assert run_cli(["exhaustive", "--max-states", "2000001"]) == 2
+        assert run_cli(["exhaustive", "--model", "nope"]) == 2
+        assert run_cli(["exhaustive", "--json", "--json"]) == 2
+        assert run_cli(["exhaustive", "--seed", "1"]) == 2
+        assert run_cli(["--exhaustive", "--exhaustive"]) == 2
+        assert run_cli(["--exhaustive", "--help"]) == 0
+    }
+}

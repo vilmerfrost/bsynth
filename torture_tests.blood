@@ -13,6 +13,15 @@ test "torture_1_chaos_determinism_100x_in_unit_test" {
     }
 }
 
+test "torture_35_exhaustive_small_scope_in_unit_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite(TortureConfig { only: "torture_35_exhaustive_small_scope", fixed_chaos_runs: 1000u64 })
+        if rep.status != "PASS" { dbg(rep.suites[0].detail.clone()) }
+        assert rep.status == "PASS"
+        assert rep.passed == 1u64
+    }
+}
+
 test "torture_2_polyglot_hazard_matrix_in_unit_test" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let rep = run_torture_suite(TortureConfig {

@@ -3222,6 +3222,154 @@ priv fn t34_14_cold_stress9_five_fixes() -> Result<str, str>
     }
 }
 
+/// Cold Stress #10: a Go `defer` below an early `return`, shared `RLock()` order, and multiline asserts.
+/// Every function named `ok...` must stay silent for its rule; every `bad...` must be reported.
+priv fn t34_15_cold_stress10_go_locks_and_multiline_asserts() -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bsynth-t34-stress10-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let go_returns = """
+package p
+import "sync"
+var mu sync.RWMutex
+func badEarly(x int) int {
+	mu.Lock()
+	if x == 0 {
+		return 0
+	}
+	mu.Unlock()
+	return 1
+}
+func badLateDefer(x int) int {
+	mu.Lock()
+	if x == 0 {
+		return 0
+	}
+	defer mu.Unlock()
+	return 1
+}
+func badLateDeferInline(x int) int {
+	mu.RLock()
+	if x == 0 { return 0 }
+	defer mu.RUnlock()
+	return 1
+}
+func okUnlockThenReturn(x int) int {
+	mu.Lock()
+	if x == 0 {
+		mu.Unlock()
+		return 0
+	}
+	defer mu.Unlock()
+	return 1
+}
+func okLiteralReturn(x int) int {
+	mu.Lock()
+	pick := func() int {
+		return 2
+	}
+	defer mu.Unlock()
+	return pick()
+}
+func okReadStraight(x int) int {
+	mu.RLock()
+	y := state[x]
+	mu.RUnlock()
+	return y
+}
+func okDeferFirst(x int) int {
+	mu.Lock()
+	defer mu.Unlock()
+	if x == 0 { return 0 }
+	return returned
+}
+"""
+        let go_order = t34_go_lock_pair(["RLock", "RLock", "RLock", "RLock"])
+        let go_mixed = t34_go_lock_pair(["RLock", "Lock", "RLock", "Lock"])
+        let go_half_mixed = t34_go_lock_pair(["RLock", "RLock", "Lock", "RLock"])
+        let go_exclusive = t34_go_lock_pair(["Lock", "Lock", "Lock", "Lock"])
+        let stale_py = "def NAME(key, data, current, ready, force):\n    token = acquire_lease(key, ttl=30)\n"
+        let py = ""
+        let ready_lines = "        and ready\n"
+        for _ in 0..12u64 { ready_lines.push("        and ready\n") }
+        for (name, body) in [
+            ("ok_single", "    assert (token == current)\n"),
+            ("ok_multi", "    assert (\n        token == current\n        and ready\n    )\n"),
+            ("ok_multi_no_space", "    assert(\n        token == current\n    ), (\n        \"expired\"\n    )\n"),
+            ("ok_multi_long", "    assert (\n        token == current\n${ready_lines}    )\n"),
+            ("bad_multi_or", "    assert (\n        token == current\n        or force\n    )\n"),
+            ("bad_multi_long_or", "    assert (\n        token == current\n${ready_lines}        or force\n    )\n"),
+            ("bad_multi_tuple", "    assert (\n        token == current,\n        \"expired\"\n    )\n"),
+        ] {
+            py.push(stale_py.replace("NAME", name))
+            py.push(body)
+            py.push("    store.write(key, data)\n\n")
+        }
+        let rs = ""
+        let go = "package p\n"
+        for (name, cond) in [
+            ("ok_single", "token == current, \"expired\""),
+            ("ok_multi", "\n        token == current,\n        \"expired\"\n    "),
+            ("bad_multi_or", "\n        token == current ||\n            force,\n        \"expired\"\n    "),
+        ] {
+            rs.push("fn $name(lease_path: &Path, token: u64, current: u64, force: bool, now: u64, mtime: u64) {\n    if now - mtime > LEASE_TTL {\n        log();\n    }\n    assert!($cond);\n    fs::write(lease_path, token.to_string());\n}\n")
+            go.push("func $name(leasePath string, token int, current int, force bool, mtime time.Time) {\n\tif time.Since(mtime) > leaseTTL {\n\t\tlog()\n\t}\n\tassert($cond)\n\tos.WriteFile(leasePath, data, 0o600)\n}\n")
+        }
+        let vacuous = "def test_bad_single():\n    assert x == x\n\n\ndef test_bad_multi():\n    assert (\n        x == x\n    ), \"never fails\"\n\n\ndef test_bad_multi_true():\n    assert(\n        True\n    )\n\n\ndef test_ok_multi():\n    assert (\n        x == y\n    )\n\n\ndef test_ok_literals():\n    assert {1: 2, 3: 4} == {1: 2, 3: 4}\n"
+        bsafe.fixture.write_fixture_tree(dir.path(), [
+            ("returns.go", go_returns),
+            ("order_shared.go", go_order),
+            ("order_mixed.go", go_mixed),
+            ("order_half_mixed.go", go_half_mixed),
+            ("order_exclusive.go", go_exclusive),
+            ("fence.py", py),
+            ("fence.rs", rs),
+            ("fence.go", go),
+            ("tests/test_vacuous.py", vacuous),
+        ])?
+        let rep = scan_repo(ScanConfig { repo_path: dir.path(), prove: false, max_findings: 0u64, include_tests: true })?
+        let rules: Vec<str> = ["RESOURCE_LEAK_UNRELEASED", "LOCK_ORDER_INVERSION", "LEASE_WITHOUT_FENCING", "VACUOUS_ASSERTION"]
+        let got = Vec.new<str>()
+        for f in rep.findings {
+            if rules.contains(f.hazard) {
+                got.push("${f.file}:${f.function}")
+            }
+            if f.function == "badLateDeferInline" && !f.suggested_fix.starts_with("defer mu.RUnlock()") {
+                return .Err("T34-15 wrong fix for a read lock: ${f.suggested_fix}")
+            }
+            if f.hazard == "RESOURCE_LEAK_UNRELEASED" && !f.detail.contains("still held at the early `return` on line ") {
+                return .Err("T34-15 ${f.function} does not name the leaking return: ${f.detail}")
+            }
+        }
+        got.sort()
+        let want: Vec<str> = [
+            "fence.go:bad_multi_or",
+            "fence.py:bad_multi_long_or", "fence.py:bad_multi_or", "fence.py:bad_multi_tuple",
+            "fence.rs:bad_multi_or",
+            "order_exclusive.go:BA", "order_half_mixed.go:BA", "order_mixed.go:BA",
+            "returns.go:badEarly", "returns.go:badLateDefer", "returns.go:badLateDeferInline",
+            "tests/test_vacuous.py:test_bad_multi", "tests/test_vacuous.py:test_bad_multi_true", "tests/test_vacuous.py:test_bad_single",
+        ]
+        if got != want { return .Err("T34-15 expected ${std.text.join(want, " ")}\n got ${std.text.join(got, " ")}") }
+        .Ok("Go early returns before a late defer, shared RLock order and multiline asserts verified with 0 FPs")
+    } catch {
+        std.sys.IoError { path, kind } => .Err("${path}: ${kind.message()}"),
+    }
+}
+
+priv fn t34_go_hold(lock: str, how: str) -> str {
+    let release = if how == "RLock" { "RUnlock" } else { "Unlock" }
+    "\ts.$lock.$how()\n\tdefer s.$lock.$release()\n"
+}
+
+/// Two Go functions that take locks `a` and `b` in opposite order. `how` names the methods in source
+/// order: a and b in `AB`, then b and a in `BA`.
+priv fn t34_go_lock_pair(how: Vec<str>) -> str {
+    "package p\nfunc (s *S) AB() {\n${t34_go_hold("a", how[0])}${t34_go_hold("b", how[1])}}\nfunc (s *S) BA() {\n${t34_go_hold("b", how[2])}${t34_go_hold("a", how[3])}}\n"
+}
+
 priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
 {
@@ -3239,7 +3387,16 @@ priv fn torture_34_stress2_recall_proofs_and_cli_hygiene() -> Result<str, str>
     if t34_12_cold_stress7_five_fixes() is .Err(e) { return .Err(e) }
     if t34_13_cold_stress8_four_fixes() is .Err(e) { return .Err(e) }
     if t34_14_cold_stress9_five_fixes() is .Err(e) { return .Err(e) }
-    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6, #7, #8, #9 & QA Audit regressions verified with 0 FPs")
+    if t34_15_cold_stress10_go_locks_and_multiline_asserts() is .Err(e) { return .Err(e) }
+    .Ok("All Cold Astra Stress Test #2, #3, #4, #5, #6, #7, #8, #9, #10 & QA Audit regressions verified with 0 FPs")
+}
+
+test "torture_34_15_cold_stress10_go_locks_and_multiline_asserts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = t34_15_cold_stress10_go_locks_and_multiline_asserts()
+        if r is .Err(msg) { dbg(msg.clone()) }
+        assert r is .Ok(_)
+    }
 }
 
 test "torture_34_14_cold_stress9_five_fixes" {

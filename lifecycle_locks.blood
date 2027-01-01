@@ -126,15 +126,12 @@ priv fn lc_extract_lock_acquires(stripped: str, lang: SourceLang) -> Vec<(str, s
             continue
         }
         if lang == .Go {
-            let pos: u64 = 0u64
-            while pos + 7u64 <= seg.len() {
-                let .Some(rel) = find_substr(seg[pos..seg.len()], ".Lock()") else { break }
-                let at = pos + rel
-                let recv = extract_receiver_before(seg, at)
-                if !recv.is_empty() {
-                    out.push((recv, ""))
-                }
-                pos = at + 7u64
+            // The second field marks a read lock.
+            for i in 0..seg.len() {
+                let shared = bytes_match_at(seg, i, ".RLock()")
+                if !shared && !bytes_match_at(seg, i, ".Lock()") { continue }
+                let recv = extract_receiver_before(seg, i)
+                if !recv.is_empty() { out.push((recv, if shared { "RLock" } else { "" })) }
             }
         }
     }
@@ -2863,6 +2860,55 @@ priv fn lc_collect_go_protected_releases(blk: FnBlock) -> Vec<(str, u64, u64)> {
     rel_locks
 }
 
+/// The line of the first `return` that leaves the function while `lock_name`, acquired in segment
+/// `acquire_seg` of line `acquire_idx`, is still held. Stops at the `defer` that releases the lock: a
+/// `defer` registered after an early `return` does not protect that `return`. A branch that unlocks
+/// first is fine, and a `return` inside a function literal leaves only the literal.
+priv fn lc_go_leaking_return_line(blk: FnBlock, acquire_idx: u64, acquire_seg: u64, lock_name: str) -> Option<u64> {
+    // One entry per open brace since the acquire: (lock released on this path, inside a function literal).
+    let scopes: Vec<(bool, bool)> = [(false, false)]
+    let literal_opens = false
+    for li in acquire_idx..blk.lines.len() {
+        let ln = blk.lines[li]
+        let segs = lc_split_top_level_semis(strip_string_literals(ln.code))
+        for si in 0..segs.len() {
+            if li == acquire_idx && si <= acquire_seg { continue }
+            let seg = segs[si]
+            if seg.trim().starts_with("defer ") {
+                let deferred = Vec.new<str>()
+                lc_collect_method_releases_on_line(seg, [".Unlock(", ".RUnlock("], mut deferred)
+                if deferred.contains(lock_name) { return .None }
+            }
+            let i: u64 = 0u64
+            while i < seg.len() {
+                let b = seg.byte(i)
+                let at_word = i == 0u64 || !is_ident_byte(seg.byte(i - 1u64))
+                if b == 123u8 {
+                    let (released, in_literal) = scopes[scopes.len() - 1u64]
+                    scopes.push((released, in_literal || literal_opens))
+                    literal_opens = false
+                } else if b == 125u8 {
+                    // The brace that closes the block of the acquire ends this path.
+                    if scopes.len() == 1u64 { return .None }
+                    scopes.truncate(scopes.len() - 1u64)
+                } else if at_word && bytes_match_at(seg, i, "func(") {
+                    literal_opens = true
+                } else if bytes_match_at(seg, i, ".Unlock(") || bytes_match_at(seg, i, ".RUnlock(") {
+                    let top = scopes.len() - 1u64
+                    if extract_receiver_before(seg, i) == lock_name { scopes[top] = (true, scopes[top].1) }
+                } else if at_word && bytes_match_at(seg, i, "return")
+                    && (i + 6u64 >= seg.len() || !is_ident_byte(seg.byte(i + 6u64)))
+                {
+                    let (released, in_literal) = scopes[scopes.len() - 1u64]
+                    if !released && !in_literal { return .Some(ln.line_no) }
+                }
+                i += 1u64
+            }
+        }
+    }
+    .None
+}
+
 priv fn lc_go_lock_is_protected(
     lock_name: str,
     acquire_line: u64,
@@ -2946,17 +2992,21 @@ priv fn analyze_resource_leak_unreleased(
                     }
                 }
 
-                for (lock_name, _) in acquires {
+                for (lock_name, mode) in acquires {
                     if reported_locks.contains(lock_name) { continue }
 
                     // Each acquired lock must have its own matching protected release (`defer mu.Unlock()`,
                     // including inline `mu.Lock(); defer mu.Unlock()`, or an immediate inline `mu.Lock(); mu.Unlock()`).
-                    if lc_go_lock_is_protected(lock_name, ln.line_no, si, rel_locks) {
+                    // A `defer` below an early `return` comes too late for that `return`.
+                    let leaking_return = lc_go_leaking_return_line(blk, li, si, lock_name)
+                    if leaking_return.is_none() && lc_go_lock_is_protected(lock_name, ln.line_no, si, rel_locks) {
                         continue
                     }
                     if lc_go_inline_unlock_is_safe(lock_name, segs, si) {
                         continue
                     }
+                    // A read lock without `defer` is only reported when a `return` is known to leak it.
+                    if mode == "RLock" && leaking_return.is_none() { continue }
 
                     let has_unprotected_release = same_line_after_has_release
                     let has_early_exit_or_call = same_line_after_has_risk || (has_later_seg && !same_line_after_has_release)
@@ -2971,7 +3021,10 @@ priv fn analyze_resource_leak_unreleased(
                         }
                     }
                     if has_unprotected_release || has_early_exit_or_call {
-                        let why = "Acquires lock `${lock_name}.Lock()` in `${blk.name}` without `defer ${lock_name}.Unlock()` — any early return or panic permanently deadlocks future callers"
+                        let why = match leaking_return {
+                            .Some(at) => "Lock `${lock_name}` acquired in `${blk.name}` is still held at the early `return` on line ${at}, before any `defer` releases it — every later caller deadlocks",
+                            .None => "Acquires lock `${lock_name}.Lock()` in `${blk.name}` without `defer ${lock_name}.Unlock()` — any early return or panic permanently deadlocks future callers",
+                        }
                         reported_locks.push(lock_name.clone())
                         out.push(RawFinding {
                             kind: .ResourceLeakUnreleased,
@@ -3005,6 +3058,8 @@ priv struct LockOrderEdge {
     first_line: u64,
     second_line: u64,
     second_raw: str,
+    /// Both locks were taken with Go `RLock()`.
+    all_shared: bool = false,
 }
 
 priv fn lc_strip_outer_grouping(raw: str) -> str {
@@ -3112,6 +3167,8 @@ priv struct PyBlockLockEnv {
 priv struct LockRef {
     key: str,
     display: str,
+    /// Go `RLock()`: readers do not exclude each other.
+    shared: bool = false,
 }
 
 priv fn lc_set_binding(mut bindings: Vec<(str, LockRef)>, name: str, target: LockRef) {
@@ -4044,7 +4101,10 @@ priv fn lc_scan_lock_methods_in_order(s: str, methods: Vec<str>, lang: SourceLan
         }
         if matched_len > 0u64 {
             let lref = lc_normalize_lock_ref(extract_receiver_before(s, i), lang, env)
-            if !lref.key.is_empty() { out.push(lref) }
+            if !lref.key.is_empty() {
+                lref.shared = bytes_match_at(s, i, ".RLock()")
+                out.push(lref)
+            }
             i += matched_len
         } else {
             i += 1u64
@@ -4185,8 +4245,8 @@ priv fn analyze_lock_order_inversion(
             }
         }
 
-        // Stack of currently held locks: `(lock_key, lock_display, line_no, indent_or_depth)`
-        let held = Vec.new<(str, str, u64, u64)>()
+        // Stack of currently held locks: `(lock_key, lock_display, line_no, indent_or_depth, shared)`
+        let held = Vec.new<(str, str, u64, u64, bool)>()
         let rust_guards = Vec.new<(str, str)>()
         let brace_depth: u64 = 0u64
         let defer_block_depth: Option<u64> = .None
@@ -4245,7 +4305,7 @@ priv fn analyze_lock_order_inversion(
                 }
                 let found_locks = lc_extract_locks_on_line(effective, lang, mut env)
                 for lref in found_locks {
-                    for (outer_key, outer_disp, outer_line, _) in held {
+                    for (outer_key, outer_disp, outer_line, _, _) in held {
                         if outer_key != lref.key {
                             edges.push(LockOrderEdge {
                                 first_key: outer_key.clone(),
@@ -4259,7 +4319,7 @@ priv fn analyze_lock_order_inversion(
                             })
                         }
                     }
-                    held.push((lref.key.clone(), lref.display.clone(), ln.line_no, ln.indent))
+                    held.push((lref.key.clone(), lref.display.clone(), ln.line_no, ln.indent, false))
                 }
             } else {
                 // Process each semicolon-separated segment in order so multi-acquire, unlock, and local rebinding work accurately
@@ -4274,7 +4334,7 @@ priv fn analyze_lock_order_inversion(
                     if lang == .Rust {
                         for dv in lc_rust_extract_dropped_vars(seg_trim) {
                             if lc_lookup_str_pair(rust_guards, dv) is .Some(lkey) {
-                                let kept = Vec.new<(str, str, u64, u64)>()
+                                let kept = Vec.new<(str, str, u64, u64, bool)>()
                                 for h in held {
                                     if h.0 != lkey { kept.push(h.clone()) }
                                 }
@@ -4298,7 +4358,7 @@ priv fn analyze_lock_order_inversion(
                     if !in_defer_block && !is_defer_seg {
                         let unlocks = lc_extract_unlocks_on_line(seg_trim, lang, env)
                         if !unlocks.is_empty() {
-                            let kept = Vec.new<(str, str, u64, u64)>()
+                            let kept = Vec.new<(str, str, u64, u64, bool)>()
                             for h in held {
                                 if !unlocks.contains(h.0) { kept.push(h.clone()) }
                             }
@@ -4319,7 +4379,7 @@ priv fn analyze_lock_order_inversion(
                             ""
                         }
                         for lref in found_locks {
-                            for (outer_key, outer_disp, outer_line, _) in held {
+                            for (outer_key, outer_disp, outer_line, _, outer_shared) in held {
                                 if outer_key != lref.key {
                                     edges.push(LockOrderEdge {
                                         first_key: outer_key.clone(),
@@ -4330,11 +4390,12 @@ priv fn analyze_lock_order_inversion(
                                         first_line: outer_line,
                                         second_line: ln.line_no,
                                         second_raw: ln.raw.clone(),
+                                        all_shared: outer_shared && lref.shared,
                                     })
                                 }
                             }
                             let hold_depth = if lang == .Rust { brace_depth } else { 999999u64 }
-                            held.push((lref.key.clone(), lref.display.clone(), ln.line_no, hold_depth))
+                            held.push((lref.key.clone(), lref.display.clone(), ln.line_no, hold_depth, lref.shared))
                             if !guard_var.is_empty() {
                                 lc_set_str_pair(mut rust_guards, guard_var, lref.key)
                             }
@@ -4352,7 +4413,7 @@ priv fn analyze_lock_order_inversion(
             if d > 0i64 { brace_depth = brace_depth + d.to_u64() }
             else if d < 0i64 && brace_depth >= (-d).to_u64() { brace_depth = brace_depth - (-d).to_u64() }
             if lang == .Rust && d < 0i64 {
-                let kept = Vec.new<(str, str, u64, u64)>()
+                let kept = Vec.new<(str, str, u64, u64, bool)>()
                 for h in held {
                     if h.3 <= brace_depth { kept.push(h.clone()) }
                 }
@@ -4371,6 +4432,8 @@ priv fn analyze_lock_order_inversion(
         let e1 = edges[i]
         for j in (i + 1u64)..edges.len() {
             let e2 = edges[j]
+            // Two functions that only read-lock cannot block each other; one exclusive `Lock()` can.
+            if e1.all_shared && e2.all_shared { continue }
             if e1.first_key == e2.second_key && e1.second_key == e2.first_key {
                 let pair_key = if e1.first_key < e1.second_key {
                     "${e1.first_key}|${e1.second_key}"

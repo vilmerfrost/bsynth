@@ -1,0 +1,818 @@
+namespace bsynth
+
+// The five built-in small-scope models of `bsynth exhaustive` and their planted bugs.
+// Each model documents its bit layout. `bug` is 0 for the protocol as designed, or the 1-based
+// index into `ExSpec.mutants()` for a planted defect. A model is a claim about a protocol, not about
+// the binary that implements it: keep it in step with the tool it describes.
+
+@derive(Copy, Eq)
+pub enum ExSpec { BproxyFifo, BeditAtomic, BguardLock, BtestPool, BpythonWorker }
+
+/// A planted bug and the exact shortest failure it must produce.
+pub struct ExMutant {
+    pub name: str,
+    /// Text the violation must contain.
+    pub says: str,
+    pub deadlock: bool = false,
+    pub steps: u64,
+}
+
+pub fn ExSpec.all() -> Vec<ExSpec> {
+    [.BproxyFifo, .BeditAtomic, .BguardLock, .BtestPool, .BpythonWorker]
+}
+
+pub fn ExSpec.name(s: ExSpec) -> str {
+    match s {
+        .BproxyFifo => "bproxy_fifo",
+        .BeditAtomic => "bedit_atomic",
+        .BguardLock => "bguard_lock",
+        .BtestPool => "btest_pool",
+        .BpythonWorker => "bpython_worker",
+    }
+}
+
+pub fn ExSpec.parse(name: str) -> Option<ExSpec> {
+    for s in ExSpec.all() { if s.name() == name { return .Some(s) } }
+    .None
+}
+
+/// Concurrent actors, including the proxy, the external writer and the main thread.
+fn ExSpec.actors(s: ExSpec) -> u64 {
+    match s {
+        .BproxyFifo => 4,
+        .BeditAtomic | .BguardLock | .BtestPool | .BpythonWorker => 3,
+    }
+}
+
+pub fn ExSpec.mutants(s: ExSpec) -> Vec<ExMutant> {
+    match s {
+        .BproxyFifo => [
+            ExMutant { name: "cancel_leaks_slot", says: "connection slot", steps: 3 },
+            ExMutant { name: "lifo_dispatch", says: "FIFO order", steps: 3 },
+            ExMutant { name: "drop_when_full", says: "lost request", steps: 3 },
+        ],
+        .BeditAtomic => [
+            ExMutant { name: "blind_rollback", says: "external write", steps: 10 },
+            ExMutant { name: "unverified_unlink", says: "external write", steps: 8 },
+            ExMutant { name: "conflict_exits_2", says: "must exit 5", steps: 12 },
+        ],
+        .BguardLock => [
+            ExMutant { name: "inverted_lock_order", says: "deadlock", deadlock: true, steps: 2 },
+            ExMutant { name: "unlock_between_check_and_run", says: "TOCTOU bypass", steps: 11 },
+            ExMutant { name: "unlocked_reload", says: "half-loaded policy", steps: 4 },
+        ],
+        .BtestPool => [
+            ExMutant { name: "split_admission", says: "oversubscribed", steps: 4 },
+            ExMutant { name: "kill_leader_only", says: "leaked descendant", steps: 6 },
+            ExMutant { name: "release_before_reap", says: "live processes use", steps: 5 },
+        ],
+        .BpythonWorker => [
+            ExMutant { name: "reset_ignores_active_threads", says: "use after reset", steps: 7 },
+            ExMutant { name: "attach_skips_handshake", says: "use after reset", steps: 5 },
+            ExMutant { name: "leave_drops_active_count", says: "G_ACTIVE_THREADS", steps: 7 },
+            ExMutant { name: "detach_skips_ack", says: "deadlock", deadlock: true, steps: 8 },
+            ExMutant { name: "attach_ignores_lone_worker", says: "non-atomic refcount race", steps: 13 },
+        ],
+    }
+}
+
+fn ex_digits(items: Vec<u64>) -> str {
+    let out = ""
+    for v in items { out.push("$v") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// bproxy_fifo: 3 producers send 3 requests each through a queue of 2 and 2 connection
+// slots. Up to 3 requests are cancelled by their client.
+// producer p at 6p: pc 2 (idle, queued, in flight, answered) | done 2 | requests ahead at enqueue 2
+// queue slot k at 18+2k: producer + 1, 0 is empty | free slots 22..24 | cancels left 24..26 | overtaken 26
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BproxyFifo { pub bug: u64 }
+
+priv const BX_PRODUCERS: u64 = 3
+priv const BX_REQUESTS: u64 = 3
+priv const BX_QUEUE: u64 = 2
+priv const BX_CONNS: u64 = 2
+priv const BX_CANCELS: u64 = 3
+
+fn bx_queue_len(s: u64) -> u64 {
+    (if ex_get(s, 18, 2) != 0 { 1 } else { 0 }) + (if ex_get(s, 20, 2) != 0 { 1 } else { 0 })
+}
+
+/// Takes queue slot `k` out. Requests behind `p` move up one place.
+fn bx_dequeue(s0: u64, k: u64, p: u64) -> u64 {
+    let s = s0
+    if k == 0 { s = ex_put(s, 18, 2, ex_get(s, 20, 2)) }
+    s = ex_put(s, 20, 2, 0)
+    let ahead = ex_get(s, p * 6 + 4, 2)
+    for q in 0..BX_PRODUCERS {
+        let theirs = ex_get(s, q * 6 + 4, 2)
+        if q != p && ex_get(s, q * 6, 2) == 1 && theirs > ahead { s = ex_put(s, q * 6 + 4, 2, theirs - 1) }
+    }
+    ex_put(s, p * 6 + 4, 2, 0)
+}
+
+/// Ends the request of `p`, with or without giving the connection slot back.
+fn bx_finish(s0: u64, p: u64, free_slot: bool) -> u64 {
+    let s = ex_put(s0, p * 6, 2, 0)
+    s = ex_put(s, p * 6 + 2, 2, ex_get(s, p * 6 + 2, 2) + 1)
+    if free_slot { s = ex_put(s, 22, 2, ex_get(s, 22, 2) + 1) }
+    s
+}
+
+impl SmallScopeModel for BproxyFifo {
+    fn start(m: BproxyFifo) -> u64 { ex_put(ex_put(0, 22, 2, BX_CONNS), 24, 2, BX_CANCELS) }
+
+    fn steps(m: BproxyFifo, s: u64, mut out: Vec<ExStep>) {
+        let qlen = bx_queue_len(s)
+        let cancels = ex_get(s, 24, 2)
+        for p in 0..BX_PRODUCERS {
+            let at = p * 6
+            let pc = ex_get(s, at, 2)
+            if pc == 0 && ex_get(s, at + 2, 2) < BX_REQUESTS {
+                if qlen < BX_QUEUE {
+                    let t = ex_put(ex_put(s, at, 2, 1), at + 4, 2, qlen)
+                    out.push(ExStep { next: ex_put(t, 18 + 2 * qlen, 2, p + 1), label: p * 8 })
+                } else if m.bug == 3 {
+                    out.push(ExStep { next: ex_put(s, at, 2, 1), label: p * 8 })
+                }
+            }
+            if pc == 2 { out.push(ExStep { next: ex_put(s, at, 2, 3), label: p * 8 + 1 }) }
+            if pc == 3 { out.push(ExStep { next: bx_finish(s, p, true), label: p * 8 + 2 }) }
+            if cancels > 0 && pc == 1 {
+                let k = if ex_get(s, 18, 2) == p + 1 { 0u64 } else { 1u64 }
+                let t = ex_put(bx_dequeue(s, k, p), 24, 2, cancels - 1)
+                out.push(ExStep { next: bx_finish(t, p, false), label: p * 8 + 3 })
+            }
+            if cancels > 0 && pc == 2 {
+                out.push(ExStep { next: bx_finish(ex_put(s, 24, 2, cancels - 1), p, m.bug != 1), label: p * 8 + 4 })
+            }
+        }
+        let free = ex_get(s, 22, 2)
+        if qlen > 0 && free > 0 {
+            let k = if m.bug == 2 { qlen - 1 } else { 0 }
+            let p = ex_get(s, 18 + 2 * k, 2) - 1
+            let overtook = ex_get(s, p * 6 + 4, 2) > 0
+            let t = ex_put(ex_put(bx_dequeue(s, k, p), p * 6, 2, 2), 22, 2, free - 1)
+            if overtook { t = ex_put(t, 26, 1, 1) }
+            out.push(ExStep { next: t, label: 24 + p })
+        }
+    }
+
+    fn check(m: BproxyFifo, s: u64) -> Option<str> {
+        if ex_get(s, 26, 1) == 1 { return .Some("FIFO order broken: a request was dispatched before an older one") }
+        let held: u64 = 0
+        for p in 0..BX_PRODUCERS {
+            let pc = ex_get(s, p * 6, 2)
+            if pc >= 2 { held += 1 }
+            let places: u64 = 0
+            if ex_get(s, 18, 2) == p + 1 { places += 1 }
+            if ex_get(s, 20, 2) == p + 1 { places += 1 }
+            if places != (if pc == 1 { 1u64 } else { 0u64 }) {
+                return .Some("lost request: producer ${p + 1} waits for an answer but sits in $places queue places")
+            }
+        }
+        let free = ex_get(s, 22, 2)
+        if free + held != BX_CONNS {
+            return .Some("connection slot not conserved: $free free + $held held != $BX_CONNS")
+        }
+        .None
+    }
+
+    fn finished(m: BproxyFifo, s: u64) -> bool {
+        for p in 0..BX_PRODUCERS {
+            if ex_get(s, p * 6, 2) != 0 || ex_get(s, p * 6 + 2, 2) != BX_REQUESTS { return false }
+        }
+        true
+    }
+
+    fn describe(m: BproxyFifo, label: u64) -> (str, str) {
+        if label >= 24 { return ("proxy", "take the queue head of producer ${label - 23} and open a connection") }
+        let action = match label % 8 {
+            0 => "send a request",
+            1 => "receive the answer",
+            2 => "release the connection slot",
+            3 => "disconnect while queued",
+            _ => "disconnect while in flight",
+        }
+        ("producer ${label / 8 + 1}", action)
+    }
+
+    fn render(m: BproxyFifo, s: u64) -> str {
+        let phases = Vec.new<str>()
+        for p in 0..BX_PRODUCERS {
+            let phase = match ex_get(s, p * 6, 2) { 0 => "idle", 1 => "queued", 2 => "in-flight", _ => "answered" }
+            phases.push("$phase/${ex_get(s, p * 6 + 2, 2)}")
+        }
+        "producers=${std.text.join(phases, ",")} queue=${ex_digits([ex_get(s, 18, 2), ex_get(s, 20, 2)])} free=${ex_get(s, 22, 2)}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bedit_atomic: 2 batches edit the same 2 files under a folder lock (stage, exchange, verify the
+// displaced bytes, clean up or roll back). An external writer ignores the lock and writes each file
+// once: over the path, or through an open descriptor into the displaced original.
+// Cells hold 0 nothing, 1 original, 2 edit A, 3 edit B, 4 external bytes.
+// path f at 3f | staging name of actor a at 6+6a+3f | snapshot at 18+6a+3f | pc at 30+4a
+// exit at 38+2a (1: exit 0, 2: exit 2, 3: exit 5) | rollback incomplete 42+a | lock 44..46
+// external wrote file f 46+f | external bytes became part of a committed edit 48+f
+// Verify and unlink are one step: bytes written after the unlink are out of reach under POSIX.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BeditAtomic { pub bug: u64 }
+
+priv const BE_ORIG: u64 = 1
+priv const BE_EXT: u64 = 4
+priv const BE_DONE: u64 = 15
+
+fn be_stage_at(a: u64, f: u64) -> u64 { 6 + 6 * a + 3 * f }
+fn be_snap_at(a: u64, f: u64) -> u64 { 18 + 6 * a + 3 * f }
+
+/// Atomically exchanges the path of `f` with the staging name of `a`.
+fn be_exchange(s: u64, a: u64, f: u64) -> u64 {
+    let at = be_stage_at(a, f)
+    let path = ex_get(s, 3 * f, 3)
+    ex_put(ex_put(s, 3 * f, 3, ex_get(s, at, 3)), at, 3, path)
+}
+
+fn be_displaced_is_snapshot(s: u64, a: u64, f: u64) -> bool {
+    ex_get(s, be_stage_at(a, f), 3) == ex_get(s, be_snap_at(a, f), 3)
+}
+
+/// Removes the displaced original after a commit, or keeps it when somebody changed it.
+fn be_cleanup(s: u64, a: u64, f: u64, verify: bool) -> u64 {
+    if verify && !be_displaced_is_snapshot(s, a, f) { return s }
+    let t = ex_put(s, be_stage_at(a, f), 3, 0)
+    if ex_get(s, be_snap_at(a, f), 3) == BE_EXT { t = ex_put(t, 48 + f, 1, 1) }
+    t
+}
+
+/// Exchanges `f` back. Returns the state and whether our own bytes came back (a clean restore).
+fn be_roll_back(s: u64, a: u64, f: u64, blind: bool) -> (u64, bool) {
+    let t = be_exchange(s, a, f)
+    let clean = blind || ex_get(t, be_stage_at(a, f), 3) == a + 2
+    (if clean { ex_put(t, be_stage_at(a, f), 3, 0) } else { t }, clean)
+}
+
+fn be_actor_step(m: BeditAtomic, s: u64, a: u64) -> Option<u64> {
+    let pc_at = 30 + 4 * a
+    let pc = ex_get(s, pc_at, 4)
+    let next = match pc {
+        0 => {
+            if ex_get(s, 44, 2) != 0 { return .None }
+            ex_put(ex_put(s, 44, 2, a + 1), pc_at, 4, 1)
+        },
+        1 => {
+            let t = s
+            for f in 0..2u64 {
+                t = ex_put(t, be_snap_at(a, f), 3, ex_get(s, 3 * f, 3))
+                t = ex_put(t, be_stage_at(a, f), 3, a + 2)
+            }
+            ex_put(t, pc_at, 4, 2)
+        },
+        2 => ex_put(be_exchange(s, a, 0), pc_at, 4, 3),
+        3 => ex_put(s, pc_at, 4, if be_displaced_is_snapshot(s, a, 0) { 4 } else { 7 }),
+        4 => ex_put(be_exchange(s, a, 1), pc_at, 4, 5),
+        5 => ex_put(s, pc_at, 4, if be_displaced_is_snapshot(s, a, 1) { 10 } else { 6 }),
+        6 | 7 => {
+            let f = 7 - pc
+            let (t, clean) = be_roll_back(s, a, f, m.bug == 1)
+            ex_put(t, pc_at, 4, if !clean { pc + 2 } else if pc == 6 { 7 } else { 12 })
+        },
+        8 | 9 => {
+            // Somebody replaced our file after the exchange: put their bytes back and keep the original aside.
+            let t = ex_put(be_exchange(s, a, 9 - pc), 42 + a, 1, 1)
+            ex_put(t, pc_at, 4, if pc == 8 { 7 } else { 12 })
+        },
+        10 => ex_put(be_cleanup(s, a, 0, m.bug != 2), pc_at, 4, 11),
+        11 => {
+            let t = ex_put(be_cleanup(s, a, 1, m.bug != 2), 38 + 2 * a, 2, 1)
+            ex_put(ex_put(t, 44, 2, 0), pc_at, 4, BE_DONE)
+        },
+        12 => {
+            let t = s
+            for f in 0..2u64 {
+                // A staged edit that never reached the path is not an original.
+                if ex_get(t, be_stage_at(a, f), 3) == a + 2 { t = ex_put(t, be_stage_at(a, f), 3, 0) }
+            }
+            let code = if ex_get(s, 42 + a, 1) == 1 && m.bug != 3 { 3u64 } else { 2u64 }
+            t = ex_put(t, 38 + 2 * a, 2, code)
+            ex_put(ex_put(t, 44, 2, 0), pc_at, 4, BE_DONE)
+        },
+        _ => { return .None },
+    }
+    .Some(next)
+}
+
+impl SmallScopeModel for BeditAtomic {
+    fn start(m: BeditAtomic) -> u64 { ex_put(ex_put(0, 0, 3, BE_ORIG), 3, 3, BE_ORIG) }
+
+    fn steps(m: BeditAtomic, s: u64, mut out: Vec<ExStep>) {
+        for a in 0..2u64 {
+            if be_actor_step(m, s, a) is .Some(next) {
+                out.push(ExStep { next, label: a * 16 + ex_get(s, 30 + 4 * a, 4) })
+            }
+        }
+        for f in 0..2u64 {
+            if ex_get(s, 46 + f, 1) == 1 { continue }
+            let wrote = ex_put(s, 46 + f, 1, 1)
+            out.push(ExStep { next: ex_put(wrote, 3 * f, 3, BE_EXT), label: 32 + f })
+            for a in 0..2u64 {
+                if ex_get(s, be_stage_at(a, f), 3) == BE_ORIG {
+                    out.push(ExStep { next: ex_put(wrote, be_stage_at(a, f), 3, BE_EXT), label: 34 + f })
+                }
+            }
+        }
+    }
+
+    fn check(m: BeditAtomic, s: u64) -> Option<str> {
+        for f in 0..2u64 {
+            if ex_get(s, 46 + f, 1) == 1 && ex_get(s, 48 + f, 1) == 0
+                && ex_get(s, 3 * f, 3) != BE_EXT
+                && ex_get(s, be_stage_at(0, f), 3) != BE_EXT
+                && ex_get(s, be_stage_at(1, f), 3) != BE_EXT
+            {
+                return .Some("external write to file ${f + 1} was destroyed")
+            }
+        }
+        for a in 0..2u64 {
+            let code = ex_get(s, 38 + 2 * a, 2)
+            let kept = ex_get(s, be_stage_at(a, 0), 3) != 0 || ex_get(s, be_stage_at(a, 1), 3) != 0
+            if code == 2 && kept { return .Some("edit ${a + 1} left a displaced original behind but reported exit 2: it must exit 5") }
+            if code == 3 && !kept { return .Some("edit ${a + 1} exited 5 without a preserved original") }
+            if code == 2 && ex_get(s, 44, 2) == 0 && (ex_get(s, 0, 3) == a + 2 || ex_get(s, 3, 3) == a + 2) {
+                return .Some("edit ${a + 1} reported a rollback but its bytes are still in place")
+            }
+        }
+        .None
+    }
+
+    fn finished(m: BeditAtomic, s: u64) -> bool {
+        ex_get(s, 30, 4) == BE_DONE && ex_get(s, 34, 4) == BE_DONE
+    }
+
+    fn describe(m: BeditAtomic, label: u64) -> (str, str) {
+        if label >= 34 { return ("external writer", "write file ${label - 33} through an open descriptor (displaced inode)") }
+        if label >= 32 { return ("external writer", "replace file ${label - 31} at its path") }
+        let action = match label % 16 {
+            0 => "lock the folder",
+            1 => "snapshot both files and stage the edits",
+            2 => "exchange file 1",
+            3 => "verify the displaced bytes of file 1",
+            4 => "exchange file 2",
+            5 => "verify the displaced bytes of file 2",
+            6 => "roll back file 2",
+            7 => "roll back file 1",
+            8 => "put the external bytes of file 2 back and keep the original",
+            9 => "put the external bytes of file 1 back and keep the original",
+            10 => "clean up the original of file 1",
+            11 => "clean up the original of file 2, report exit 0 and unlock",
+            _ => "finish the rollback, report the exit code and unlock",
+        }
+        ("edit ${label / 16 + 1}", action)
+    }
+
+    fn render(m: BeditAtomic, s: u64) -> str {
+        let exits = Vec.new<str>()
+        for a in 0..2u64 {
+            exits.push(match ex_get(s, 38 + 2 * a, 2) { 0 => "-", 1 => "0", 2 => "2", _ => "5" })
+        }
+        let cells = Vec.new<str>()
+        for at in [0u64, 3, 6, 9, 12, 15] {
+            cells.push(match ex_get(s, at, 3) { 0 => "-", 1 => "orig", 2 => "edit1", 3 => "edit2", _ => "ext" })
+        }
+        "paths=${cells[0]},${cells[1]} aside1=${cells[2]},${cells[3]} aside2=${cells[4]},${cells[5]} exits=${std.text.join(exits, ",")}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bguard_lock: 2 callers pass 3 calls each through the gate while a third actor reloads the policy
+// 3 times (allow, deny, allow, deny). Everyone takes the policy lock, then the state lock.
+// caller i at 6i: pc 3 | verdict allow 1 | calls done 2
+// policy lock owner 12..14 | state lock owner 14..16 | reloader pc 16..19 | reloads 19..21
+// policy denies 21 | policy half written 22 | bypass 23 | half-loaded policy was read 24
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BguardLock { pub bug: u64 }
+
+priv const BG_CALLS: u64 = 3
+priv const BG_RELOADS: u64 = 3
+// Operations: 0/1 lock policy/state, 2/3 unlock policy/state, 4 check, 5 run, 6/7 write first/second half.
+// 9 pads a shorter program.
+
+fn bg_op(bug: u64, actor: u64, pc: u64) -> u64 {
+    if actor < 2 {
+        let program: [u64; 6] = if bug == 2 { [0, 4, 2, 0, 5, 2] } else { [0, 1, 4, 5, 3, 2] }
+        return program[pc]
+    }
+    let program: [u64; 6] = match bug {
+        1 => [1, 0, 6, 7, 2, 3],
+        3 => [6, 7, 9, 9, 9, 9],
+        _ => [0, 1, 6, 7, 3, 2],
+    }
+    program[pc]
+}
+
+/// Runs `op` for `actor` without moving its program counter; `.None` when it has to wait.
+fn bg_run(s: u64, actor: u64, op: u64) -> Option<u64> {
+    let caller_verdict = actor * 6 + 3
+    match op {
+        0 | 1 => {
+            let at = 12 + 2 * op
+            if ex_get(s, at, 2) != 0 { return .None }
+            .Some(ex_put(s, at, 2, actor + 1))
+        },
+        2 | 3 => .Some(ex_put(s, 8 + 2 * op, 2, 0)),
+        4 => {
+            let t = ex_put(s, caller_verdict, 1, 1 - ex_get(s, 21, 1))
+            .Some(if ex_get(s, 22, 1) == 1 { ex_put(t, 24, 1, 1) } else { t })
+        },
+        5 => {
+            let t = ex_put(s, caller_verdict, 1, 0)
+            .Some(if ex_get(s, caller_verdict, 1) == 1 && ex_get(s, 21, 1) == 1 { ex_put(t, 23, 1, 1) } else { t })
+        },
+        6 => .Some(ex_put(s, 22, 1, 1)),
+        _ => .Some(ex_put(ex_put(s, 22, 1, 0), 21, 1, 1 - ex_get(s, 21, 1))),
+    }
+}
+
+impl SmallScopeModel for BguardLock {
+    fn start(m: BguardLock) -> u64 { 0 }
+
+    fn steps(m: BguardLock, s: u64, mut out: Vec<ExStep>) {
+        for actor in 0..3u64 {
+            let (pc_at, count_at, rounds) = if actor < 2 { (actor * 6, actor * 6 + 4, BG_CALLS) } else { (16u64, 19u64, BG_RELOADS) }
+            let done = ex_get(s, count_at, 2)
+            if done == rounds { continue }
+            let pc = ex_get(s, pc_at, 3)
+            let op = bg_op(m.bug, actor, pc)
+            let .Some(t) = bg_run(s, actor, op) else { continue }
+            let last = pc == 5 || bg_op(m.bug, actor, pc + 1) == 9
+            let next = if last { ex_put(ex_put(t, pc_at, 3, 0), count_at, 2, done + 1) } else { ex_put(t, pc_at, 3, pc + 1) }
+            out.push(ExStep { next, label: actor * 16 + op })
+        }
+    }
+
+    fn check(m: BguardLock, s: u64) -> Option<str> {
+        if ex_get(s, 23, 1) == 1 { return .Some("TOCTOU bypass: a call ran on an old allow after the policy changed to deny") }
+        if ex_get(s, 24, 1) == 1 { return .Some("a caller read a half-loaded policy") }
+        .None
+    }
+
+    fn finished(m: BguardLock, s: u64) -> bool {
+        ex_get(s, 4, 2) == BG_CALLS && ex_get(s, 10, 2) == BG_CALLS && ex_get(s, 19, 2) == BG_RELOADS
+    }
+
+    fn describe(m: BguardLock, label: u64) -> (str, str) {
+        let actor = label / 16
+        let action = match label % 16 {
+            0 => "lock the policy",
+            1 => "lock the state",
+            2 => "unlock the policy",
+            3 => "unlock the state",
+            4 => "check the call against the policy",
+            5 => "run the call if it was allowed",
+            6 => "write the first half of the new policy",
+            _ => "write the second half of the new policy",
+        }
+        (if actor < 2 { "caller ${actor + 1}" } else { "reloader" }, action)
+    }
+
+    fn render(m: BguardLock, s: u64) -> str {
+        let policy = if ex_get(s, 22, 1) == 1 { "half-written" } else if ex_get(s, 21, 1) == 1 { "deny" } else { "allow" }
+        "policy=$policy policy_lock=${ex_get(s, 12, 2)} state_lock=${ex_get(s, 14, 2)} calls=${ex_get(s, 4, 2)},${ex_get(s, 10, 2)} reloads=${ex_get(s, 19, 2)}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// btest_pool: 3 workers run 3 modules each under a memory budget of 4 units. A module leads a process
+// group, may fork a child, and ends by itself or by timeout (SIGTERM, which either process may ignore,
+// then SIGKILL for the group).
+// worker w at 7w: pc 3 | modules done 2 | leader alive 1 | child alive 1; reserved units 21..25
+// pc: 0 idle, 1 reserved, 2 running, 3 leader ended, 4 after SIGTERM, 5 group dead, 6 checked (planted bug)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BtestPool { pub bug: u64 }
+
+priv const BT_WORKERS: u64 = 3
+priv const BT_MODULES: u64 = 3
+priv const BT_BUDGET: u64 = 4
+
+fn bt_cost(w: u64, module: u64) -> u64 {
+    let costs: [u64; 9] = [2, 1, 3, 3, 1, 2, 2, 2, 1]
+    costs[w * 3 + module]
+}
+
+impl SmallScopeModel for BtestPool {
+    fn start(m: BtestPool) -> u64 { 0 }
+
+    fn steps(m: BtestPool, s: u64, mut out: Vec<ExStep>) {
+        let reserved = ex_get(s, 21, 4)
+        for w in 0..BT_WORKERS {
+            let at = w * 7
+            let pc = ex_get(s, at, 3)
+            let module = ex_get(s, at + 3, 2)
+            if module == BT_MODULES { continue }
+            let cost = bt_cost(w, module)
+            let child = ex_get(s, at + 6, 1)
+            let id = w * 16
+            match pc {
+                0 => {
+                    if reserved + cost <= BT_BUDGET {
+                        if m.bug == 1 {
+                            out.push(ExStep { next: ex_put(s, at, 3, 6), label: id + 1 })
+                        } else {
+                            out.push(ExStep { next: ex_put(ex_put(s, 21, 4, reserved + cost), at, 3, 1), label: id })
+                        }
+                    }
+                },
+                6 => out.push(ExStep { next: ex_put(ex_put(s, 21, 4, reserved + cost), at, 3, 1), label: id + 2 }),
+                1 => out.push(ExStep { next: ex_put(ex_put(s, at, 3, 2), at + 5, 1, 1), label: id + 3 }),
+                2 => {
+                    if child == 0 { out.push(ExStep { next: ex_put(s, at + 6, 1, 1), label: id + 4 }) }
+                    let held = if m.bug == 3 { ex_put(s, 21, 4, reserved - cost) } else { s }
+                    out.push(ExStep { next: ex_put(ex_put(held, at, 3, 3), at + 5, 1, 0), label: id + 5 })
+                    let timed_out = ex_put(held, at, 3, 4)
+                    for survivors in 0..(if child == 1 { 4u64 } else { 2u64 }) {
+                        let t = ex_put(timed_out, at + 5, 1, survivors & 1)
+                        out.push(ExStep { next: ex_put(t, at + 6, 1, survivors >> 1), label: id + 6 + survivors })
+                    }
+                },
+                3 | 4 => {
+                    let t = ex_put(ex_put(s, at, 3, 5), at + 5, 1, 0)
+                    if pc == 3 || m.bug != 2 { t = ex_put(t, at + 6, 1, 0) }
+                    out.push(ExStep { next: t, label: id + 7 + pc })
+                },
+                _ => {
+                    let t = ex_put(ex_put(s, at, 3, 0), at + 3, 2, module + 1)
+                    if m.bug != 3 { t = ex_put(t, 21, 4, reserved - cost) }
+                    out.push(ExStep { next: t, label: id + 12 })
+                },
+            }
+        }
+    }
+
+    fn check(m: BtestPool, s: u64) -> Option<str> {
+        let reserved = ex_get(s, 21, 4)
+        if reserved > BT_BUDGET { return .Some("pool oversubscribed: $reserved of $BT_BUDGET units reserved") }
+        let live: u64 = 0
+        let busy = false
+        for w in 0..BT_WORKERS {
+            let at = w * 7
+            let pc = ex_get(s, at, 3)
+            let alive = ex_get(s, at + 5, 2) != 0
+            if pc == 0 && alive { return .Some("leaked descendant: worker ${w + 1} is idle but a process of its last module is alive") }
+            if pc != 0 { busy = true }
+            if alive { live += bt_cost(w, ex_get(s, at + 3, 2)) }
+        }
+        if live > BT_BUDGET { return .Some("live processes use $live of $BT_BUDGET units") }
+        if !busy && reserved != 0 { return .Some("$reserved reserved units were never released") }
+        .None
+    }
+
+    fn finished(m: BtestPool, s: u64) -> bool {
+        for w in 0..BT_WORKERS { if ex_get(s, w * 7 + 3, 2) != BT_MODULES { return false } }
+        true
+    }
+
+    fn describe(m: BtestPool, label: u64) -> (str, str) {
+        let action = match label % 16 {
+            0 => "check the budget and reserve memory in one step",
+            1 => "see that the module fits the budget",
+            2 => "reserve memory on the earlier check",
+            3 => "start the module",
+            4 => "module forks a child",
+            5 => "module exits by itself",
+            6 => "timeout: SIGTERM ends the whole group",
+            7 => "timeout: the leader ignores SIGTERM",
+            8 => "timeout: the child ignores SIGTERM",
+            9 => "timeout: leader and child ignore SIGTERM",
+            10 => "kill what is left of the group",
+            11 => "send SIGKILL",
+            _ => "reap the module and take the next one",
+        }
+        ("worker ${label / 16 + 1}", action)
+    }
+
+    fn render(m: BtestPool, s: u64) -> str {
+        let workers = Vec.new<str>()
+        for w in 0..BT_WORKERS {
+            let at = w * 7
+            let phase = match ex_get(s, at, 3) {
+                0 => "idle", 1 => "reserved", 2 => "running", 3 => "exited", 4 => "sigterm", 5 => "dead", _ => "checked",
+            }
+            let procs = match ex_get(s, at + 5, 2) { 0 => "", 1 => "+leader", 2 => "+child", _ => "+leader+child" }
+            workers.push("$phase$procs/${ex_get(s, at + 3, 2)}")
+        }
+        "reserved=${ex_get(s, 21, 4)}/$BT_BUDGET workers=${std.text.join(workers, ",")}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bpython_worker: the main thread resets the heap twice while 2 worker threads attach, run 3
+// operations each, may detach once to block, and exit. Zone A is immortal, the reset copies Zone B
+// back from its template and rewinds Zone C. The stop-the-world handshake follows `stw_enter`,
+// `stw_leave`, `thread_attach` and `thread_detach` of bpython; every section under G_STW_LOCK is one step.
+// A lone attached thread runs with non-atomic refcounts until it publishes shared mode at a safepoint.
+// worker w at 9w: state 3 | zone 2 | pointers stale 1 | non-atomic operation 1 | operations done 2
+// worker w blocked once 18+w | main pc 20..23 | resets 23..25 | main attached 25 | G_STW_ACTIVE 26
+// acks 27 | parked 28..30 | permits 30..32 | G_ACTIVE_THREADS 32..34 | shared mode 34 | wanted 35
+// Zone B half copied 36 | use after reset 37
+// worker state: 0 detached, 1 attached, 2 in an operation, 3 parked, 4 waits for shared mode, 5 exited
+// main pc: 0 running, 1 waits for the ack, 2 world stopped, 3 copying Zone B, 4 reset done, 5 exited
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BpythonWorker { pub bug: u64 }
+
+priv const BP_OPS: u64 = 3
+priv const BP_RESETS: u64 = 2
+
+/// `G_ACTIVE_THREADS -= 1`. The last running thread wakes a waiting reset; otherwise a thread that
+/// stays alone may leave shared mode.
+fn bp_leave(s0: u64, ack: bool) -> u64 {
+    let active = ex_get(s0, 32, 2) - 1
+    let s = ex_put(s0, 32, 2, active)
+    if active != 1 { return s }
+    if ex_get(s, 26, 1) == 1 { return if ack { ex_put(s, 27, 1, 1) } else { s } }
+    ex_put(s, 34, 1, 0)
+}
+
+fn bp_attach(m: BpythonWorker, s0: u64, at: u64) -> u64 {
+    let s = s0
+    if ex_get(s, 26, 1) == 1 { return ex_put(ex_put(s, 28, 2, ex_get(s, 28, 2) + 1), at, 3, 3) }
+    let active = ex_get(s, 32, 2)
+    if active > 0 && ex_get(s, 34, 1) == 0 {
+        // Bug 5 only skips the handshake once the main thread is gone and a worker is the lone thread.
+        let skips = m.bug == 2 || m.bug == 5 && ex_get(s, 25, 1) == 0
+        if !skips { return ex_put(ex_put(s, 35, 1, 1), at, 3, 4) }
+        s = ex_put(s, 34, 1, 1)
+    }
+    ex_put(ex_put(s, 32, 2, active + 1), at, 3, 1)
+}
+
+fn bp_worker_steps(m: BpythonWorker, s: u64, w: u64, mut out: Vec<ExStep>) {
+    let at = w * 9
+    let id = w * 16
+    let ops = ex_get(s, at + 7, 2)
+    match ex_get(s, at, 3) {
+        0 => out.push(ExStep { next: bp_attach(m, s, at), label: id }),
+        1 => {
+            if ex_get(s, 26, 1) == 1 {
+                let t = ex_put(ex_put(bp_leave(s, true), 28, 2, ex_get(s, 28, 2) + 1), at, 3, 3)
+                out.push(ExStep { next: t, label: id + 1 })
+            }
+            if ex_get(s, 35, 1) == 1 { out.push(ExStep { next: ex_put(ex_put(s, 34, 1, 1), 35, 1, 0), label: id + 2 }) }
+            if ops < BP_OPS {
+                let solo = 1 - ex_get(s, 34, 1)
+                for zone in 0..3u64 {
+                    let t = ex_put(ex_put(ex_put(s, at, 3, 2), at + 3, 2, zone), at + 6, 1, solo)
+                    out.push(ExStep { next: t, label: id + 3 + zone })
+                }
+                if ex_get(s, 18 + w, 1) == 0 {
+                    let t = ex_put(ex_put(bp_leave(s, m.bug != 4), 18 + w, 1, 1), at, 3, 0)
+                    out.push(ExStep { next: t, label: id + 6 })
+                }
+            } else {
+                out.push(ExStep { next: ex_put(bp_leave(s, m.bug != 4), at, 3, 5), label: id + 7 })
+            }
+        },
+        2 => {
+            let zone = ex_get(s, at + 3, 2)
+            let bad = zone != 0 && ex_get(s, at + 5, 1) == 1 || zone == 1 && ex_get(s, 36, 1) == 1
+            let t = ex_put(ex_put(s, at + 3, 4, 0), at, 3, 1)
+            t = ex_put(t, at + 7, 2, ops + 1)
+            if bad { t = ex_put(t, 37, 1, 1) }
+            out.push(ExStep { next: t, label: id + 8 })
+        },
+        3 => {
+            let permits = ex_get(s, 30, 2)
+            if permits > 0 { out.push(ExStep { next: ex_put(ex_put(s, 30, 2, permits - 1), at, 3, 1), label: id + 9 }) }
+        },
+        4 => {
+            // Also retry when the request was consumed but shared mode ended again before we woke up.
+            if ex_get(s, 34, 1) == 1 || ex_get(s, 32, 2) == 0 || ex_get(s, 35, 1) == 0 {
+                out.push(ExStep { next: ex_put(s, at, 3, 0), label: id + 10 })
+            }
+        },
+        _ => {},
+    }
+}
+
+fn bp_main_steps(m: BpythonWorker, s: u64, mut out: Vec<ExStep>) {
+    let resets = ex_get(s, 23, 2)
+    match ex_get(s, 20, 3) {
+        0 => {
+            if ex_get(s, 35, 1) == 1 { out.push(ExStep { next: ex_put(ex_put(s, 34, 1, 1), 35, 1, 0), label: 32 }) }
+            if resets == BP_RESETS {
+                out.push(ExStep { next: ex_put(ex_put(bp_leave(s, true), 25, 1, 0), 20, 3, 5), label: 33 })
+            } else if ex_get(s, 34, 1) == 0 {
+                out.push(ExStep { next: ex_put(s, 20, 3, 2), label: 34 })
+            } else {
+                let alone = ex_get(s, 32, 2) == 1
+                out.push(ExStep { next: ex_put(ex_put(s, 26, 1, 1), 20, 3, if alone || m.bug == 1 { 2 } else { 1 }), label: 35 })
+            }
+        },
+        1 => {
+            if ex_get(s, 27, 1) == 1 { out.push(ExStep { next: ex_put(ex_put(s, 27, 1, 0), 20, 3, 2), label: 36 }) }
+        },
+        2 => out.push(ExStep { next: ex_put(ex_put(s, 36, 1, 1), 20, 3, 3), label: 37 }),
+        3 => {
+            let t = ex_put(ex_put(s, 36, 1, 0), 20, 3, 4)
+            for w in 0..2u64 { if ex_get(s, w * 9, 3) == 2 { t = ex_put(t, w * 9 + 5, 1, 1) } }
+            out.push(ExStep { next: t, label: 38 })
+        },
+        4 => {
+            let t = ex_put(ex_put(s, 23, 2, resets + 1), 20, 3, 0)
+            if ex_get(s, 26, 1) == 1 {
+                let parked = ex_get(s, 28, 2)
+                if m.bug != 3 { t = ex_put(t, 32, 2, ex_get(s, 32, 2) + parked) }
+                t = ex_put(ex_put(ex_put(t, 28, 2, 0), 30, 2, ex_get(s, 30, 2) + parked), 26, 1, 0)
+                if ex_get(t, 32, 2) == 1 { t = ex_put(t, 34, 1, 0) }
+            }
+            out.push(ExStep { next: t, label: 39 })
+        },
+        _ => {},
+    }
+}
+
+impl SmallScopeModel for BpythonWorker {
+    fn start(m: BpythonWorker) -> u64 { ex_put(ex_put(0, 25, 1, 1), 32, 2, 1) }
+
+    fn steps(m: BpythonWorker, s: u64, mut out: Vec<ExStep>) {
+        for w in 0..2u64 { bp_worker_steps(m, s, w, mut out) }
+        bp_main_steps(m, s, mut out)
+    }
+
+    fn check(m: BpythonWorker, s: u64) -> Option<str> {
+        if ex_get(s, 37, 1) == 1 { return .Some("use after reset: an operation touched Zone B or Zone C memory that the reset rewound under it") }
+        let attached = ex_get(s, 25, 1) + ex_get(s, 30, 2)
+        let counting: u64 = 0
+        let solo = false
+        for w in 0..2u64 {
+            let st = ex_get(s, w * 9, 3)
+            if st == 1 || st == 2 { attached += 1 }
+            // Zone A is immortal: its refcounts are never written.
+            if st == 2 && ex_get(s, w * 9 + 3, 2) != 0 {
+                counting += 1
+                if ex_get(s, w * 9 + 6, 1) == 1 { solo = true }
+            }
+        }
+        if solo && counting > 1 { return .Some("non-atomic refcount race: a second thread runs while a lone-thread operation is unfinished") }
+        let active = ex_get(s, 32, 2)
+        if active != attached { return .Some("G_ACTIVE_THREADS is $active but $attached threads are attached or about to wake") }
+        if active > 1 && ex_get(s, 34, 1) == 0 { return .Some("$active threads are attached without shared mode") }
+        .None
+    }
+
+    fn finished(m: BpythonWorker, s: u64) -> bool {
+        ex_get(s, 0, 3) == 5 && ex_get(s, 9, 3) == 5 && ex_get(s, 20, 3) == 5
+    }
+
+    fn describe(m: BpythonWorker, label: u64) -> (str, str) {
+        if label < 32 {
+            let action = match label % 16 {
+                0 => "attach",
+                1 => "park at a safepoint",
+                2 => "publish shared mode at a safepoint",
+                3 => "start an operation on Zone A (immortal)",
+                4 => "start an operation on Zone B (roots)",
+                5 => "start an operation on Zone C (fresh objects)",
+                6 => "detach before a blocking call",
+                7 => "detach and exit",
+                8 => "finish the operation",
+                9 => "wake up after the reset",
+                _ => "retry the attach",
+            }
+            return ("worker ${label / 16 + 1}", action)
+        }
+        let action = match label {
+            32 => "publish shared mode at a safepoint",
+            33 => "detach and exit",
+            34 => "begin a reset as the only attached thread",
+            35 => "set G_STW_ACTIVE",
+            36 => "receive the ack of the last running thread",
+            37 => "start copying the Zone B template",
+            38 => "finish Zone B and rewind Zone C",
+            _ => "resume the world",
+        }
+        ("main thread", action)
+    }
+
+    fn render(m: BpythonWorker, s: u64) -> str {
+        let workers = Vec.new<str>()
+        for w in 0..2u64 {
+            let st = match ex_get(s, w * 9, 3) {
+                0 => "detached", 1 => "attached", 2 => "in-op", 3 => "parked", 4 => "wants-shared", _ => "exited",
+            }
+            workers.push("$st/${ex_get(s, w * 9 + 7, 2)}")
+        }
+        "workers=${std.text.join(workers, ",")} active=${ex_get(s, 32, 2)} shared=${ex_get(s, 34, 1)} stw=${ex_get(s, 26, 1)} parked=${ex_get(s, 28, 2)} resets=${ex_get(s, 23, 2)}"
+    }
+}

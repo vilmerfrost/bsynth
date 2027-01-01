@@ -351,6 +351,10 @@ priv fn fix_resource_leak_unreleased(lang: SourceLang, f: RawFinding) -> str {
         },
         .Go => {
             let recv = fix_safe_lock_target(f.evidence_target, "mu")
+            // `Unlock()` on a read-locked RWMutex is a fatal error, so name the matching method.
+            if f.snippet.contains(".RLock(") {
+                return "defer ${recv}.RUnlock()  // register immediately after ${recv}.RLock()"
+            }
             "defer ${recv}.Unlock()  // register immediately after ${recv}.Lock()"
         },
         .JsTs | .Vue => {

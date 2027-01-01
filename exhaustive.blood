@@ -1,0 +1,344 @@
+namespace bsynth
+
+// Small-scope exhaustive explorer: breadth-first search over EVERY reachable state of a small
+// concurrent protocol model. `hunt` samples random timelines; this proves the bounded scope.
+//
+// Why the answer can be trusted inside the scope:
+//   * A model packs its whole state into one u64. `ex_mix` is a bijection on u64 and the table
+//     compares full states, so two different states are never merged.
+//   * States leave the queue in order of depth, and both the invariant and the deadlock check run
+//     when a state leaves it. The first failure is therefore a shallowest one, and the parent links
+//     give a shortest trace.
+//   * A search that hits `max_states` reports `complete: false` and `ok: false`, never a pass.
+//
+// The models live in `exhaustive_models.blood`.
+
+pub const EX_DEFAULT_MAX_STATES: u64 = 250000
+pub const EX_MAX_STATES_LIMIT: u64 = 2000000
+
+priv const EX_NO_PARENT: u32 = 0xffffffff
+
+/// One enabled transition: the packed successor state and a model-defined label.
+@derive(Copy)
+pub struct ExStep {
+    pub next: u64,
+    pub label: u64,
+}
+
+/// A bounded protocol model. All functions are pure and deterministic.
+pub trait SmallScopeModel {
+    fn start(m: Self) -> u64;
+    /// Appends every enabled transition of `s`, in a fixed order.
+    fn steps(m: Self, s: u64, mut out: Vec<ExStep>);
+    /// The broken invariant of `s`, if any.
+    fn check(m: Self, s: u64) -> Option<str>;
+    /// True when every actor finished its work. A state without transitions that is not finished is a deadlock.
+    fn finished(m: Self, s: u64) -> bool;
+    /// (actor, action) of a label.
+    fn describe(m: Self, label: u64) -> (str, str);
+    fn render(m: Self, s: u64) -> str;
+}
+
+@derive(std.Json)
+pub struct ExTraceStep {
+    pub step: u64,
+    pub actor: str,
+    pub action: str,
+    pub state: str,
+}
+
+@derive(std.Json)
+pub struct ExModelReport {
+    pub model: str,
+    @std.Json(omit_empty)
+    pub mutant: str = "",
+    pub actors: u64,
+    pub ok: bool,
+    /// False when `max_states` stopped the search before every state was visited.
+    pub complete: bool,
+    pub states_explored: u64,
+    pub transitions: u64,
+    pub max_depth: u64,
+    pub elapsed_ms: f64,
+    pub deadlock: bool,
+    pub violation: Option<str>,
+    pub trace: Vec<ExTraceStep>,
+}
+
+@derive(std.Json)
+pub struct ExMutantReport {
+    pub model: str,
+    pub mutant: str,
+    pub caught: bool,
+    pub expected_steps: u64,
+    pub result: ExModelReport,
+}
+
+@derive(std.Json)
+pub struct ExhaustiveReport {
+    pub schema_version: str,
+    pub ok: bool,
+    pub models_checked: u64,
+    pub violations: u64,
+    pub states_explored: u64,
+    pub transitions: u64,
+    pub max_states: u64,
+    pub elapsed_ms: f64,
+    pub models: Vec<ExModelReport>,
+    pub mutants_checked: u64,
+    pub mutants_caught: u64,
+    pub mutants: Vec<ExMutantReport>,
+}
+
+/// SplitMix64 finalizer. Every step is invertible, so distinct states keep distinct hashes.
+@inline
+@overflow(wrap)
+fn ex_mix(s: u64) -> u64 {
+    let a = (s ^ (s >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let b = (a ^ (a >> 27u64)) * 0x94d049bb133111ebu64
+    b ^ (b >> 31u64)
+}
+
+/// Reads the `width`-bit field at bit `at`.
+@inline
+fn ex_get(s: u64, at: u64, width: u64) -> u64 {
+    (s >> at) & ((1u64 << width) - 1u64)
+}
+
+/// Replaces the `width`-bit field at bit `at`. A value that does not fit traps instead of
+/// corrupting its neighbour.
+@inline
+fn ex_put(s: u64, at: u64, width: u64, v: u64) -> u64 requires v < (1u64 << width) {
+    let mask = ((1u64 << width) - 1u64) << at
+    (s & (0xffffffffffffffffu64 ^ mask)) | (v << at)
+}
+
+/// Visited states in discovery order, with an open-addressing index over them.
+struct ExSeen {
+    states: Vec<u64>,
+    parents: Vec<u32>,
+    labels: Vec<u16>,
+    /// Index into `states` plus one; 0 is free. The length is a power of two.
+    slots: Vec<u32>,
+}
+
+fn ExSeen.new() -> ExSeen {
+    ExSeen {
+        states: Vec.with_capacity<u64>(1024u64),
+        parents: Vec.with_capacity<u32>(1024u64),
+        labels: Vec.with_capacity<u16>(1024u64),
+        slots: Vec.filled<u32>(4096u64, 0u32),
+    }
+}
+
+fn ExSeen.grow(mut t: ExSeen) {
+    let size = t.slots.len() * 4u64
+    let slots = Vec.filled<u32>(size, 0u32)
+    for i in 0..t.states.len() {
+        let at = ex_mix(t.states[i]) & (size - 1u64)
+        while slots[at] != 0u32 { at = (at + 1u64) & (size - 1u64) }
+        slots[at] = (i + 1u64).to_u32()
+    }
+    t.slots = slots
+}
+
+/// Records `s` unless it is known. Returns true for a new state.
+fn ExSeen.add(mut t: ExSeen, s: u64, parent: u32, label: u64) -> bool {
+    let mask = t.slots.len() - 1u64
+    let at = ex_mix(s) & mask
+    while true {
+        let hit = t.slots[at]
+        if hit == 0u32 { break }
+        if t.states[hit.to_u64() - 1u64] == s { return false }
+        at = (at + 1u64) & mask
+    }
+    t.states.push(s)
+    t.parents.push(parent)
+    t.labels.push(label.to_u16())
+    t.slots[at] = t.states.len().to_u32()
+    // Keep the load at or below one half.
+    if t.states.len() * 2u64 > t.slots.len() { ExSeen.grow(mut t) }
+    true
+}
+
+fn ex_trace<M: SmallScopeModel>(m: M, seen: ExSeen, failing: u64) -> Vec<ExTraceStep> {
+    let path = Vec.new<u64>()
+    let at = failing
+    while seen.parents[at] != EX_NO_PARENT {
+        path.push(at)
+        at = seen.parents[at].to_u64()
+    }
+    let out = Vec.with_capacity<ExTraceStep>(path.len())
+    for k in 0..path.len() {
+        let i = path[path.len() - 1u64 - k]
+        let (actor, action) = m.describe(seen.labels[i].to_u64())
+        out.push(ExTraceStep { step: k + 1u64, actor, action, state: m.render(seen.states[i]) })
+    }
+    out
+}
+
+/// Visits every reachable state of `m`, or stops at the first (shallowest) failure or at `max_states`.
+/// `elapsed_ms` is 0 here; `run_ex_spec` fills it in.
+pub fn explore_all<M: SmallScopeModel>(m: M, name: str, max_states: u64) -> ExModelReport {
+    let seen = ExSeen.new()
+    let _ = ExSeen.add(mut seen, m.start(), EX_NO_PARENT, 0u64)
+    let steps = Vec.with_capacity<ExStep>(32u64)
+    let head: u64 = 0u64
+    let transitions: u64 = 0u64
+    let depth: u64 = 0u64
+    // Index of the first state one level deeper.
+    let level_end: u64 = 1u64
+    let violation: Option<str> = .None
+    let deadlock = false
+    let truncated = false
+    while head < seen.states.len() {
+        if head == level_end {
+            depth += 1u64
+            level_end = seen.states.len()
+        }
+        let s = seen.states[head]
+        violation = m.check(s)
+        if violation.is_some() { break }
+        steps.clear()
+        m.steps(s, mut steps)
+        if steps.is_empty() && !m.finished(s) {
+            deadlock = true
+            violation = .Some("deadlock: no actor can move and work is unfinished (${m.render(s)})")
+            break
+        }
+        for st in steps {
+            transitions += 1u64
+            if seen.states.len() >= max_states {
+                // Only a state that is really new makes the search incomplete.
+                let known = ExSeen.find(seen, st.next)
+                if !known { truncated = true }
+                continue
+            }
+            let _ = ExSeen.add(mut seen, st.next, head.to_u32(), st.label)
+        }
+        head += 1u64
+    }
+    let failed = violation.is_some()
+    ExModelReport {
+        model: name.clone(),
+        actors: 0u64,
+        ok: !failed && !truncated,
+        complete: !failed && !truncated,
+        states_explored: if failed { head + 1u64 } else { head },
+        transitions,
+        max_depth: depth,
+        elapsed_ms: 0.0,
+        deadlock,
+        violation,
+        trace: if failed { ex_trace(m, seen, head) } else { Vec.new<ExTraceStep>() },
+    }
+}
+
+fn ExSeen.find(t: ExSeen, s: u64) -> bool {
+    let mask = t.slots.len() - 1u64
+    let at = ex_mix(s) & mask
+    while t.slots[at] != 0u32 {
+        if t.states[t.slots[at].to_u64() - 1u64] == s { return true }
+        at = (at + 1u64) & mask
+    }
+    false
+}
+
+/// Runs one built-in model; `bug` 0 is the healthy protocol.
+fn run_ex_spec(spec: ExSpec, bug: u64, max_states: u64) -> ExModelReport needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let name = spec.name()
+    let rep = match spec {
+        .BproxyFifo => explore_all(BproxyFifo { bug }, name, max_states),
+        .BeditAtomic => explore_all(BeditAtomic { bug }, name, max_states),
+        .BguardLock => explore_all(BguardLock { bug }, name, max_states),
+        .BtestPool => explore_all(BtestPool { bug }, name, max_states),
+        .BpythonWorker => explore_all(BpythonWorker { bug }, name, max_states),
+    }
+    rep.elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    rep.actors = spec.actors()
+    if bug > 0u64 { rep.mutant = spec.mutants()[bug - 1u64].name.clone() }
+    rep
+}
+
+/// Checks the healthy models, and with `check_bugs` also every planted bug of those models.
+pub fn run_exhaustive(specs: Vec<ExSpec>, max_states: u64, check_bugs: bool) -> ExhaustiveReport needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let models = Vec.new<ExModelReport>()
+    let mutants = Vec.new<ExMutantReport>()
+    let violations: u64 = 0u64
+    let states: u64 = 0u64
+    let transitions: u64 = 0u64
+    let all_ok = true
+    let caught_count: u64 = 0u64
+    for spec in specs {
+        let rep = run_ex_spec(spec, 0u64, max_states)
+        states += rep.states_explored
+        transitions += rep.transitions
+        if rep.violation.is_some() { violations += 1u64 }
+        if !rep.ok { all_ok = false }
+        models.push(move rep)
+        if !check_bugs { continue }
+        let planted = spec.mutants()
+        for b in 0..planted.len() {
+            let result = run_ex_spec(spec, b + 1u64, max_states)
+            let want = planted[b]
+            let caught = result.deadlock == want.deadlock
+                && result.trace.len() == want.steps
+                && (result.violation ?? "").contains(want.says)
+            if caught { caught_count += 1u64 } else { all_ok = false }
+            mutants.push(ExMutantReport {
+                model: spec.name(),
+                mutant: want.name.clone(),
+                caught,
+                expected_steps: want.steps,
+                result,
+            })
+        }
+    }
+    ExhaustiveReport {
+        schema_version: "bsynth.exhaustive.v1",
+        ok: all_ok,
+        models_checked: models.len(),
+        violations,
+        states_explored: states,
+        transitions,
+        max_states,
+        elapsed_ms: timer.elapsed_ns().to_f64() / 1000000.0,
+        models,
+        mutants_checked: mutants.len(),
+        mutants_caught: caught_count,
+        mutants,
+    }
+}
+
+pub fn format_exhaustive_json(r: ExhaustiveReport) -> str {
+    tt_pretty_json(std.json.encode(r))
+}
+
+priv fn ex_push_trace(mut out: str, r: ExModelReport) {
+    out.push("    ${r.violation ?? ""}\n")
+    for t in r.trace { out.push("    ${t.step}. ${t.actor}: ${t.action}  [${t.state}]\n") }
+}
+
+pub fn format_exhaustive_text(r: ExhaustiveReport) -> str {
+    let verdict = if r.ok { "PASS" } else { "FAIL" }
+    let out = "bsynth exhaustive | $verdict | models=${r.models_checked} | violations=${r.violations} | states=${r.states_explored} | transitions=${r.transitions} | elapsed=${tt_format_ms(r.elapsed_ms)} ms\n"
+    for m in r.models {
+        let tag = if m.ok { "PASS" } else if m.violation.is_some() { "FAIL" } else { "INCOMPLETE" }
+        out.push("  [$tag] ${m.model}: ${m.states_explored} states, ${m.transitions} transitions, depth ${m.max_depth}, ${m.actors} actors, ${tt_format_ms(m.elapsed_ms)} ms\n")
+        if m.violation.is_some() { ex_push_trace(mut out, m) }
+        if m.violation.is_none() && !m.complete {
+            out.push("    Stopped at --max-states ${r.max_states}: this is not a proof. Raise the limit (at most ${EX_MAX_STATES_LIMIT}).\n")
+        }
+    }
+    if r.mutants_checked > 0u64 {
+        out.push("Planted bugs caught: ${r.mutants_caught}/${r.mutants_checked}\n")
+        for m in r.mutants {
+            let tag = if m.caught { "CAUGHT" } else { "MISSED" }
+            out.push("  [$tag] ${m.model}/${m.mutant}: ${m.result.trace.len()} steps (expected ${m.expected_steps})\n")
+            ex_push_trace(mut out, m.result)
+        }
+    }
+    out
+}

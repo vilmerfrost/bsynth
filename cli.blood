@@ -5,7 +5,7 @@ namespace bsynth
 
 pub const BSYNTH_VERSION: str = "1.8.0"
 
-const COMMANDS: str = "scan pr-check explain hunt replay brief target nightwatch mcp models torture-check"
+const COMMANDS: str = "scan pr-check explain hunt replay brief exhaustive target nightwatch mcp models torture-check"
 
 const REPO_LINE: str = "--repo, -r DIR | repository or plain directory to check (default: current directory)"
 const FINDING_LINES: str = """
@@ -58,6 +58,12 @@ ${RUN_LINES.trim()}
 --seed, -s SEED | seed printed by `hunt` or by a proof
 ${RUN_LINES.trim()}
 """
+        "exhaustive" => """
+--model, -m PROTOCOL | bproxy_fifo, bedit_atomic, bguard_lock, btest_pool, bpython_worker or all (default all)
+--max-states N | most states to visit per model, 1 to 2000000 (default 250000); a search that hits it is INCOMPLETE and exits 1
+--check-bugs | also plant every known bug and require its exact shortest failing trace
+--json | JSON report (bsynth.exhaustive.v1)
+"""
         "target" => """
 --script, --cmd FILE | your script; it is called with one operation as its argument
 --demo NAME | py-lock-buggy or py-lock-fixed instead of --script
@@ -93,7 +99,7 @@ $REPO_LINE
 """
         "models" => "--json | JSON list\n"
         "torture-check" => """
---all | all 34 checks (default)
+--all | all 35 checks (default)
 --only NAME | checks whose name contains NAME
 --fixed-runs N | timelines per hardened model in check 1 (default 100000)
 --json | JSON report
@@ -111,11 +117,12 @@ fn command_intro(sub: str) -> (str, str) {
         "hunt" => ("Use this instead of running a flaky concurrency test in a loop. Tries thousands of timelines on a built-in model.", "bsynth hunt --model lock-lease-buggy --runs 1000"),
         "replay" => ("Runs one failing seed again, step by step, always with the same result.", "bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
         "brief" => ("Prints a failing seed as a task for a coding agent.", "bsynth brief --model lock-lease-buggy --seed 0x3f80a3e1d904ee28"),
+        "exhaustive" => ("Use this instead of `hunt` to prove a small protocol model: visits every reachable state breadth-first and prints the shortest trace to a broken invariant or a deadlock. `bsynth --exhaustive` is the same command.", "bsynth exhaustive --model all --json"),
         "target" => ("Use this instead of killing your script by hand. Runs the real script with crashes and parallel workers in a temporary directory.", "bsynth target --demo py-lock-buggy --runs 15 --fail-fast"),
         "nightwatch" => ("Lets a coding agent fix findings in a separate worktree and keeps only fixes that pass the proofs. It never pushes.", "bsynth nightwatch --repo . --dry-run --out-dir /tmp/fixes"),
         "mcp" => ("MCP server on stdio with the tools bsynth_check_file, bsynth_pr_check, bsynth_scan and bsynth_replay (returns V01 coverage, confidence, evidence and baseline status).", "bsynth mcp"),
         "models" => ("Lists the built-in models for `hunt`, `replay` and `brief`.", "bsynth models"),
-        "torture-check" => ("Runs bsynth's own 34 adversarial checks in temporary directories.", "bsynth torture-check --all"),
+        "torture-check" => ("Runs bsynth's own 35 adversarial checks in temporary directories.", "bsynth torture-check --all"),
         _ => ("", ""),
     }
 }
@@ -159,6 +166,7 @@ Commands (`bsynth COMMAND --help` lists flags, an example and exit codes):
   pr-check       find them only in the files that changed (NEW changed-hunk hazards block; untouched context is advisory)
   explain        plain-English guide, bad/good examples & suppression rules for any rule ID (`bsynth explain --list`)
   hunt           try thousands of timelines on a built-in model; replay and brief take a failing seed
+  exhaustive     visit every state of 5 small protocol models, shortest trace on failure (also `bsynth --exhaustive`)
   target         crash and race your own script
   nightwatch     let a coding agent fix findings, keep only proven fixes
   mcp            MCP server on stdio
@@ -292,7 +300,18 @@ priv fn allowed_values(arg: str) -> Vec<str> {
     if arg == "LEVEL" { return ["critical", "high", "medium", "low", "none"] }
     let names: Vec<str> = []
     if arg == "MODEL" { for m in ModelId.all() { names.push(m.name()) } }
+    if arg == "PROTOCOL" {
+        for s in ExSpec.all() { names.push(s.name()) }
+        names.push("all")
+    }
     names
+}
+
+/// `bsynth --exhaustive ...` is `bsynth exhaustive ...`.
+fn canonical_args(args: Vec<str>) -> Vec<str> {
+    let out = args.clone()
+    if !out.is_empty() && out[0] == "--exhaustive" { out[0] = "exhaustive" }
+    out
 }
 
 /// Checks every argument against the flag table of the subcommand.
@@ -447,6 +466,13 @@ test "unknown, repeated and incomplete flags are named" {
     assert refused(["pr-check", "--fail-on", "hihg"], "Use one of: critical, high, medium, low, none.")
     assert refused(["models", "--jsn"], "Did you mean --json?")
     assert refused(["mcp", "--port", "1"], "unknown flag '--port'")
+    assert refused(["exhaustive", "--bogus"], "unknown flag '--bogus'")
+    assert refused(["exhaustive", "--exhaustive"], "unknown flag '--exhaustive'")
+    assert refused(["exhaustive", "--json", "--json"], "--json given more than once")
+    assert refused(["exhaustive", "--model", "all", "-m", "all"], "-m given more than once")
+    assert refused(["exhaustive", "--model", "bproxy"], "Use one of: bproxy_fifo, bedit_atomic, bguard_lock, btest_pool, bpython_worker, all.")
+    assert refused(["exhaustive", "--max-states", "lots"], "--max-states needs a number, got 'lots'")
+    assert refused(["exhaustive", "btest_pool"], "Use --model btest_pool?")
     let ok = match parse_args(["hunt", "-m", "lock-lease-buggy", "-n=5", "--seed", "0x10"]) { .Ok(a) => a, .Err(_) => Args { sub: "", flags: [] } }
     assert ok.sub.is_empty()
     let good = match parse_args(["hunt", "-m", "lock-lease-buggy", "-n", "5", "--seed=0x10"]) { .Ok(a) => a, .Err(_) => Args { sub: "", flags: [] } }

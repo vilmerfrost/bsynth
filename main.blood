@@ -326,6 +326,21 @@ priv fn cmd_explain(args: Args) -> u8 needs { std.sys.Stdio } {
     write_line(if as_json { format_explain_json(exp) } else { format_explain_text(exp) })
 }
 
+/// Exit 0 only when every state of every chosen model was visited without a failure, and with
+/// `--check-bugs` every planted bug gave its expected shortest trace.
+priv fn cmd_exhaustive(args: Args) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let max_states = flag_number(args, "--max-states", EX_DEFAULT_MAX_STATES)
+    if max_states == 0 || max_states > EX_MAX_STATES_LIMIT {
+        return refuse("exhaustive: --max-states must be 1 to $EX_MAX_STATES_LIMIT")
+    }
+    let specs: Vec<ExSpec> = match ExSpec.parse(flag_value(args, "--model", "all").lower()) {
+        .Some(one) => [one],
+        .None => ExSpec.all(),
+    }
+    let report = run_exhaustive(specs, max_states, has_flag(args, "--check-bugs"))
+    finish(if has_flag(args, "--json") { format_exhaustive_json(report) } else { format_exhaustive_text(report) }, !report.ok)
+}
+
 priv fn cmd_torture_check(args: Args) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -338,9 +353,10 @@ priv fn cmd_torture_check(args: Args) -> u8
     finish(if has_flag(args, "--json") { format_torture_json(report) } else { format_torture_text(report) }, report.status != "PASS")
 }
 
-pub fn run_cli(args: Vec<str>) -> u8
+pub fn run_cli(raw_args: Vec<str>) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
+    let args = canonical_args(raw_args)
     if cli_help(args) is .Some(text) { return write_line(text) }
     if args[0] == "--version" || args[0] == "-V" || args[0] == "version" {
         return write_line("bsynth ${version()}")
@@ -352,6 +368,7 @@ pub fn run_cli(args: Vec<str>) -> u8
     match parsed.sub {
         "models" => write_line(if has_flag(parsed, "--json") { format_models_json() } else { format_models_text() }),
         "hunt" | "replay" | "brief" => cmd_model(parsed),
+        "exhaustive" => cmd_exhaustive(parsed),
         "target" => cmd_target(parsed),
         "scan" => cmd_scan(parsed),
         "pr-check" => cmd_pr_check(parsed),
@@ -376,6 +393,7 @@ test "telemetry uses only known command labels" {
     assert telemetry_command(["scan", "input.txt"]) == "scan"
     assert telemetry_command(["--help"]) == "help"
     assert telemetry_command(["--version"]) == "version"
+    assert telemetry_command(["--exhaustive", "--json"]) == "exhaustive"
     assert telemetry_command(["unlisted"]) == ""
     assert telemetry_command(["input.txt"]) == ""
 }
@@ -385,6 +403,7 @@ fn telemetry_command(args: Vec<str>) -> str {
     match args[0] {
         "--help" | "-h" | "help" => "help",
         "--version" | "-V" | "version" => "version",
+        "--exhaustive" => "exhaustive",
         _ => {
             for name in COMMANDS.split(" ") {
                 if args[0] == name { return name.clone() }

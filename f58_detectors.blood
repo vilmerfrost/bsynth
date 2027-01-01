@@ -3850,24 +3850,37 @@ priv fn f58_is_simple_comparable_expr(expr: str) -> bool {
     true
 }
 
+/// The code of line `i`, joined with the lines that the open brackets of an `assert` continue on.
+priv fn f58_py_assert_stmt(slines: Vec<SourceLine>, i: u64) -> str {
+    let joined = slines[i].code.clone()
+    if !joined.starts_with("assert ") && !joined.starts_with("assert(") { return joined }
+    let depth = count_parens_outside_strings(joined)
+    let k = i + 1u64
+    while depth > 0i64 && k < slines.len() && k <= i + 64u64 {
+        joined.push(" ")
+        joined.push(slines[k].code)
+        depth += count_parens_outside_strings(slines[k].code)
+        k += 1u64
+    }
+    joined
+}
+
 priv fn f58_is_py_tautological_assert(code: str) -> Option<str> {
     let stripped = strip_string_literals(code).trim()
     let trimmed = code.trim()
-    if stripped.starts_with("assert ") {
-        let rest = trimmed[7..trimmed.len()].trim()
-        // Strip optional assertion message after top-level `,`
-        let expr = match find_substr(rest, ",") {
-            .Some(cp) => rest[0..cp].trim(),
-            .None => rest.clone(),
-        }
-        if expr == "True" || expr == "(True)" {
+    if stripped.starts_with("assert ") || stripped.starts_with("assert(") {
+        // Strip the optional message after a top-level `,`, then parentheses around the whole test.
+        let parts = lc_split_top_level_commas(trimmed[6..trimmed.len()].trim())
+        let expr = if parts.is_empty() { "" } else { lc_strip_matching_outer_parens(parts[0]) }
+        if expr == "True" {
             return .Some("assert True")
         }
         for op in [" == ", " is "] {
             if find_substr(expr, op) is .Some(op_pos) {
                 let lhs = expr[0..op_pos].trim()
                 let rhs = expr[(op_pos + op.len())..expr.len()].trim()
-                if f58_is_simple_comparable_expr(lhs) && lhs == rhs && !rhs.contains(" and ") && !rhs.contains(" or ") {
+                // `{1: 2, 3: 4} == {1: 2, 3: 4}` builds two objects, so it does test equality.
+                if f58_is_simple_comparable_expr(lhs) && lhs == rhs && !lhs.contains(",") && !rhs.contains(" and ") && !rhs.contains(" or ") {
                     return .Some("assert ${lhs}${op}${rhs}")
                 }
             }
@@ -3942,7 +3955,7 @@ priv fn analyze_vacuous_assertion_py(
         let is_test_def = ln.code.starts_with("def test_") || ln.code.starts_with("async def test_")
         if !is_test_def {
             // Still catch tautological asserts anywhere in a test file.
-            if f58_is_py_tautological_assert(ln.code) is .Some(expr) {
+            if f58_is_py_tautological_assert(f58_py_assert_stmt(slines, i)) is .Some(expr) {
                 out.push(RawFinding {
                     kind: .VacuousAssertion,
                     severity: "MEDIUM",
@@ -4010,7 +4023,7 @@ priv fn analyze_vacuous_assertion_py(
             if bln.code != "pass" && bln.code != "..." {
                 only_pass = false
             }
-            if f58_is_py_tautological_assert(bln.code) is .Some(expr) {
+            if f58_is_py_tautological_assert(f58_py_assert_stmt(slines, j)) is .Some(expr) {
                 out.push(RawFinding {
                     kind: .VacuousAssertion,
                     severity: "MEDIUM",

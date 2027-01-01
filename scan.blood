@@ -3153,7 +3153,10 @@ priv fn py_extract_if_header(lines: Vec<SourceLine>, j: u64, write_idx: u64) -> 
     .Some((cond_low, inline_body, end_hdr, is_elif))
 }
 
-priv fn py_join_continued_stmt(lines: Vec<SourceLine>, start: u64, write_idx: u64) -> (str, u64) {
+/// Joins a statement that open brackets or a trailing backslash continue, as lowercase text without
+/// string contents. Returns it with the index of its last line, which is always before `write_idx`.
+/// The cap only bounds the damage of unbalanced brackets; a real `assert (...)` may be long.
+priv fn join_continued_stmt(lines: Vec<SourceLine>, start: u64, write_idx: u64) -> (str, u64) {
     let first_code = lines[start].code
     let joined = to_ascii_lower(strip_string_literals(first_code)).trim()
     let pdepth = count_parens_outside_strings(first_code)
@@ -3162,7 +3165,7 @@ priv fn py_join_continued_stmt(lines: Vec<SourceLine>, start: u64, write_idx: u6
         joined = joined[0..(joined.len() - 1u64)].trim()
     }
     let end_idx = start
-    let limit = if start + 12u64 < write_idx { start + 12u64 } else { write_idx }
+    let limit = if start + 64u64 < write_idx { start + 64u64 } else { write_idx }
     while (pdepth > 0i64 || ends_bs) && end_idx + 1u64 < limit {
         end_idx += 1u64
         let next_code = lines[end_idx].code
@@ -3315,7 +3318,7 @@ priv fn write_is_fenced_py(blk: FnBlock, lows: Vec<str>, start_idx: u64, write_i
         }
 
         // 2. Non-`if` statements at dominating scope (`assert`, boolean assignment tracking, standalone verify calls)
-        let (stmt_low, end_stmt) = py_join_continued_stmt(blk.lines, j, write_idx)
+        let (stmt_low, end_stmt) = join_continued_stmt(blk.lines, j, write_idx)
         for seg in lc_split_top_level_semis(stmt_low) {
             let st = seg.trim()
             if st.is_empty() { continue }
@@ -3462,7 +3465,10 @@ priv fn write_is_fenced_brace(blk: FnBlock, lang: SourceLang, lows: Vec<str>, st
             continue
         }
 
-        for seg in lc_split_top_level_semis(lj) {
+        // Read a multiline `assert!(...)` / `assert(...)` as the one statement it is.
+        let is_assert = lj.starts_with("assert ") || lj.starts_with("assert(") || lj.starts_with("assert!(")
+        let (stmt_low, end_stmt) = if is_assert { join_continued_stmt(blk.lines, j, write_idx) } else { (lj.clone(), j) }
+        for seg in lc_split_top_level_semis(stmt_low) {
             let st = seg.trim()
             if st.is_empty() { continue }
             if st.starts_with("assert ") || st.starts_with("assert(") || st.starts_with("assert!(") {
@@ -3503,7 +3509,7 @@ priv fn write_is_fenced_brace(blk: FnBlock, lang: SourceLang, lows: Vec<str>, st
             }
             if fencing_is_standalone_verify_call(st) { return true }
         }
-        j += 1u64
+        j = end_stmt + 1u64
     }
     // Check inline single-line `if (<match>) store.write(...)` / `if (<match>) { store.write(...); }` on `write_idx`.
     let wtrim = to_ascii_lower(strip_string_literals(blk.lines[write_idx].code)).trim()

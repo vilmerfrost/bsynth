@@ -2,7 +2,14 @@
 
 - **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status** — Builds on `bsafe 0.4.0` and `btelemetry 0.4.0` for `bloodtools v0.7.0`. Adds 5 F58 regression-backed cross-stack detectors (`MULTI_TAB_IDENTITY_RACE`, `CANCELLED_STATE_COMMIT`, `NON_TERMINAL_SQL_UPDATE`, `FLAKY_TIMER_TEST`, `VACUOUS_ASSERTION`), 6 F60 Pure-Blood systems detectors (`BLOOD_PGID_CLEANUP`, `BLOOD_PIPE_DEADLOCK`, `BLOOD_SYMLINK_EXEC_ESCAPE`, `BLOOD_NON_ATOMIC_STATE_WRITE`, `BLOOD_LOOP_FSYNC`, `BLOOD_STALE_INDEX_AFTER_DROP`), 14 SOTA polyglot, structural taint/dataflow & lock-lifecycle detectors (`SW_CACHE_LEAK`, `VUE_UNBOUND_LISTENER`, `VUE_UNSAFE_VHTML`, `TS_UNHANDLED_PROMISE`, `PY_CACHE_WATERMARK_RACE`, `PY_SILENT_EXCEPT`, `PY_HTTP_NO_TIMEOUT`, `PY_SQL_FSTRING_INJECT`, `PY_UNGUARDED_BG_TASK`, `SQL_MISSING_WHERE`, `TAINT_CMD_EVAL_INJECTION`, `TAINT_PATH_TRAVERSAL`, `RESOURCE_LEAK_UNRELEASED`, `LOCK_ORDER_INVERSION`), `bsynth explain <RULE_ID>`, hunk-and-base-scoped `pr-check`, V06 `bsafe.index` context awareness (zero stale misses on live dirty/staged/committed content), and V04 `--handle` redacted `bsafe.handle.HandleEnvelope` JSON receipts for `bprep` pipelines, while preserving Round-2 `L04` explicit subdirectory `--repo` scoping, V01 `ScopeCoverage`, content-based baselines, and `T1741` `LOCK_FILE_RACE`. The 5 unsuppressible `CRITICAL` rules are `LEASE_WITHOUT_FENCING`, `LOCK_ORDER_INVERSION`, `PY_SQL_FSTRING_INJECT`, `SQL_MISSING_WHERE`, and `TAINT_CMD_EVAL_INJECTION` (matching `README.md`, `AGENTS.md`, `CLAUDE.md`, and `bsynth scan --help`). The verification gate is `164/164` unit tests and `34/34` torture checks.
+- **Status** — Builds on `bsafe 0.4.0` and `btelemetry 0.4.0` for `bloodtools v0.7.0`. Adds 5 F58 regression-backed cross-stack detectors (`MULTI_TAB_IDENTITY_RACE`, `CANCELLED_STATE_COMMIT`, `NON_TERMINAL_SQL_UPDATE`, `FLAKY_TIMER_TEST`, `VACUOUS_ASSERTION`), 6 F60 Pure-Blood systems detectors (`BLOOD_PGID_CLEANUP`, `BLOOD_PIPE_DEADLOCK`, `BLOOD_SYMLINK_EXEC_ESCAPE`, `BLOOD_NON_ATOMIC_STATE_WRITE`, `BLOOD_LOOP_FSYNC`, `BLOOD_STALE_INDEX_AFTER_DROP`), 14 SOTA polyglot, structural taint/dataflow & lock-lifecycle detectors (`SW_CACHE_LEAK`, `VUE_UNBOUND_LISTENER`, `VUE_UNSAFE_VHTML`, `TS_UNHANDLED_PROMISE`, `PY_CACHE_WATERMARK_RACE`, `PY_SILENT_EXCEPT`, `PY_HTTP_NO_TIMEOUT`, `PY_SQL_FSTRING_INJECT`, `PY_UNGUARDED_BG_TASK`, `SQL_MISSING_WHERE`, `TAINT_CMD_EVAL_INJECTION`, `TAINT_PATH_TRAVERSAL`, `RESOURCE_LEAK_UNRELEASED`, `LOCK_ORDER_INVERSION`), `bsynth explain <RULE_ID>`, hunk-and-base-scoped `pr-check`, V06 `bsafe.index` context awareness (zero stale misses on live dirty/staged/committed content), and V04 `--handle` redacted `bsafe.handle.HandleEnvelope` JSON receipts for `bprep` pipelines, while preserving Round-2 `L04` explicit subdirectory `--repo` scoping, V01 `ScopeCoverage`, content-based baselines, and `T1741` `LOCK_FILE_RACE`. The 5 unsuppressible `CRITICAL` rules are `LEASE_WITHOUT_FENCING`, `LOCK_ORDER_INVERSION`, `PY_SQL_FSTRING_INJECT`, `SQL_MISSING_WHERE`, and `TAINT_CMD_EVAL_INJECTION` (matching `README.md`, `AGENTS.md`, `CLAUDE.md`, and `bsynth scan --help`). `bsynth exhaustive` proves five small protocol models over every reachable state. The verification gate is `176/176` unit tests and `35/35` torture checks.
+
+### Unreleased: exhaustive explorer and Stress #10 fixes
+
+- **`bsynth exhaustive` (`exhaustive.blood`, `exhaustive_models.blood`):** breadth-first search over every reachable state of `bproxy_fifo`, `bedit_atomic`, `bguard_lock`, `btest_pool` and `bpython_worker`: 40,864 states and 134,220 transitions in about 2 ms (release, Apple Silicon). `--check-bugs` catches 17/17 planted bugs with the expected shortest trace. `bsynth --exhaustive` is an alias.
+- **Go locks (`lifecycle_locks.blood`):** `RESOURCE_LEAK_UNRELEASED` reports a `return` that leaves `Lock()` or `RLock()` held above a late `defer`, and names its line. `LOCK_ORDER_INVERSION` ignores pairs that only take `RLock()`.
+- **Multiline asserts:** `assert (...)`, `assert!(...)` and `assert(...)` over several lines count as fencing exactly like one-line asserts in Python, Rust and Go. `VACUOUS_ASSERTION` reads them the same way.
+- **Gate:** `176/176` unit tests, `35/35` torture checks, `0` lint findings.
 
 ### 1.8.0
 
@@ -158,6 +165,7 @@ Historical measurements for suites 1–11 with `/usr/bin/time -l ./bsynth tortur
 blood check && blood lint && blood test
 blood build --release -o ./bsynth
 ./bsynth torture-check --all
+./bsynth exhaustive --model all --check-bugs
 ./bsynth replay --model lock-lease-buggy --seed 0x3f80a3e1d904ee28
 ./bsynth target --demo py-lock-buggy --runs 15 --max-steps 12 --fail-fast
 ./bsynth scan --repo . --prove --sarif
